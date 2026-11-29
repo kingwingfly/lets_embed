@@ -100,17 +100,30 @@ async fn request_click_reveal(_req: &RevealRequest) -> Result<RevealResponse, Re
     ))
 }
 
+/// Pure gate for rendering a click-revealed Policy v3 blurred item:
+/// returns `true` ONLY when a clear URL was explicitly revealed AND neither the item
+/// itself nor its parent post (when present) is user-hidden.
+pub(crate) fn should_display_blurred_reveal(
+    has_revealed_url: bool,
+    item_hidden: bool,
+    parent_post_hidden: bool,
+) -> bool {
+    has_revealed_url && !item_hidden && !parent_post_hidden
+}
+
 /// Interactive Policy v3 blurred media card supporting both images and videos.
 ///
 /// - Displays the fixed server-blurred `preview_url` (when available) or a frosted veil.
 /// - On `"Click to reveal"`, calls `POST /api/safety/reveal` with `X-Requested-With: fetch`.
 /// - On success, displays the freshly minted short-lived `clear_url` (and offers a `"Hide"` pill).
 /// - On error, surfaces a GCP top-right floating toast via [`lets_embed_ui::ToastStore`].
-/// - Automatically re-hides and evicts revealed URLs when `SafetyUiState.invalidation_epoch` bumps.
+/// - Automatically re-hides and evicts revealed URLs when `SafetyUiState.invalidation_epoch` bumps
+///   or when either the item itself OR its optional parent `post_id` is user-hidden.
 #[component]
 pub fn BlurredMediaCard(
     kind: MediaKind,
     asset_id: i64,
+    #[prop(default = None)] post_id: Option<i64>,
     width: i32,
     height: i32,
     #[prop(optional)] preview_url: Option<String>,
@@ -148,11 +161,13 @@ pub fn BlurredMediaCard(
     }
 
     // If a user marks an already click-revealed (or currently revealing) Policy v3 Blurred
-    // item as hidden, immediately invalidate & collapse back to the Policy v3 blurred state.
-    // Unhiding NEVER reveals it.
+    // item — OR its parent post — as hidden, immediately invalidate & collapse back to the
+    // Policy v3 blurred state. Unhiding NEVER reveals it.
     if let Some(hs) = hide_store {
         Effect::new(move |_| {
-            if hs.is_hidden(kind_str, asset_id) {
+            let item_hidden = hs.is_hidden(kind_str, asset_id);
+            let parent_hidden = post_id.is_some_and(|pid| hs.is_hidden("post", pid));
+            if item_hidden || parent_hidden {
                 let _ = reveal_gen.try_update(|g| *g = g.wrapping_add(1));
                 let _ = revealed_url.try_set(None);
                 let _ = revealing.try_set(false);
@@ -204,10 +219,14 @@ pub fn BlurredMediaCard(
         };
         spawn_local(async move {
             let res = request_click_reveal(&req).await;
+            let item_hidden =
+                hide_store.is_some_and(|hs| hs.is_hidden_untracked(kind_str, asset_id));
+            let parent_hidden = hide_store
+                .is_some_and(|hs| post_id.is_some_and(|pid| hs.is_hidden_untracked("post", pid)));
             let still_valid = reveal_gen.try_get_untracked() == Some(my_gen)
                 && safety.and_then(|s| s.invalidation_epoch.try_get_untracked())
                     == init_safety_epoch
-                && !hide_store.is_some_and(|hs| hs.is_hidden_untracked(kind_str, asset_id));
+                && should_display_blurred_reveal(true, item_hidden, parent_hidden);
             match res {
                 Ok(resp) => {
                     if still_valid {
@@ -245,7 +264,13 @@ pub fn BlurredMediaCard(
     view! {
         <div class=root_cls style=aspect_style>
             {move || {
-                if let Some(clear_src) = revealed_url.get() {
+                let item_hidden = hide_store.is_some_and(|hs| hs.is_hidden(kind_str, asset_id));
+                let parent_hidden = hide_store
+                    .is_some_and(|hs| post_id.is_some_and(|pid| hs.is_hidden("post", pid)));
+                let active_url = revealed_url
+                    .get()
+                    .filter(|_| should_display_blurred_reveal(true, item_hidden, parent_hidden));
+                if let Some(clear_src) = active_url {
                     let alt_text = alt_stored.get_value();
                     match kind {
                         MediaKind::Image => {
@@ -412,5 +437,19 @@ pub fn BlurredMediaCard(
                 }
             }}
         </div>
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::should_display_blurred_reveal;
+
+    #[test]
+    fn parent_post_or_item_hide_blocks_blurred_reveal_render_and_completion() {
+        assert!(should_display_blurred_reveal(true, false, false));
+        assert!(!should_display_blurred_reveal(false, false, false));
+        assert!(!should_display_blurred_reveal(true, true, false));
+        assert!(!should_display_blurred_reveal(true, false, true));
+        assert!(!should_display_blurred_reveal(true, true, true));
     }
 }

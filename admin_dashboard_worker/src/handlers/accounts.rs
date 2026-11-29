@@ -1075,15 +1075,20 @@ pub async fn ban_account(
         Ok(u) => u,
         Err(resp) => return resp,
     };
+    if user.is_merged() {
+        return conflict("Merged or suspended accounts cannot be modified");
+    }
 
     // 1. Update authoritative ban state in UserAccount DO. When `req.banned == true`,
     //    `UserAccount::ban` atomically revokes ALL active v2 sessions + legacy cookies
     //    (advancing `revoked_all_before`) and logs the `ban` audit event in one RPC.
-    if let Err(e) =
-        do_client::user_ban(&st.env, &user.account_do_key, req.banned, Some(actor)).await
-    {
-        worker::console_error!("DO ban failed: {e:?}");
-        return internal_error();
+    match do_client::user_ban(&st.env, &user.account_do_key, req.banned, Some(actor)).await {
+        Ok(DoCallOutcome::Ok(())) => {}
+        Ok(DoCallOutcome::Conflict(msg)) => return conflict(msg),
+        Err(e) => {
+            worker::console_error!("DO ban failed: {e:?}");
+            return internal_error();
+        }
     }
     let sessions_revoked = req.banned;
 

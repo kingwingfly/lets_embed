@@ -362,6 +362,7 @@ fn PostAlbumMasonry(
                                                 <BlurredMediaCard
                                                     kind=MediaKind::Image
                                                     asset_id=img_id
+                                                    post_id=post_id
                                                     width=w
                                                     height=h
                                                     preview_url=preview_url.unwrap_or_default()
@@ -456,7 +457,7 @@ fn ImageDetailPage(id: String) -> impl IntoView {
     let current_post_id: RwSignal<Option<i64>> = RwSignal::new(None);
     let post_images_store: StoredValue<Vec<ProjectedImage>> = StoredValue::new(Vec::new());
     let post_images_count: RwSignal<Option<usize>> = RwSignal::new(None);
-    let viewer_images_store: StoredValue<Vec<ProjectedImage>> = StoredValue::new(Vec::new());
+    let viewer_images_store: RwSignal<Vec<ProjectedImage>> = RwSignal::new(Vec::new());
     let post_videos_store: StoredValue<Vec<ProjectedVideo>> = StoredValue::new(Vec::new());
     let post_videos_count: RwSignal<Option<usize>> = RwSignal::new(None);
 
@@ -471,7 +472,7 @@ fn ImageDetailPage(id: String) -> impl IntoView {
                 viewer.set(None);
                 lightbox.set(None);
                 post_images_store.set_value(Vec::new());
-                viewer_images_store.set_value(Vec::new());
+                viewer_images_store.set(Vec::new());
                 post_videos_store.set_value(Vec::new());
             }
         });
@@ -494,6 +495,9 @@ fn ImageDetailPage(id: String) -> impl IntoView {
             match res {
                 Ok(imgs) => {
                     let count = imgs.len();
+                    if viewer.get_untracked().is_some() {
+                        viewer_images_store.set(imgs.clone());
+                    }
                     post_images_store.set_value(imgs);
                     post_images_count.set(Some(count));
                 }
@@ -800,10 +804,10 @@ fn ImageDetailPage(id: String) -> impl IntoView {
                         .filter(|&i| i < imgs.len())
                         .or_else(|| imgs.iter().position(|im| im.id() == image_id))
                         .unwrap_or(0);
-                    viewer_images_store.set_value(imgs);
+                    viewer_images_store.set(imgs);
                     viewer.set(Some(idx));
                 } else {
-                    viewer_images_store.set_value(vec![image.clone()]);
+                    viewer_images_store.set(vec![image.clone()]);
                     viewer.set(Some(0));
                 }
             }
@@ -1107,6 +1111,7 @@ fn ImageDetailPage(id: String) -> impl IntoView {
                             <BlurredMediaCard
                                 kind=MediaKind::Image
                                 asset_id=image_id
+                                post_id=post_like_id
                                 width=sw
                                 height=sh
                                 preview_url=preview_url.unwrap_or_default()
@@ -1467,6 +1472,7 @@ fn ImageDetailPage(id: String) -> impl IntoView {
                                                                         <BlurredMediaCard
                                                                             kind=MediaKind::Video
                                                                             asset_id=vid_id
+                                                                            post_id=post_like_id
                                                                             width=width
                                                                             height=height
                                                                             preview_url=preview_url.unwrap_or_default()

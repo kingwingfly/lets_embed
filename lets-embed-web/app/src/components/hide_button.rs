@@ -383,7 +383,7 @@ pub struct HideStore {
     /// effects re-fetch cleanly for the active account.
     epoch_sig: RwSignal<u64>,
     principal: StoredValue<Option<Option<String>>>,
-    #[cfg_attr(not(feature = "hydrate"), allow(dead_code))]
+    undo_toasts: StoredValue<Vec<(ToastStore, u64)>>,
     revalidate_seq: StoredValue<u64>,
     #[cfg_attr(not(feature = "hydrate"), allow(dead_code))]
     queued: StoredValue<Vec<(&'static str, i64)>>,
@@ -409,6 +409,7 @@ impl HideStore {
             signed_out: RwSignal::new(false),
             epoch_sig: RwSignal::new(0),
             principal: StoredValue::new(None),
+            undo_toasts: StoredValue::new(Vec::new()),
             revalidate_seq: StoredValue::new(0),
             queued: StoredValue::new(Vec::new()),
             in_flight: StoredValue::new(HashSet::new()),
@@ -424,6 +425,64 @@ impl HideStore {
         self.principal
             .try_with_value(|p| p.as_ref().and_then(|inner| inner.clone()))
             .flatten()
+    }
+
+    /// Record an active hide Undo toast so principal changes, logouts, or 401s can
+    /// dismiss it immediately.
+    #[cfg_attr(not(feature = "hydrate"), allow(dead_code))]
+    fn record_undo_toast(&self, toast: ToastStore, id: u64) {
+        let _ = self.undo_toasts.try_update_value(|list| {
+            if list.len() >= 8 {
+                list.remove(0);
+            }
+            list.push((toast, id));
+        });
+    }
+
+    /// Immediately dismiss all tracked Undo toasts (e.g. on `account_change`, logout, or 401).
+    pub fn dismiss_undo_toasts(&self) {
+        let toasts = self
+            .undo_toasts
+            .try_update_value(std::mem::take)
+            .unwrap_or_default();
+        for (toast, id) in toasts {
+            toast.dismiss(id);
+        }
+    }
+
+    /// Immediately invalidate active Undo toasts and bump `revalidate_seq` as soon as an
+    /// `account_change` signal arrives (before the async `/me` refresh completes).
+    #[cfg_attr(not(feature = "hydrate"), allow(dead_code))]
+    fn begin_account_change_revalidation(&self) -> u64 {
+        self.dismiss_undo_toasts();
+        self.revalidate_seq
+            .try_update_value(|s| {
+                *s = s.wrapping_add(1);
+                *s
+            })
+            .unwrap_or(0)
+    }
+
+    /// Clear principal, cached hidden items, pending state, and Undo toasts on HTTP 401
+    /// so stale principal state cannot suppress a subsequent sign-in transition.
+    pub fn handle_unauthorized(&self) {
+        let prev_uid = self.current_uid();
+        let _ = self.revalidate_seq.try_update_value(|s| *s = s.wrapping_add(1));
+        self.dismiss_undo_toasts();
+        self.principal.set_value(Some(None));
+        let next_epoch = self.epoch_sig.get_untracked().wrapping_add(1);
+        let _ = self.items.try_update(HashMap::clear);
+        let _ = self.cached_hidden.try_update(HashSet::clear);
+        let _ = self.pending.try_update(HashSet::clear);
+        let _ = self.failed.try_update(HashSet::clear);
+        let _ = self.queued.try_update_value(Vec::clear);
+        let _ = self.in_flight.try_update_value(HashSet::clear);
+        let _ = self.flush_scheduled.try_set_value(false);
+        let _ = self.signed_out.try_set(true);
+        #[cfg(feature = "hydrate")]
+        clear_session_cache(prev_uid.as_deref());
+        let _ = prev_uid;
+        let _ = self.epoch_sig.try_set(next_epoch);
     }
 
     /// Install cross-tab `BroadcastChannel("lets_embed_safety")` + `storage` listeners
@@ -624,13 +683,7 @@ impl HideStore {
 
     #[cfg(feature = "hydrate")]
     fn revalidate_principal_from_me(&self) {
-        let seq = self
-            .revalidate_seq
-            .try_update_value(|s| {
-                *s = s.wrapping_add(1);
-                *s
-            })
-            .unwrap_or(0);
+        let seq = self.begin_account_change_revalidation();
         if seq == 0 {
             return;
         }
@@ -687,6 +740,7 @@ impl HideStore {
         self.principal.set_value(Some(next.clone()));
 
         if changed || first_signed_in_after_401 {
+            self.dismiss_undo_toasts();
             let next_epoch = self.epoch_sig.get_untracked().wrapping_add(1);
             let _ = self.items.try_update(HashMap::clear);
             let _ = self.cached_hidden.try_update(HashSet::clear);
@@ -712,12 +766,19 @@ impl HideStore {
             let _ = prev_uid;
             let _ = self.epoch_sig.try_set(next_epoch);
         } else if next.is_none() {
+            self.dismiss_undo_toasts();
             let _ = self.signed_out.try_set(true);
             let _ = self.cached_hidden.try_update(HashSet::clear);
+            let _ = self.pending.try_update(HashSet::clear);
             let _ = self.flush_scheduled.try_set_value(false);
             #[cfg(feature = "hydrate")]
             clear_session_cache(prev_uid.as_deref());
         } else if let Some(uid) = next.as_deref() {
+            // Clear any pre-`/me` pending entries on the `None -> Some(uid)` transition so
+            // in-flight buttons can never remain permanently wedged.
+            if prev_opt.is_none() {
+                let _ = self.pending.try_update(HashSet::clear);
+            }
             #[cfg(feature = "hydrate")]
             {
                 // Principal confirmed by `/me`: now safe to load this user's session cache.
@@ -911,9 +972,7 @@ impl HideStore {
                         self.persist_cache_if_signed_in();
                     }
                     Ok(BatchOutcome::Unauthorized) => {
-                        let _ = self.signed_out.try_set(true);
-                        let _ = self.cached_hidden.try_update(HashSet::clear);
-                        clear_session_cache(self.current_uid().as_deref());
+                        self.handle_unauthorized();
                     }
                     Err(e) => {
                         leptos::logging::error!("batch hidden status failed: {e}");
@@ -973,9 +1032,14 @@ impl HideStore {
             let store = *self;
             spawn_local(async move {
                 let outcome = call_hidden_mutate(method, kind, target_id).await;
-                if store.is_current_epoch(req_epoch) && store.current_uid() == req_uid {
+                let same_epoch = store.is_current_epoch(req_epoch);
+                let cur_uid = store.current_uid();
+                let same_or_resolved_uid =
+                    cur_uid == req_uid || (req_uid.is_none() && cur_uid.is_some());
+                if same_epoch && same_or_resolved_uid {
                     match outcome {
                         Ok(ApiResult::Hidden(confirmed)) => {
+                            let effective_uid = cur_uid.clone();
                             let _ = store.items.try_update(|m| {
                                 m.insert(key, confirmed);
                             });
@@ -988,14 +1052,16 @@ impl HideStore {
                             });
                             store.persist_cache_if_signed_in();
                             broadcast_hidden_change(
-                                req_uid.as_deref(),
+                                effective_uid.as_deref(),
                                 &[(kind, target_id, confirmed)],
                             );
                             if let Some(t) = toast {
                                 let title_kind = kind_title_case(kind);
                                 if confirmed {
-                                    let undo_uid = req_uid.clone();
-                                    t.info_with_action(
+                                    let undo_uid = effective_uid;
+                                    let undo_reval_seq =
+                                        store.revalidate_seq.try_get_value().unwrap_or(0);
+                                    let toast_id = t.info_with_action(
                                         format!("{title_kind} hidden"),
                                         Some(
                                             "Blurred across your gallery. Manage in Account \u{2192} Hidden Items."
@@ -1005,11 +1071,15 @@ impl HideStore {
                                         Callback::new(move |()| {
                                             if store.is_current_epoch(req_epoch)
                                                 && store.current_uid() == undo_uid
+                                                && store.revalidate_seq.try_get_value()
+                                                    == Some(undo_reval_seq)
+                                                && !store.signed_out.try_get_untracked().unwrap_or(true)
                                             {
                                                 store.set_hidden(kind, target_id, false, Some(t));
                                             }
                                         }),
                                     );
+                                    store.record_undo_toast(t, toast_id);
                                 } else {
                                     t.info(
                                         format!("{title_kind} unhidden"),
@@ -1019,12 +1089,7 @@ impl HideStore {
                             }
                         }
                         Ok(ApiResult::Unauthorized) => {
-                            let _ = store.signed_out.try_set(true);
-                            let _ = store.items.try_update(|m| {
-                                m.remove(&key);
-                            });
-                            let _ = store.cached_hidden.try_update(HashSet::clear);
-                            clear_session_cache(req_uid.as_deref());
+                            store.handle_unauthorized();
                             if let Some(t) = toast {
                                 t.error(
                                     "Sign in required",
@@ -1055,6 +1120,10 @@ impl HideStore {
                             }
                         }
                     }
+                }
+                // Always clear `key` from `pending` when this toggle finishes in the same epoch
+                // (even if `/me` resolved `None -> Some(uid)` mid-flight) so buttons never wedge.
+                if same_epoch {
                     let _ = store.pending.try_update(|s| {
                         s.remove(&key);
                     });
@@ -1736,5 +1805,61 @@ mod tests {
         let n = next_event_nonce();
         assert!(record_and_check_new_nonce(&n));
         assert!(!record_and_check_new_nonce(&n));
+    }
+
+    #[test]
+    fn r5_hide_store_clears_pending_on_me_resolve_clears_principal_on_401_and_dismisses_undo_on_account_change() {
+        let owner = Owner::new();
+        owner.with(|| {
+            let store = HideStore::new();
+            let toast = ToastStore::new();
+
+            // 1. Pre-`/me` pending key is cleared when `sync_principal` transitions `None -> Some(uid)`.
+            store.pending.update(|s| {
+                s.insert(("image", 77));
+            });
+            assert!(store.pending.with_untracked(|s| s.contains(&("image", 77))));
+            store.sync_principal(Some("user_a".into()));
+            assert!(!store.pending.with_untracked(|s| s.contains(&("image", 77))));
+            assert_eq!(store.current_uid().as_deref(), Some("user_a"));
+
+            // 2. Active Undo toast is immediately dismissed on `account_change` revalidation.
+            let tid = toast.info_with_action(
+                "Image hidden",
+                None,
+                "Undo",
+                Callback::new(|()| {}),
+            );
+            store.record_undo_toast(toast, tid);
+            assert_eq!(toast.items().len(), 1);
+            let seq1 = store.begin_account_change_revalidation();
+            assert!(seq1 > 0);
+            assert!(toast.items().is_empty());
+
+            // 3. 401 clears `principal` so signing back in as the SAME user cleanly transitions
+            //    out of `signed_out` and bumps epoch.
+            let tid2 = toast.info_with_action(
+                "Post hidden",
+                None,
+                "Undo",
+                Callback::new(|()| {}),
+            );
+            store.record_undo_toast(toast, tid2);
+            store.apply_remote_changes(&[("post", 12, true)]);
+            let ep_before_401 = store.epoch();
+            store.handle_unauthorized();
+            assert_eq!(store.current_uid(), None);
+            assert!(store.signed_out.get_untracked());
+            assert_eq!(store.epoch(), ep_before_401.wrapping_add(1));
+            assert!(toast.items().is_empty());
+            assert!(!store.is_hidden("post", 12));
+
+            // Re-authenticating as `user_a` now sees `Some(None) != Some(Some("user_a"))`!
+            let ep_before_relogin = store.epoch();
+            store.sync_principal(Some("user_a".into()));
+            assert!(!store.signed_out.get_untracked());
+            assert_eq!(store.current_uid().as_deref(), Some("user_a"));
+            assert_eq!(store.epoch(), ep_before_relogin.wrapping_add(1));
+        });
     }
 }

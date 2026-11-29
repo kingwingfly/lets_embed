@@ -261,7 +261,7 @@ struct GalleryLoadCtx {
     viewport_w: RwSignal<f64>,
     embedded: bool,
     embedded_min_sim: Option<(RwSignal<f32>, RwSignal<bool>)>,
-    images: StoredValue<Vec<ProjectedImage>>,
+    images: RwSignal<Vec<ProjectedImage>>,
     next_order: StoredValue<usize>,
     offset: RwSignal<i64>,
     has_more: RwSignal<bool>,
@@ -496,7 +496,7 @@ pub fn Results(
     let last_failed_replace = RwSignal::new(false);
     let lightbox: RwSignal<Option<PostItem>> = RwSignal::new(None);
     let viewer: RwSignal<Option<usize>> = RwSignal::new(None);
-    let images: StoredValue<Vec<ProjectedImage>> = StoredValue::new(Vec::new());
+    let images: RwSignal<Vec<ProjectedImage>> = RwSignal::new(Vec::new());
     let next_order: StoredValue<usize> = StoredValue::new(0);
 
     let viewer_open = Memo::new(move |_| viewer.get().is_some());
@@ -773,6 +773,7 @@ pub fn Results(
                             <BlurredMediaCard
                                 kind=MediaKind::Image
                                 asset_id=id
+                                post_id=Some(post_id)
                                 width=sw
                                 height=sh
                                 preview_url=preview_url.unwrap_or_default()
@@ -854,6 +855,7 @@ pub fn Results(
                                     <BlurredMediaCard
                                         kind=MediaKind::Video
                                         asset_id=vid_id
+                                        post_id=Some(post_id)
                                         width=vw
                                         height=vh
                                         preview_url=preview_url.unwrap_or_default()
@@ -1021,7 +1023,7 @@ pub fn Results(
                                         title=btn_title.clone()
                                         class="block w-full p-0 border-0 bg-transparent cursor-zoom-in focus-visible:outline-2 focus-visible:outline-sky-500"
                                         on:click=move |_| {
-                                            if let Some(i) = images.with_value(|v| v.iter().position(|x| x.id() == id)) {
+                                            if let Some(i) = images.with_untracked(|v| v.iter().position(|x| x.id() == id)) {
                                                 viewer.set(Some(i));
                                             }
                                         }
@@ -1052,7 +1054,7 @@ pub fn Results(
                         ..
                     } => {
                         let open_cb = Callback::new(move |()| {
-                            if let Some(i) = images.with_value(|v| v.iter().position(|x| x.id() == id)) {
+                            if let Some(i) = images.with_untracked(|v| v.iter().position(|x| x.id() == id)) {
                                 viewer.set(Some(i));
                             }
                         });
@@ -1538,6 +1540,7 @@ pub fn Results(
                                         <BlurredMediaCard
                                             kind=MediaKind::Image
                                             asset_id=id
+                                            post_id=Some(p.id)
                                             width=sw
                                             height=sh
                                             preview_url=preview_url.unwrap_or_default()
@@ -1581,6 +1584,7 @@ pub fn Results(
                                             <BlurredMediaCard
                                                 kind=MediaKind::Video
                                                 asset_id=vid_id
+                                                post_id=Some(p.id)
                                                 width=w
                                                 height=h
                                                 preview_url=preview_url.unwrap_or_default()
@@ -1918,7 +1922,7 @@ fn clear_gallery_items(ctx: GalleryLoadCtx) {
             c.height = 0;
         });
     });
-    ctx.images.update_value(|v| v.clear());
+    ctx.images.update(Vec::clear);
     ctx.next_order.set_value(0);
     ctx.offset.set(0);
 }
@@ -2084,12 +2088,12 @@ fn load_page(offset_val: i64, replace: bool, ctx: GalleryLoadCtx) {
 
 fn apply_page_response(resp: SearchResponse, replace: bool, ctx: GalleryLoadCtx) {
     if replace {
-        ctx.images.set_value(resp.images.clone());
+        ctx.images.set(resp.images.clone());
         ctx.next_order.set_value(0);
         ctx.offset.set(0);
     } else {
         ctx.images
-            .update_value(|v| v.extend(resp.images.iter().cloned()));
+            .update(|v| v.extend(resp.images.iter().cloned()));
     }
     ctx.columns.update(|cs| {
         if replace {

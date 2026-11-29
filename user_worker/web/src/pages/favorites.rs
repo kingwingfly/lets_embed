@@ -464,7 +464,7 @@ fn parse_media_value(val: &Value, fallback_id: i64, fallback_kind: GalleryMediaK
                 blur_mode,
             }
         }
-        _ => {
+        Some("clear") => {
             let url = val
                 .get("url")
                 .or_else(|| val.get("media_url"))
@@ -493,10 +493,67 @@ fn parse_media_value(val: &Value, fallback_id: i64, fallback_kind: GalleryMediaK
                 duration_secs,
             }
         }
+        // Fail closed on missing or unrecognized preview `state` so unknown future
+        // policy variants can never silently render as `Clear`.
+        _ => GalleryMedia::Locked {
+            id,
+            kind,
+            width,
+            height,
+            mask: GalleryMask {
+                rule_id: "restricted".to_string(),
+                label: "Restricted Content".to_string(),
+                preset: GalleryMaskPreset::Custom,
+                reason: Some(
+                    "This media is unavailable under the current safety policy.".to_string(),
+                ),
+                requires_login: false,
+                requires_age: false,
+                requires_terms: false,
+                cta_label: None,
+            },
+        },
     }
 }
 
-async fn fetch_hidden_status(keys: &[String]) -> HashSet<String> {
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct RevealedEntry {
+    url: String,
+    policy_rev: u64,
+    expires_at: u64,
+}
+
+fn now_epoch_secs() -> u64 {
+    #[cfg(target_arch = "wasm32")]
+    {
+        (js_sys::Date::now() / 1000.0).max(0.0) as u64
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        0
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct HiddenStatusFetchResult {
+    hidden: HashSet<String>,
+    confirmed_keys: HashSet<String>,
+    unauthorized: bool,
+}
+
+/// Merge authoritative hidden-status chunks into `existing` without ever marking
+/// keys from failed chunks as unhidden.
+fn merge_hidden_status_update(existing: &mut HashSet<String>, fetched: &HiddenStatusFetchResult) {
+    for k in &fetched.confirmed_keys {
+        if fetched.hidden.contains(k) {
+            existing.insert(k.clone());
+        } else {
+            existing.remove(k);
+        }
+    }
+}
+
+async fn fetch_hidden_status(keys: &[String]) -> HiddenStatusFetchResult {
     let mut unique = Vec::new();
     let mut seen = HashSet::new();
     for k in keys {
@@ -504,32 +561,49 @@ async fn fetch_hidden_status(keys: &[String]) -> HashSet<String> {
             unique.push(k.clone());
         }
     }
-    let mut hidden = HashSet::new();
+    let mut out = HiddenStatusFetchResult::default();
     for chunk in unique.chunks(90) {
         let joined = chunk.join(",");
         let url = format!("/user/api/hidden/status?items={joined}");
-        if let Ok(resp) = api::get_json::<HiddenStatusResp>(&url).await {
-            for item in resp.hidden {
-                hidden.insert(item);
+        match api::get_json::<HiddenStatusResp>(&url).await {
+            Ok(resp) => {
+                for k in chunk {
+                    out.confirmed_keys.insert(k.clone());
+                }
+                for item in resp.hidden {
+                    out.hidden.insert(item);
+                }
+            }
+            Err(e) if e.status == 401 => {
+                out.unauthorized = true;
+                break;
+            }
+            Err(_) => {
+                // Leave keys in this failed chunk out of `confirmed_keys` so callers
+                // preserve any existing hidden state instead of treating them as unhidden.
             }
         }
     }
-    hidden
+    out
 }
 
 /// Project an ephemeral click-to-reveal URL onto a Policy v3 `GalleryMedia::Locked`
 /// asset WITHOUT mutating the underlying base projection.
 ///
-/// Security invariant: if `item_hidden` is true (or `revealed` does not contain the
-/// asset), the item remains `GalleryMedia::Locked` — hiding and unhiding a revealed
-/// Policy Blurred item NEVER restores the revealed URL without explicit re-reveal.
+/// Security invariants:
+/// 1. If `item_or_parent_hidden` is true, the item remains `GalleryMedia::Locked`.
+/// 2. The revealed entry MUST match the card's exact `policy_rev` and be unexpired
+///    (`expires_at > now_secs`).
+/// 3. Hiding evicts the entry so unhiding NEVER restores the revealed URL without
+///    an explicit fresh click-to-reveal.
 fn project_revealed_media(
     media: &GalleryMedia,
     alt_fallback: &str,
-    item_hidden: bool,
-    revealed: &HashMap<(GalleryMediaKind, i64), String>,
+    item_or_parent_hidden: bool,
+    revealed: &HashMap<(GalleryMediaKind, i64), RevealedEntry>,
+    now_secs: u64,
 ) -> GalleryMedia {
-    if !item_hidden
+    if !item_or_parent_hidden
         && let GalleryMedia::Locked {
             id,
             kind,
@@ -537,20 +611,66 @@ fn project_revealed_media(
             height,
             mask,
         } = media
-        && parse_reveal_rule_id(&mask.rule_id).is_some()
-        && let Some(clear_url) = revealed.get(&(*kind, *id))
+        && let Some((_, _, expected_policy_rev)) = parse_reveal_rule_id(&mask.rule_id)
+        && let Some(entry) = revealed.get(&(*kind, *id))
+        && entry.policy_rev == expected_policy_rev
+        && entry.expires_at > now_secs
     {
         return GalleryMedia::Clear {
             id: *id,
             kind: *kind,
             width: *width,
             height: *height,
-            url: clear_url.clone(),
+            url: entry.url.clone(),
             alt: alt_fallback.to_string(),
             duration_secs: None,
         };
     }
     media.clone()
+}
+
+fn media_kind_str(kind: GalleryMediaKind) -> &'static str {
+    match kind {
+        GalleryMediaKind::Image => "image",
+        GalleryMediaKind::Video => "video",
+    }
+}
+
+fn is_reveal_blocked_by_hidden(
+    media_kind: GalleryMediaKind,
+    asset_id: i64,
+    hidden_keys: &HashSet<String>,
+    cards: &[GalleryCard],
+    album: Option<&LightboxAlbum>,
+    viewer_post_id: Option<i64>,
+) -> bool {
+    let item_key = format!("{}:{asset_id}", media_kind_str(media_kind));
+    if hidden_keys.contains(&item_key) {
+        return true;
+    }
+    if let Some(pid) = viewer_post_id
+        && hidden_keys.contains(&format!("post:{pid}"))
+    {
+        return true;
+    }
+    if let Some(alb) = album {
+        let alb_post_hidden = alb.hidden || hidden_keys.contains(&format!("post:{}", alb.post_id));
+        if alb_post_hidden {
+            let in_album = match media_kind {
+                GalleryMediaKind::Image => alb.images.iter().any(|im| im.id == asset_id),
+                GalleryMediaKind::Video => alb.videos.iter().any(|v| v.id() == asset_id),
+            };
+            if in_album {
+                return true;
+            }
+        }
+    }
+    cards.iter().any(|c| {
+        c.kind == GalleryCardKind::Post
+            && c.media.kind() == media_kind
+            && c.media.id() == asset_id
+            && (c.hidden || hidden_keys.contains(&c.key))
+    })
 }
 
 fn apply_hidden_to_signals(
@@ -561,7 +681,7 @@ fn apply_hidden_to_signals(
     base_cards: RwSignal<Vec<GalleryCard>>,
     base_album: RwSignal<Option<LightboxAlbum>>,
     base_viewer_items: RwSignal<Vec<ViewerItem>>,
-    revealed_urls: RwSignal<HashMap<(GalleryMediaKind, i64), String>>,
+    revealed_urls: RwSignal<HashMap<(GalleryMediaKind, i64), RevealedEntry>>,
 ) {
     let key = format!("{kind_str}:{target_id}");
     let _ = hidden_keys.try_update(|set| {
@@ -655,7 +775,7 @@ fn dispatch_hide_toggle(
     base_cards: RwSignal<Vec<GalleryCard>>,
     base_album: RwSignal<Option<LightboxAlbum>>,
     base_viewer_items: RwSignal<Vec<ViewerItem>>,
-    revealed_urls: RwSignal<HashMap<(GalleryMediaKind, i64), String>>,
+    revealed_urls: RwSignal<HashMap<(GalleryMediaKind, i64), RevealedEntry>>,
     invalidation_epoch: RwSignal<u64>,
     current_user_id: RwSignal<Option<String>>,
     toasts: ToastStore,
@@ -934,19 +1054,32 @@ pub fn FavoritesPage() -> impl IntoView {
     // entries NEVER get overwritten to `Clear`) + separate ephemeral click-to-reveal map.
     let base_cards = RwSignal::new(Vec::<GalleryCard>::new());
     let hidden_keys = RwSignal::new(HashSet::<String>::new());
-    let revealed_urls = RwSignal::new(HashMap::<(GalleryMediaKind, i64), String>::new());
+    let revealed_urls = RwSignal::new(HashMap::<(GalleryMediaKind, i64), RevealedEntry>::new());
     let next_cursor = RwSignal::new(None::<i64>);
 
     let cards: Signal<Vec<GalleryCard>> = Signal::derive(move || {
-        revealed_urls.with(|rev| {
-            base_cards.with(|list| {
-                list.iter()
-                    .map(|c| {
-                        let mut out = c.clone();
-                        out.media = project_revealed_media(&c.media, &c.title, c.hidden, rev);
-                        out
-                    })
-                    .collect()
+        let now = now_epoch_secs();
+        hidden_keys.with(|hk| {
+            revealed_urls.with(|rev| {
+                base_cards.with(|list| {
+                    list.iter()
+                        .map(|c| {
+                            let mut out = c.clone();
+                            let media_key =
+                                format!("{}:{}", media_kind_str(c.media.kind()), c.media.id());
+                            let effective_hidden =
+                                c.hidden || hk.contains(&c.key) || hk.contains(&media_key);
+                            out.media = project_revealed_media(
+                                &c.media,
+                                &c.title,
+                                effective_hidden,
+                                rev,
+                                now,
+                            );
+                            out
+                        })
+                        .collect()
+                })
             })
         })
     });
@@ -964,21 +1097,34 @@ pub fn FavoritesPage() -> impl IntoView {
     let base_album = RwSignal::new(None::<LightboxAlbum>);
     let album_open_seq = RwSignal::new(0u64);
     let active_album: Signal<Option<LightboxAlbum>> = Signal::derive(move || {
-        revealed_urls.with(|rev| {
-            base_album.with(|alb_opt| {
-                alb_opt.as_ref().map(|alb| {
-                    let mut out = alb.clone();
-                    for img in &mut out.images {
-                        let effective_hidden = alb.hidden || img.hidden;
-                        img.media =
-                            project_revealed_media(&img.media, &img.title, effective_hidden, rev);
-                    }
-                    for vid in &mut out.videos {
-                        let effective_hidden =
-                            alb.hidden || alb.hidden_video_ids.contains(&vid.id());
-                        *vid = project_revealed_media(vid, "", effective_hidden, rev);
-                    }
-                    out
+        let now = now_epoch_secs();
+        hidden_keys.with(|hk| {
+            revealed_urls.with(|rev| {
+                base_album.with(|alb_opt| {
+                    alb_opt.as_ref().map(|alb| {
+                        let mut out = alb.clone();
+                        let post_hidden =
+                            alb.hidden || hk.contains(&format!("post:{}", alb.post_id));
+                        for img in &mut out.images {
+                            let effective_hidden = post_hidden
+                                || img.hidden
+                                || hk.contains(&format!("image:{}", img.id));
+                            img.media = project_revealed_media(
+                                &img.media,
+                                &img.title,
+                                effective_hidden,
+                                rev,
+                                now,
+                            );
+                        }
+                        for vid in &mut out.videos {
+                            let effective_hidden = post_hidden
+                                || alb.hidden_video_ids.contains(&vid.id())
+                                || hk.contains(&format!("video:{}", vid.id()));
+                            *vid = project_revealed_media(vid, "", effective_hidden, rev, now);
+                        }
+                        out
+                    })
                 })
             })
         })
@@ -987,25 +1133,36 @@ pub fn FavoritesPage() -> impl IntoView {
     let viewer_index = RwSignal::new(None::<usize>);
     let viewer_post_id = RwSignal::new(None::<i64>);
     let viewer_items: Signal<Vec<ViewerItem>> = Signal::derive(move || {
-        let parent_hidden = viewer_post_id
-            .get()
-            .is_some_and(|pid| hidden_keys.with(|s| s.contains(&format!("post:{pid}"))));
-        revealed_urls.with(|rev| {
-            base_viewer_items.with(|list| {
-                list.iter()
-                    .map(|it| {
-                        let mut out = it.clone();
-                        let effective_hidden = it.hidden || parent_hidden;
-                        out.media =
-                            project_revealed_media(&it.media, &it.title, effective_hidden, rev);
-                        if let GalleryMedia::Clear { url, .. } = &out.media {
-                            out.download_url = Some(url.clone());
-                        } else {
-                            out.download_url = None;
-                        }
-                        out
-                    })
-                    .collect()
+        let now = now_epoch_secs();
+        hidden_keys.with(|hk| {
+            let parent_hidden = viewer_post_id
+                .get()
+                .is_some_and(|pid| hk.contains(&format!("post:{pid}")));
+            revealed_urls.with(|rev| {
+                base_viewer_items.with(|list| {
+                    list.iter()
+                        .map(|it| {
+                            let mut out = it.clone();
+                            let item_key =
+                                format!("{}:{}", media_kind_str(it.kind), it.id);
+                            let effective_hidden =
+                                it.hidden || parent_hidden || hk.contains(&item_key);
+                            out.media = project_revealed_media(
+                                &it.media,
+                                &it.title,
+                                effective_hidden,
+                                rev,
+                                now,
+                            );
+                            if let GalleryMedia::Clear { url, .. } = &out.media {
+                                out.download_url = Some(url.clone());
+                            } else {
+                                out.download_url = None;
+                            }
+                            out
+                        })
+                        .collect()
+                })
             })
         })
     });
@@ -1140,17 +1297,21 @@ pub fn FavoritesPage() -> impl IntoView {
                         if !load_state.with_untracked(|s| s.is_current_request(seq)) {
                             return;
                         }
+                        if hidden_batch.unauthorized {
+                            api::navigate_hard(
+                                "/user/login?next=/user/favorites&reason=session_expired",
+                            );
+                            return;
+                        }
                         hidden_keys.update(|set| {
-                            for k in &status_keys {
-                                if hidden_batch.contains(k) {
-                                    set.insert(k.clone());
-                                } else {
-                                    set.remove(k);
-                                }
-                            }
+                            merge_hidden_status_update(set, &hidden_batch);
                         });
-                        let batch =
-                            build_cards_from_previews(&likes_resp.items, &previews, &hidden_batch);
+                        let effective_hidden = hidden_keys.get_untracked();
+                        let batch = build_cards_from_previews(
+                            &likes_resp.items,
+                            &previews,
+                            &effective_hidden,
+                        );
                         next_cursor.set(likes_resp.next_cursor);
                         if append {
                             base_cards.update(|list| list.extend(batch));
@@ -1269,14 +1430,14 @@ pub fn FavoritesPage() -> impl IntoView {
                     if invalidation_epoch.try_get_untracked() != Some(req_epoch) {
                         return;
                     }
-                    for k in &keys {
+                    for k in &latest.confirmed_keys {
                         if let Some((kind_str, id_str)) = k.split_once(':')
                             && let Ok(tid) = id_str.parse::<i64>()
                         {
                             apply_hidden_to_signals(
                                 kind_str,
                                 tid,
-                                latest.contains(k),
+                                latest.hidden.contains(k),
                                 hidden_keys,
                                 base_cards,
                                 base_album,
@@ -1388,22 +1549,17 @@ pub fn FavoritesPage() -> impl IntoView {
                             return;
                         }
                         let _ = hidden_keys.try_update(|set| {
-                            for k in &status_keys {
-                                if hidden_album.contains(k) {
-                                    set.insert(k.clone());
-                                } else {
-                                    set.remove(k);
-                                }
-                            }
+                            merge_hidden_status_update(set, &hidden_album);
                         });
-                        let post_is_hidden = hidden_album.contains(&post_key);
+                        let merged_hidden = hidden_keys.try_get_untracked().unwrap_or_default();
+                        let post_is_hidden = merged_hidden.contains(&post_key);
                         for im in &mut imgs {
-                            im.hidden = hidden_album.contains(&format!("image:{}", im.id));
+                            im.hidden = merged_hidden.contains(&format!("image:{}", im.id));
                         }
                         let hidden_video_ids: Vec<i64> = vids
                             .iter()
                             .map(GalleryMedia::id)
-                            .filter(|vid_id| hidden_album.contains(&format!("video:{vid_id}")))
+                            .filter(|vid_id| merged_hidden.contains(&format!("video:{vid_id}")))
                             .collect();
                         let post_liked_cur = base_cards
                             .try_with_untracked(|list| {
@@ -1449,13 +1605,26 @@ pub fn FavoritesPage() -> impl IntoView {
             // Keep underlying base cards so Policy v3 `Locked` state is never lost in Viewer;
             // match on BOTH `(kind, id)` to prevent image/video ID collisions.
             let rev = revealed_urls.get_untracked();
+            let hk = hidden_keys.get_untracked();
+            let now = now_epoch_secs();
             let list: Vec<ViewerItem> = base_cards
                 .get_untracked()
                 .iter()
                 .filter(|c| {
+                    let media_key =
+                        format!("{}:{}", media_kind_str(c.media.kind()), c.media.id());
+                    let effective_hidden =
+                        c.hidden || hk.contains(&c.key) || hk.contains(&media_key);
                     c.kind != GalleryCardKind::Post
                         && (!c.media.is_locked()
-                            || (!c.hidden && rev.contains_key(&(c.media.kind(), c.media.id()))))
+                            || project_revealed_media(
+                                &c.media,
+                                &c.title,
+                                effective_hidden,
+                                &rev,
+                                now,
+                            )
+                            .is_clear())
                 })
                 .map(ViewerItem::from_card)
                 .collect();
@@ -1525,12 +1694,12 @@ pub fn FavoritesPage() -> impl IntoView {
         });
 
     // Supports both Policy v3 click-to-reveal (`POST /api/safety/reveal`) and account unlock links.
-    // Ephemeral clear URLs live strictly in `revealed_urls` (never overwriting `GalleryMedia::Locked`),
-    // and async completions are guarded against invalidation or item-hidden transitions.
+    // Ephemeral clear URLs live strictly in `revealed_urls` with `(url, policy_rev, expires_at)`
+    // (never overwriting `GalleryMedia::Locked`), and async completions are guarded against
+    // invalidation, expiry, `policy_rev` mismatch, item hide, and parent-post hide.
     let on_unlock_click = Callback::new(move |mask: GalleryMask| {
         if let Some((kind_str, asset_id, policy_rev)) = parse_reveal_rule_id(&mask.rule_id) {
             let req_epoch = invalidation_epoch.get_untracked();
-            let item_key = format!("{kind_str}:{asset_id}");
             spawn_local(async move {
                 match api::post_json::<_, RevealResponse>(
                     "/api/safety/reveal",
@@ -1546,19 +1715,43 @@ pub fn FavoritesPage() -> impl IntoView {
                         if invalidation_epoch.try_get_untracked() != Some(req_epoch) {
                             return;
                         }
-                        if hidden_keys
-                            .try_with_untracked(|s| s.contains(&item_key))
-                            .unwrap_or(true)
-                        {
-                            return;
-                        }
                         let media_kind = if kind_str == "video" {
                             GalleryMediaKind::Video
                         } else {
                             GalleryMediaKind::Image
                         };
+                        let effective_rev = if resp.policy_rev > 0 {
+                            resp.policy_rev
+                        } else {
+                            policy_rev
+                        };
+                        let now = now_epoch_secs();
+                        if effective_rev != policy_rev || resp.expires_at <= now {
+                            return;
+                        }
+                        let hk = hidden_keys.try_get_untracked().unwrap_or_default();
+                        let cards_snap = base_cards.try_get_untracked().unwrap_or_default();
+                        let album_snap = base_album.try_get_untracked().flatten();
+                        let v_post_id = viewer_post_id.try_get_untracked().flatten();
+                        if is_reveal_blocked_by_hidden(
+                            media_kind,
+                            asset_id,
+                            &hk,
+                            &cards_snap,
+                            album_snap.as_ref(),
+                            v_post_id,
+                        ) {
+                            return;
+                        }
                         let _ = revealed_urls.try_update(|map| {
-                            map.insert((media_kind, asset_id), resp.clear_url);
+                            map.insert(
+                                (media_kind, asset_id),
+                                RevealedEntry {
+                                    url: resp.clear_url,
+                                    policy_rev: effective_rev,
+                                    expires_at: resp.expires_at,
+                                },
+                            );
                         });
                     }
                     Err(e) => {
@@ -2155,7 +2348,7 @@ mod tests {
     }
 
     #[test]
-    fn policy_v3_revealed_url_stays_separate_and_evicts_on_hide() {
+    fn policy_v3_revealed_url_stays_separate_checks_rev_expiry_parent_hide_and_fails_closed() {
         let locked_blurred = parse_media_value(
             &json!({
                 "state": "blurred",
@@ -2173,22 +2366,127 @@ mod tests {
         );
         assert!(locked_blurred.is_locked());
 
-        // With ephemeral reveal URL present & not hidden -> projects Clear
+        // With matching policy_rev & unexpired timestamp & not hidden -> projects Clear
         let mut revealed = HashMap::new();
         revealed.insert(
             (GalleryMediaKind::Image, 104),
-            "/media/image/104?cap=temp".to_string(),
+            RevealedEntry {
+                url: "/media/image/104?cap=temp".to_string(),
+                policy_rev: 3,
+                expires_at: 2_000,
+            },
         );
-        let shown = project_revealed_media(&locked_blurred, "Test", false, &revealed);
-        assert!(shown.is_clear());
+        assert!(project_revealed_media(&locked_blurred, "Test", false, &revealed, 1_500).is_clear());
 
-        // While hidden -> stays Locked even if revealed map still had entry
-        let while_hidden = project_revealed_media(&locked_blurred, "Test", true, &revealed);
-        assert!(while_hidden.is_locked());
+        // Expired reveal entry MUST collapse back to Locked
+        assert!(project_revealed_media(&locked_blurred, "Test", false, &revealed, 2_000).is_locked());
+        assert!(project_revealed_media(&locked_blurred, "Test", false, &revealed, 2_500).is_locked());
+
+        // Mismatched policy_rev MUST collapse back to Locked
+        revealed.insert(
+            (GalleryMediaKind::Image, 104),
+            RevealedEntry {
+                url: "/media/image/104?cap=old".to_string(),
+                policy_rev: 2,
+                expires_at: 9_999,
+            },
+        );
+        assert!(project_revealed_media(&locked_blurred, "Test", false, &revealed, 1_500).is_locked());
+
+        // Restore valid entry: while item or parent post is hidden -> stays Locked
+        revealed.insert(
+            (GalleryMediaKind::Image, 104),
+            RevealedEntry {
+                url: "/media/image/104?cap=temp".to_string(),
+                policy_rev: 3,
+                expires_at: 2_000,
+            },
+        );
+        assert!(project_revealed_media(&locked_blurred, "Test", true, &revealed, 1_500).is_locked());
+
+        // Parent post hide blocks reveal completion even when the child image itself is not hidden
+        let mut hidden_keys = HashSet::new();
+        hidden_keys.insert("post:50".to_string());
+        let post_card = GalleryCard {
+            key: "post:50".to_string(),
+            id: 50,
+            kind: GalleryCardKind::Post,
+            title: "Post".to_string(),
+            subtitle: None,
+            media: locked_blurred.clone(),
+            image_count: 1,
+            video_count: 0,
+            details_href: None,
+            liked: Some(true),
+            hidden: true,
+        };
+        assert!(is_reveal_blocked_by_hidden(
+            GalleryMediaKind::Image,
+            104,
+            &hidden_keys,
+            &[post_card],
+            None,
+            None,
+        ));
+        assert!(is_reveal_blocked_by_hidden(
+            GalleryMediaKind::Image,
+            999,
+            &hidden_keys,
+            &[],
+            None,
+            Some(50),
+        ));
 
         // After hiding evicts entry, unhiding MUST remain Locked (never restores clear URL)
         revealed.remove(&(GalleryMediaKind::Image, 104));
-        let after_unhide = project_revealed_media(&locked_blurred, "Test", false, &revealed);
-        assert!(after_unhide.is_locked());
+        assert!(project_revealed_media(&locked_blurred, "Test", false, &revealed, 1_500).is_locked());
+
+        // R6: Unknown or missing preview `state` MUST fail closed as Locked (never Clear)
+        let unknown_state = parse_media_value(
+            &json!({
+                "state": "future_restricted_v4",
+                "id": 200,
+                "url": "/media/image/200"
+            }),
+            200,
+            GalleryMediaKind::Image,
+        );
+        assert!(unknown_state.is_locked());
+        let missing_state = parse_media_value(
+            &json!({
+                "id": 201,
+                "url": "/media/image/201"
+            }),
+            201,
+            GalleryMediaKind::Image,
+        );
+        assert!(missing_state.is_locked());
+        let explicit_clear = parse_media_value(
+            &json!({
+                "state": "clear",
+                "id": 202,
+                "url": "/media/image/202"
+            }),
+            202,
+            GalleryMediaKind::Image,
+        );
+        assert!(explicit_clear.is_clear());
+
+        // R6: Failed `fetch_hidden_status` chunk MUST NOT clear already-hidden keys
+        let mut existing_hidden: HashSet<String> = ["image:1", "image:2", "post:9"]
+            .into_iter()
+            .map(String::from)
+            .collect();
+        let partial_fetch = HiddenStatusFetchResult {
+            hidden: ["image:3"].into_iter().map(String::from).collect(),
+            // Chunk 1 (`image:1`, `image:3`) succeeded; Chunk 2 (`image:2`, `post:9`) failed!
+            confirmed_keys: ["image:1", "image:3"].into_iter().map(String::from).collect(),
+            unauthorized: false,
+        };
+        merge_hidden_status_update(&mut existing_hidden, &partial_fetch);
+        assert!(!existing_hidden.contains("image:1")); // confirmed unhidden
+        assert!(existing_hidden.contains("image:3")); // confirmed hidden
+        assert!(existing_hidden.contains("image:2")); // failed chunk -> preserved!
+        assert!(existing_hidden.contains("post:9")); // failed chunk -> preserved!
     }
 }

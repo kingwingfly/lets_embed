@@ -413,6 +413,7 @@ pub fn AccountPage() -> impl IntoView {
     let hidden_total = RwSignal::new(None::<i64>);
     let hidden_sync_epoch = RwSignal::new(0u64);
     let account_epoch = RwSignal::new(0u64);
+    let logging_out = RwSignal::new(false);
     let current_user_id: Signal<Option<String>> =
         Signal::derive(move || me.with(|m| m.as_ref().map(|d| d.user_id.clone())));
 
@@ -626,6 +627,7 @@ pub fn AccountPage() -> impl IntoView {
     // account change, opt-out, and policy change!
     api::use_safety_invalidation_listener(move |reason| {
         if reason == "logout" {
+            let _ = logging_out.try_set(true);
             let _ = account_epoch.try_update(|e| *e = e.wrapping_add(1));
             api::purge_hidden_session_caches();
             api::navigate_hard("/user/login");
@@ -1590,6 +1592,7 @@ pub fn AccountPage() -> impl IntoView {
         spawn_local(async move {
             match api::post_empty("/user/api/logout").await {
                 Ok(()) => {
+                    let _ = logging_out.try_set(true);
                     let _ = account_epoch.try_update(|e| *e = e.wrapping_add(1));
                     api::purge_hidden_session_caches();
                     api::broadcast_safety_invalidation("logout");
@@ -1609,6 +1612,7 @@ pub fn AccountPage() -> impl IntoView {
         spawn_local(async move {
             match api::post_empty("/user/api/sessions/revoke_all").await {
                 Ok(()) => {
+                    let _ = logging_out.try_set(true);
                     let _ = account_epoch.try_update(|e| *e = e.wrapping_add(1));
                     api::purge_hidden_session_caches();
                     api::broadcast_safety_invalidation("logout");
@@ -1687,6 +1691,7 @@ pub fn AccountPage() -> impl IntoView {
                         sync_epoch=hidden_sync_epoch.into()
                         current_user_id=current_user_id
                         account_epoch=account_epoch.into()
+                        logging_out=logging_out.into()
                     />
                 }.into_any(),
                 AccountTab::Settings => view! {
@@ -3678,12 +3683,17 @@ fn kind_badge_label(kind: &str) -> &'static str {
     }
 }
 
+fn should_reload_hidden_tab(prev_epochs: (u64, u64), cur_epochs: (u64, u64), logging_out: bool) -> bool {
+    cur_epochs != prev_epochs && !logging_out
+}
+
 #[component]
 fn HiddenItemsTab(
     total_out: RwSignal<Option<i64>>,
     sync_epoch: Signal<u64>,
     current_user_id: Signal<Option<String>>,
     account_epoch: Signal<u64>,
+    logging_out: Signal<bool>,
 ) -> impl IntoView {
     let toasts = use_toast_store();
 
@@ -3727,6 +3737,9 @@ fn HiddenItemsTab(
 
     let load_page = Callback::new(
         move |(next_filter, append, cursor): (Option<HiddenKindFilter>, bool, Option<String>)| {
+            if logging_out.try_get_untracked().unwrap_or(false) {
+                return;
+            }
             let mut started_seq = None;
             let mut cur_filter = HiddenKindFilter::All;
 
@@ -3904,23 +3917,27 @@ fn HiddenItemsTab(
         },
     );
 
-    // Initial load on mount.
+    // Initial load on mount (gated while signing out).
     Effect::new(move |_| {
-        if load_state.with_untracked(|s| s.request_seq == 0) {
+        if !logging_out.get_untracked() && load_state.with_untracked(|s| s.request_seq == 0) {
             load_page.run((None, false, None));
         }
     });
 
     // Reload cleanly (and evict any peeked thumbnails) on cross-tab hidden/policy updates
-    // or account switches.
+    // or account switches, while gating reloads during sign-out so no transient 401
+    // `/user/api/hidden` requests fire before navigating to `/user/login`.
     let last_sync = StoredValue::new((sync_epoch.get_untracked(), account_epoch.get_untracked()));
     Effect::new(move |_| {
         let cur = (sync_epoch.get(), account_epoch.get());
-        if cur != last_sync.get_value() {
+        let prev = last_sync.get_value();
+        if cur != prev {
             last_sync.set_value(cur);
             peeked_keys.update(HashSet::clear);
             selected_keys.update(HashSet::clear);
-            load_page.run((None, false, None));
+            if should_reload_hidden_tab(prev, cur, logging_out.get_untracked()) {
+                load_page.run((None, false, None));
+            }
         }
     });
 
@@ -4849,5 +4866,14 @@ mod tests {
         mixed.total_credits_added = 190;
         let msg_mixed = format_merge_confirm_detail(&mixed);
         assert!(msg_mixed.contains("190 points (150 points paid + 40 points airdrop)"));
+    }
+
+    #[test]
+    fn hidden_tab_reload_gate_suppresses_requests_while_logging_out() {
+        assert!(!should_reload_hidden_tab((0, 0), (0, 0), false));
+        assert!(should_reload_hidden_tab((0, 0), (0, 1), false));
+        assert!(should_reload_hidden_tab((0, 0), (1, 0), false));
+        assert!(!should_reload_hidden_tab((0, 0), (0, 1), true));
+        assert!(!should_reload_hidden_tab((0, 0), (1, 1), true));
     }
 }

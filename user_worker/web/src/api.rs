@@ -453,6 +453,9 @@ pub struct PreferencesConflictResp {
 #[derive(Clone, Debug, Deserialize)]
 pub struct RevealResponse {
     pub clear_url: String,
+    #[serde(default)]
+    pub policy_rev: u64,
+    #[serde(default)]
     pub expires_at: u64,
 }
 

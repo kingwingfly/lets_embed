@@ -328,8 +328,8 @@ pub async fn user_ban(
     do_key: &str,
     banned: bool,
     actor: Option<&str>,
-) -> Result<()> {
-    let resp = call_named_do(
+) -> Result<DoCallOutcome<()>> {
+    let mut resp = call_named_do(
         env,
         USER_ACCOUNT_DO_BINDING,
         do_key,
@@ -341,7 +341,17 @@ pub async fn user_ban(
         }),
     )
     .await?;
-    expect_ok(&resp, "user DO ban")
+    if resp.status_code() == 409 {
+        let msg = resp.text().await.unwrap_or_default();
+        let detail = msg.trim();
+        return Ok(DoCallOutcome::Conflict(if detail.is_empty() {
+            "Account is suspended or merged".to_string()
+        } else {
+            detail.to_string()
+        }));
+    }
+    expect_ok(&resp, "user DO ban")?;
+    Ok(DoCallOutcome::Ok(()))
 }
 
 /// Revokes a single revocable `v2` session inside the user's `UserAccount` DO

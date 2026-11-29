@@ -96,8 +96,41 @@ fn parse_plan_days(raw: &str) -> Option<u32> {
     if (1..=3650).contains(&v) { Some(v) } else { None }
 }
 
+fn should_clear_intent_token(cur_val: &str, new_val: &str) -> bool {
+    cur_val != new_val
+}
+
 fn identity_assurance_expired(id: &IdentitySummary, now: i64) -> bool {
-    id.assurance_expires_at.is_some_and(|exp| exp > 0 && exp <= now)
+    // Treat `Some(0)` (epoch 0 / unset) and any timestamp `<= now` as expired.
+    id.assurance_expires_at.is_some_and(|exp| exp <= now)
+}
+
+fn switcher_security_badge(
+    sw_id: &str,
+    sw_gen: u64,
+    policy_info: Option<(&str, u64, bool, bool)>,
+) -> (&'static str, String) {
+    match policy_info {
+        Some((name, policy_gen, enabled, include_switcher)) => {
+            let base = format!("{name} ({sw_id}@{sw_gen})");
+            if policy_gen != sw_gen {
+                ("adm-badge adm-badge--warn", format!("{base} · stale gen"))
+            } else if !enabled {
+                ("adm-badge adm-badge--warn", format!("{base} · disabled"))
+            } else if !include_switcher {
+                (
+                    "adm-badge adm-badge--warn",
+                    format!("{base} · switcher disabled"),
+                )
+            } else {
+                ("adm-badge adm-badge--ok", base)
+            }
+        }
+        None => (
+            "adm-badge adm-badge--err",
+            format!("{sw_id}@{sw_gen} · removed/unknown"),
+        ),
+    }
 }
 
 pub(crate) fn assurance_badge_cls(level: &str) -> &'static str {
@@ -1113,6 +1146,7 @@ fn AccountManageDialog(
                                                 type="button"
                                                 class="adm-copy-chip"
                                                 title="Click to copy User ID"
+                                                data-user-id=acc.id.clone()
                                                 on:click=move |_| copy_chip("User ID", uid_copy.clone())
                                             >
                                                 <span class="adm-copy-chip-k">"ID"</span>
@@ -1691,7 +1725,11 @@ fn AccountManageDialog(
                                                                         <span>{format!("Verified: {}", format_ts_utc(ts))}</span>
                                                                     })}
                                                                     {id.assurance_expires_at.map(|ts| view! {
-                                                                        <span>{format!("Expires: {}", format_ts_utc(ts))}</span>
+                                                                        <span>{if ts <= 0 {
+                                                                            "Expires: unset / expired".to_string()
+                                                                        } else {
+                                                                            format!("Expires: {}", format_ts_utc(ts))
+                                                                        }}</span>
                                                                     })}
                                                                 </div>
                                                             </div>
@@ -1722,22 +1760,25 @@ fn AccountManageDialog(
                                                     <div class="adm-chips">
                                                         {ins.safety_state.enabled_switchers.iter().map(|sw| {
                                                             let (cls, text) = match saf.as_ref() {
-                                                                Some(s) => match s.policies.iter().find(|p| p.id == sw.id) {
-                                                                    Some(p) => {
-                                                                        let base = format!("{} ({}@{})", p.name, sw.id, sw.grant_generation);
-                                                                        if p.grant_generation != sw.grant_generation {
-                                                                            ("adm-badge adm-badge--warn", format!("{base} · stale gen"))
-                                                                        } else if !p.enabled {
-                                                                            ("adm-badge adm-badge--warn", format!("{base} · disabled"))
-                                                                        } else {
-                                                                            ("adm-badge adm-badge--ok", base)
-                                                                        }
-                                                                    }
-                                                                    None => (
-                                                                        "adm-badge adm-badge--err",
-                                                                        format!("{}@{} · removed/unknown", sw.id, sw.grant_generation),
-                                                                    ),
-                                                                },
+                                                                Some(s) => {
+                                                                    let p_info = s
+                                                                        .policies
+                                                                        .iter()
+                                                                        .find(|p| p.id == sw.id)
+                                                                        .map(|p| {
+                                                                            (
+                                                                                p.name.as_str(),
+                                                                                p.grant_generation,
+                                                                                p.enabled,
+                                                                                p.bypass.include_switcher,
+                                                                            )
+                                                                        });
+                                                                    switcher_security_badge(
+                                                                        &sw.id,
+                                                                        sw.grant_generation,
+                                                                        p_info,
+                                                                    )
+                                                                }
                                                                 None => (
                                                                     "adm-badge",
                                                                     format!("{}@{}", sw.id, sw.grant_generation),
@@ -2228,8 +2269,10 @@ fn AccountManageDialog(
                                                         disabled=locked
                                                         prop:checked=move || credit_type.get() == "standard"
                                                         on:change=move |_| {
-                                                            credit_type.set("standard".to_string());
-                                                            credit_intent_token.set(None);
+                                                            if should_clear_intent_token(&credit_type.get_untracked(), "standard") {
+                                                                credit_type.set("standard".to_string());
+                                                                credit_intent_token.set(None);
+                                                            }
                                                         }
                                                     />
                                                     <div class="adm-radio-copy">
@@ -2245,8 +2288,10 @@ fn AccountManageDialog(
                                                         disabled=locked
                                                         prop:checked=move || credit_type.get() == "airdrop"
                                                         on:change=move |_| {
-                                                            credit_type.set("airdrop".to_string());
-                                                            credit_intent_token.set(None);
+                                                            if should_clear_intent_token(&credit_type.get_untracked(), "airdrop") {
+                                                                credit_type.set("airdrop".to_string());
+                                                                credit_intent_token.set(None);
+                                                            }
                                                         }
                                                     />
                                                     <div class="adm-radio-copy">
@@ -2270,8 +2315,12 @@ fn AccountManageDialog(
                                                             class="adm-btn adm-btn--sm"
                                                             disabled=move || locked || busy.get()
                                                             on:click=move |_| {
-                                                                credit_points_raw.set(val.to_string());
-                                                                credit_intent_token.set(None);
+                                                                let next_val = val.to_string();
+                                                                let cur_val = credit_points_raw.get_untracked();
+                                                                if should_clear_intent_token(&cur_val, &next_val) {
+                                                                    credit_points_raw.set(next_val);
+                                                                    credit_intent_token.set(None);
+                                                                }
                                                             }
                                                         >
                                                             {label}
@@ -2445,8 +2494,12 @@ fn AccountManageDialog(
                                                             class="adm-btn adm-btn--sm"
                                                             disabled=move || locked || busy.get()
                                                             on:click=move |_| {
-                                                                plan_days_raw.set(d.to_string());
-                                                                plan_intent_token.set(None);
+                                                                let next_val = d.to_string();
+                                                                let cur_val = plan_days_raw.get_untracked();
+                                                                if should_clear_intent_token(&cur_val, &next_val) {
+                                                                    plan_days_raw.set(next_val);
+                                                                    plan_intent_token.set(None);
+                                                                }
                                                             }
                                                         >
                                                             {format!("{d}d")}
@@ -2565,5 +2618,82 @@ fn AccountManageDialog(
                 </div>
             </div>
         </div>
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_identity(level: &str, expires_at: Option<i64>) -> IdentitySummary {
+        IdentitySummary {
+            provider_id: "oidc_test".into(),
+            issuer: "https://issuer.example".into(),
+            subject: "sub-1".into(),
+            purpose: "login".into(),
+            label: None,
+            verified_email: None,
+            assurance_level: level.into(),
+            assurance_method: Some("oidc".into()),
+            assurance_verified_at: Some(1_700_000_000),
+            assurance_expires_at: expires_at,
+            created_at: 1_700_000_000,
+        }
+    }
+
+    #[test]
+    fn preset_click_only_clears_intent_token_when_value_changes() {
+        assert!(!should_clear_intent_token("5000", "5000"));
+        assert!(should_clear_intent_token("5000", "10000"));
+        assert!(!should_clear_intent_token("airdrop", "airdrop"));
+        assert!(should_clear_intent_token("standard", "airdrop"));
+    }
+
+    #[test]
+    fn assurance_expires_at_zero_is_treated_as_expired_or_unset() {
+        let now = 1_750_000_000;
+        let zero_exp = sample_identity("verified_18", Some(0));
+        assert!(identity_assurance_expired(&zero_exp, now));
+        assert_eq!(
+            account_age_badge(&[zero_exp], None, now),
+            ("18+ Expired", "adm-badge adm-badge--err")
+        );
+
+        let future_exp = sample_identity("verified_18", Some(now + 3600));
+        assert!(!identity_assurance_expired(&future_exp, now));
+        assert_eq!(
+            account_age_badge(&[future_exp], None, now),
+            ("Verified 18+", "adm-badge adm-badge--ok")
+        );
+
+        let no_exp = sample_identity("verified_18", None);
+        assert!(!identity_assurance_expired(&no_exp, now));
+    }
+
+    #[test]
+    fn switcher_security_badge_flags_disabled_include_switcher_and_stale_gen() {
+        assert_eq!(
+            switcher_security_badge("r18", 2, Some(("NSFW", 2, true, true))),
+            ("adm-badge adm-badge--ok", "NSFW (r18@2)".into())
+        );
+        assert_eq!(
+            switcher_security_badge("r18", 2, Some(("NSFW", 2, true, false))),
+            (
+                "adm-badge adm-badge--warn",
+                "NSFW (r18@2) · switcher disabled".into()
+            )
+        );
+        assert_eq!(
+            switcher_security_badge("r18", 2, Some(("NSFW", 2, false, true))),
+            ("adm-badge adm-badge--warn", "NSFW (r18@2) · disabled".into())
+        );
+        assert_eq!(
+            switcher_security_badge("r18", 1, Some(("NSFW", 2, true, true))),
+            ("adm-badge adm-badge--warn", "NSFW (r18@1) · stale gen".into())
+        );
+        assert_eq!(
+            switcher_security_badge("r18", 2, None),
+            ("adm-badge adm-badge--err", "r18@2 · removed/unknown".into())
+        );
     }
 }

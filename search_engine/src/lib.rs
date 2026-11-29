@@ -2577,7 +2577,7 @@ impl Engine {
         advanced::map_image_rows(rows)
     }
 
-    /// Fetch authors attached to a post (for Lightbox headers).
+    /// Fetch authors attached to a post (for Lightbox headers) — unprojected internal helper.
     pub async fn post_meta(&self, post_id: i64) -> anyhow::Result<PostMeta> {
         let authors: Vec<Author> = sqlx::query(
             r#"
@@ -2600,6 +2600,105 @@ impl Engine {
         })
         .try_collect()?;
 
+        Ok(PostMeta { authors })
+    }
+
+    /// Fetch authors attached to a post inside ONE `REPEATABLE READ` snapshot,
+    /// exposing authors strictly when safety is disabled or at least one image/video
+    /// on the post evaluates to `MediaOutcome::Clear` (matching `projected_post_album`
+    /// and `previews.rs` so blur-only and locked posts never leak authors).
+    pub async fn projected_post_meta(
+        &self,
+        post_id: i64,
+        policy: &CompiledPolicy,
+        caller: &CallerContext,
+    ) -> anyhow::Result<PostMeta> {
+        let mut tx = safety::begin_repeatable_read_tx(&self.pool).await?;
+
+        let has_any_clear = if !policy.is_enabled() {
+            true
+        } else {
+            let img_rows = sqlx::query("SELECT image_id FROM post_images WHERE post_id = $1")
+                .bind(post_id)
+                .fetch_all(&mut *tx)
+                .await?;
+            let img_ids: Vec<i64> = img_rows
+                .into_iter()
+                .map(|r| r.try_get("image_id"))
+                .try_collect()?;
+            let image_outcomes: Vec<MediaOutcome> = if img_ids.is_empty() {
+                Vec::new()
+            } else {
+                let facts = safety::load_image_facts_in_tx(&mut tx, &img_ids, policy).await?;
+                let default_missing = ImageFacts::default();
+                img_ids
+                    .iter()
+                    .map(|iid| {
+                        policy.evaluate_image(facts.get(iid).unwrap_or(&default_missing), caller)
+                    })
+                    .collect()
+            };
+
+            let video_outcomes: Vec<MediaOutcome> =
+                if post_meta_allows_authors(true, &image_outcomes, &[]) {
+                    Vec::new()
+                } else {
+                    let vid_rows =
+                        sqlx::query("SELECT video_id FROM post_videos WHERE post_id = $1")
+                            .bind(post_id)
+                            .fetch_all(&mut *tx)
+                            .await?;
+                    let vid_ids: Vec<i64> = vid_rows
+                        .into_iter()
+                        .map(|r| r.try_get("video_id"))
+                        .try_collect()?;
+                    if vid_ids.is_empty() {
+                        Vec::new()
+                    } else {
+                        let outcomes =
+                            safety::evaluate_videos_in_tx(&mut tx, &vid_ids, policy, caller)
+                                .await?;
+                        vid_ids
+                            .iter()
+                            .map(|vid| {
+                                outcomes
+                                    .get(vid)
+                                    .cloned()
+                                    .unwrap_or_else(|| policy.evaluate_video_posts(&[], 1, caller))
+                            })
+                            .collect()
+                    }
+                };
+
+            post_meta_allows_authors(true, &image_outcomes, &video_outcomes)
+        };
+
+        let authors: Vec<Author> = if has_any_clear {
+            sqlx::query(
+                r#"
+                SELECT a.id, a.name::TEXT AS name
+                FROM authors a
+                JOIN author_posts ap ON a.id = ap.author_id
+                WHERE ap.post_id = $1
+                ORDER BY a.name ASC
+                "#,
+            )
+            .bind(post_id)
+            .fetch_all(&mut *tx)
+            .await?
+            .into_iter()
+            .map(|r| -> sqlx::Result<Author> {
+                Ok(Author {
+                    id: r.try_get("id")?,
+                    name: r.try_get("name")?,
+                })
+            })
+            .try_collect()?
+        } else {
+            Vec::new()
+        };
+
+        tx.commit().await?;
         Ok(PostMeta { authors })
     }
 
@@ -3154,9 +3253,24 @@ impl Engine {
     }
 }
 
+/// Pure gate matching `projected_post_album` / `previews.rs`: post authors are exposed
+/// strictly when safety is disabled or at least one image or video evaluates `MediaOutcome::Clear`
+/// (blur-only, locked/placeholder, hard-blocked, and pending posts MUST return empty authors).
+pub fn post_meta_allows_authors(
+    policy_enabled: bool,
+    image_outcomes: &[MediaOutcome],
+    video_outcomes: &[MediaOutcome],
+) -> bool {
+    !policy_enabled
+        || image_outcomes.iter().any(MediaOutcome::is_clear)
+        || video_outcomes.iter().any(MediaOutcome::is_clear)
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{autocomplete_like_pattern, escape_like};
+    use super::{autocomplete_like_pattern, escape_like, post_meta_allows_authors};
+    use crate::safety::MediaOutcome;
+    use search_types::PlaceholderPreset;
 
     #[test]
     fn escapes_like_wildcards() {
@@ -3171,5 +3285,52 @@ mod tests {
         assert_eq!(autocomplete_like_pattern("ab", "ab"), "ab%");
         assert_eq!(autocomplete_like_pattern("sky", "sky"), "%sky%");
         assert_eq!(autocomplete_like_pattern("黄玫瑰", "黄玫瑰"), "%黄玫瑰%");
+    }
+
+    #[test]
+    fn post_meta_authors_require_clear_media_when_policy_enabled() {
+        let clear = MediaOutcome::Clear {
+            matched_blocks: Vec::new(),
+            matched_blurs: Vec::new(),
+            facts_rev: 1,
+            canonical_name: None,
+        };
+        let blurred = MediaOutcome::Blurred {
+            policy_id: "ecchi".into(),
+            matched_policy_ids: vec!["ecchi".into()],
+            label: "Sensitive".into(),
+            preset: PlaceholderPreset::Sensitive,
+            can_click_reveal: true,
+            matched_blocks: Vec::new(),
+            matched_blurs: Vec::new(),
+            facts_rev: 1,
+            canonical_name: None,
+        };
+        let placeholder = MediaOutcome::Placeholder {
+            mask: search_types::MaskMetadata {
+                policy_id: "r18".into(),
+                matched_policy_ids: vec!["r18".into()],
+                label: "R-18".into(),
+                preset: PlaceholderPreset::R18,
+                requires_login: true,
+                requires_age: true,
+                requires_terms: true,
+            },
+            facts_rev: 1,
+        };
+
+        // Safety disabled always allows authors.
+        assert!(post_meta_allows_authors(false, &[], &[]));
+        assert!(post_meta_allows_authors(false, &[blurred.clone()], &[]));
+
+        // Blur-only, locked/placeholder, or empty posts MUST withhold authors when enabled.
+        assert!(!post_meta_allows_authors(true, &[], &[]));
+        assert!(!post_meta_allows_authors(true, &[blurred.clone()], &[]));
+        assert!(!post_meta_allows_authors(true, &[], &[blurred.clone()]));
+        assert!(!post_meta_allows_authors(true, &[placeholder], &[blurred.clone()]));
+
+        // Any Clear image or Clear video allows authors.
+        assert!(post_meta_allows_authors(true, &[blurred.clone(), clear.clone()], &[]));
+        assert!(post_meta_allows_authors(true, &[blurred], &[clear]));
     }
 }

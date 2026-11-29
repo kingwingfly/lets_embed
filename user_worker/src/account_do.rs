@@ -235,9 +235,65 @@ fn restore_hold_balance_split(
     (new_balance, new_free, new_airdrop)
 }
 
+/// Restore a released or expired PAYG hold, handling both tracked holds (`split_tracked == true`)
+/// and pre-upgrade legacy holds (`split_tracked == false`, where `free_cost`/`airdrop_cost` were
+/// not persisted at reserve time).
+///
+/// For legacy untracked holds (`split_tracked == false`), we first restore any unclamped
+/// `free_balance` / `airdrop_balance` overflow above `balance` left intact by pre-upgrade
+/// `reserve()`, and assign any remaining restored points conservatively to `free_balance` so
+/// `paid_balance` is mathematically guaranteed NEVER to increase (zero laundering across the
+/// deploy boundary).
+fn restore_hold_balance_split_with_tracking(
+    balance: i64,
+    free_balance: i64,
+    airdrop_balance: i64,
+    cost: i64,
+    free_cost: i64,
+    airdrop_cost: i64,
+    split_tracked: bool,
+) -> (i64, i64, i64) {
+    if split_tracked {
+        return restore_hold_balance_split(
+            balance,
+            free_balance,
+            airdrop_balance,
+            cost,
+            free_cost,
+            airdrop_cost,
+        );
+    }
+    let cost = cost.max(0);
+    let bal = balance.max(0);
+    let (_, cur_airdrop, cur_free) = compute_balance_split(bal, free_balance, airdrop_balance);
+    let overflow_free = free_balance.max(0).saturating_sub(cur_free).min(cost);
+    let overflow_airdrop = airdrop_balance
+        .max(0)
+        .saturating_sub(cur_airdrop)
+        .min(cost.saturating_sub(overflow_free));
+    let rem = cost
+        .saturating_sub(overflow_free)
+        .saturating_sub(overflow_airdrop);
+    let fc = overflow_free.saturating_add(rem);
+    let ac = overflow_airdrop;
+    restore_hold_balance_split(bal, cur_free, cur_airdrop, cost, fc, ac)
+}
+
+/// Conservatively clamp KV buckets back into invariant (`free + airdrop <= balance`) when
+/// committing a pre-upgrade legacy hold (`split_tracked == false`), without ever reducing
+/// `min(free, balance)` or `min(airdrop, balance - free)` so `paid_balance` can never increase.
+fn clamp_legacy_commit_buckets(balance: i64, free_balance: i64, airdrop_balance: i64) -> (i64, i64) {
+    let (_, clamped_airdrop, clamped_free) =
+        compute_balance_split(balance, free_balance, airdrop_balance);
+    (clamped_free, clamped_airdrop)
+}
+
 /// Prorate an active plan's funding split across `(paid, airdrop, free)` for `remaining_secs`.
 /// Returns `(refund_total, refund_paid, refund_airdrop, refund_free)` preserving
 /// `refund_paid + refund_airdrop + refund_free == refund_total`.
+/// Any 1-pt integer floor-division rounding residue on odd splits is assigned to `paid_real`
+/// (when `plan_paid_real > 0`) or `paid_airdrop` (when `plan_paid_airdrop > 0`), capped by each
+/// bucket's funded principal, rather than leaking into non-transferable free credit.
 fn prorated_refund_split(
     plan_paid: i64,
     plan_paid_real: i64,
@@ -248,13 +304,33 @@ fn prorated_refund_split(
     let paid_total = plan_paid.max(0);
     let paid_real = plan_paid_real.clamp(0, paid_total);
     let paid_airdrop = plan_paid_airdrop.clamp(0, paid_total.saturating_sub(paid_real));
+    let paid_free = paid_total
+        .saturating_sub(paid_real)
+        .saturating_sub(paid_airdrop);
     let refund_total = prorated_refund(paid_total, period_secs, remaining_secs);
-    let refund_paid = prorated_refund(paid_real, period_secs, remaining_secs).min(refund_total);
-    let refund_airdrop = prorated_refund(paid_airdrop, period_secs, remaining_secs)
+    let mut refund_paid = prorated_refund(paid_real, period_secs, remaining_secs).min(refund_total);
+    let mut refund_airdrop = prorated_refund(paid_airdrop, period_secs, remaining_secs)
         .min(refund_total.saturating_sub(refund_paid));
-    let refund_free = refund_total
+    let refund_free_exact = prorated_refund(paid_free, period_secs, remaining_secs).min(
+        refund_total
+            .saturating_sub(refund_paid)
+            .saturating_sub(refund_airdrop),
+    );
+    let mut residue = refund_total
         .saturating_sub(refund_paid)
-        .saturating_sub(refund_airdrop);
+        .saturating_sub(refund_airdrop)
+        .saturating_sub(refund_free_exact);
+    if residue > 0 && paid_real > 0 {
+        let add_paid = residue.min(paid_real.saturating_sub(refund_paid));
+        refund_paid = refund_paid.saturating_add(add_paid);
+        residue = residue.saturating_sub(add_paid);
+    }
+    if residue > 0 && paid_airdrop > 0 {
+        let add_airdrop = residue.min(paid_airdrop.saturating_sub(refund_airdrop));
+        refund_airdrop = refund_airdrop.saturating_add(add_airdrop);
+        residue = residue.saturating_sub(add_airdrop);
+    }
+    let refund_free = refund_free_exact.saturating_add(residue);
     (refund_total, refund_paid, refund_airdrop, refund_free)
 }
 
@@ -460,12 +536,67 @@ fn compute_legacy_funding_basis(
     }
 }
 
+/// Pure, host-testable post-await decision for `ensure_legacy_balance_basis()`.
+/// Evaluates the *reloaded* post-await DO state together with the external D1 deposit lookup
+/// result so:
+/// 1. D1 errors are propagated (`Err`) and NEVER silently coerced to `0`.
+/// 2. If another concurrent turn materialized `free_balance` or closed/merged the account while
+///    D1 was awaited, we skip persisting (`Ok(None)`) instead of overwriting live state.
+/// 3. If the account is still untracked & open, the funding basis is derived strictly from the
+///    freshly reloaded post-await balances/plan fields.
+#[allow(clippy::too_many_arguments)]
+fn plan_legacy_basis_persist<E>(
+    d1_paid_deposits: std::result::Result<i64, E>,
+    post_await_free_balance: Option<i64>,
+    post_await_closed_or_merged: bool,
+    post_await_initialized: bool,
+    post_await_balance: i64,
+    post_await_airdrop_balance: i64,
+    post_await_merged_paid_in: i64,
+    signup_points: i64,
+    post_await_plan_active: bool,
+    post_await_plan_paid: i64,
+    post_await_plan_paid_real: Option<i64>,
+    post_await_plan_paid_airdrop: Option<i64>,
+) -> std::result::Result<Option<LegacyFundingBasis>, E> {
+    let legacy_paid_deposits = d1_paid_deposits?;
+    if post_await_free_balance.is_some() || post_await_closed_or_merged {
+        return Ok(None);
+    }
+    let balance = post_await_balance.max(0);
+    if !post_await_initialized && balance == 0 && !post_await_plan_active {
+        return Ok(None);
+    }
+    let legacy_paid_in = legacy_paid_deposits
+        .max(0)
+        .saturating_add(post_await_merged_paid_in.max(0));
+    Ok(Some(compute_legacy_funding_basis(
+        post_await_initialized,
+        balance,
+        post_await_airdrop_balance,
+        signup_points,
+        legacy_paid_in,
+        post_await_plan_active,
+        post_await_plan_paid,
+        post_await_plan_paid_real,
+        post_await_plan_paid_airdrop,
+    )))
+}
+
 /// Non-D1 transferable paid credit delta to record in `merged_paid_in` on the preserved DO
 /// so reassigned D1 `payments` rows are never double-counted across chained merges.
+/// Always clamped to `>= 0` so an abandoned account that spent part of its deposits can never
+/// emit a negative delta that erodes prior `merged_paid_in`.
 fn merged_paid_in_delta(paid_points: i64, reassigned_d1_paid_deposits: i64) -> i64 {
     paid_points
         .max(0)
         .saturating_sub(reassigned_d1_paid_deposits.max(0))
+        .max(0)
+}
+
+/// Pure check mirroring `is_closed_or_merged()` for host-side unit tests and post-await guards.
+fn is_closed_or_merged_state(suspended: bool, merged_into: Option<&str>) -> bool {
+    suspended || merged_into.is_some()
 }
 
 /// Pure gate ensuring `merge_drain` rejects (`409`) whenever live uncommitted user holds exist.
@@ -1237,6 +1368,7 @@ struct ChargeHold {
     cost: i64,
     free_cost: i64,
     airdrop_cost: i64,
+    split_tracked: bool,
     day: i64,
     path: String,
     win_start: i64,
@@ -1651,6 +1783,7 @@ impl UserAccount {
                     cost INTEGER NOT NULL,\
                     free_cost INTEGER NOT NULL DEFAULT 0,\
                     airdrop_cost INTEGER NOT NULL DEFAULT 0,\
+                    split_tracked INTEGER NOT NULL DEFAULT 0,\
                     day INTEGER NOT NULL,\
                     path TEXT NOT NULL,\
                     win_start INTEGER NOT NULL,\
@@ -1675,6 +1808,12 @@ impl UserAccount {
             if !cols.iter().any(|c| c.name == "airdrop_cost") {
                 db.exec(
                     "ALTER TABLE charge_holds ADD COLUMN airdrop_cost INTEGER NOT NULL DEFAULT 0",
+                    None,
+                )?;
+            }
+            if !cols.iter().any(|c| c.name == "split_tracked") {
+                db.exec(
+                    "ALTER TABLE charge_holds ADD COLUMN split_tracked INTEGER NOT NULL DEFAULT 0",
                     None,
                 )?;
             }
@@ -1799,6 +1938,7 @@ impl UserAccount {
             cost: i64,
             free_cost: i64,
             airdrop_cost: i64,
+            split_tracked: i64,
             day: i64,
             path: String,
             win_start: i64,
@@ -1807,7 +1947,7 @@ impl UserAccount {
         let guest_flag: i64 = if is_guest { 1 } else { 0 };
         let rows: Vec<RawHoldRow> = db
             .exec(
-                "SELECT kind, source, cost, free_cost, airdrop_cost, day, path, win_start, hex(free_hash) AS free_hash_hex \
+                "SELECT kind, source, cost, free_cost, airdrop_cost, split_tracked, day, path, win_start, hex(free_hash) AS free_hash_hex \
                  FROM charge_holds WHERE hold_id = ?1 AND is_guest = ?2",
                 vec![hold_id.into(), guest_flag.into()],
             )?
@@ -1827,6 +1967,7 @@ impl UserAccount {
             cost: row.cost,
             free_cost: row.free_cost,
             airdrop_cost: row.airdrop_cost,
+            split_tracked: row.split_tracked != 0,
             day: row.day,
             path: row.path,
             win_start: row.win_start,
@@ -1886,25 +2027,42 @@ impl UserAccount {
                         let balance: i64 = self.get_or("balance", 0).await?;
                         let tracked_fb: Option<i64> = storage.get("free_balance").await?;
                         let tracked_ab: Option<i64> = storage.get("airdrop_balance").await?;
-                        let (next_bal, next_fb, next_ab) = restore_hold_balance_split(
-                            balance,
-                            tracked_fb.unwrap_or(0),
-                            tracked_ab.unwrap_or(0),
-                            hold.cost,
-                            hold.free_cost,
-                            hold.airdrop_cost,
-                        );
-                        let mut fields = serde_json::json!({
-                            "balance": next_bal,
-                            (marker.clone()): true,
-                        });
-                        if tracked_fb.is_some() || hold.free_cost > 0 {
-                            fields["free_balance"] = next_fb.into();
+                        if tracked_fb.is_none() && !hold.split_tracked {
+                            // Untracked legacy DO releasing a pre-upgrade hold: restore `balance`
+                            // only without fabricating a partial `free_balance` key (which would
+                            // bypass `ensure_legacy_balance_basis` on the next mutation).
+                            let next_bal = balance.max(0).saturating_add(hold.cost.max(0));
+                            self.write_fields(serde_json::json!({
+                                "balance": next_bal,
+                                (marker.clone()): true,
+                            }))
+                            .await?;
+                        } else {
+                            let (next_bal, next_fb, next_ab) =
+                                restore_hold_balance_split_with_tracking(
+                                    balance,
+                                    tracked_fb.unwrap_or(0),
+                                    tracked_ab.unwrap_or(0),
+                                    hold.cost,
+                                    hold.free_cost,
+                                    hold.airdrop_cost,
+                                    hold.split_tracked,
+                                );
+                            let mut fields = serde_json::json!({
+                                "balance": next_bal,
+                                (marker.clone()): true,
+                            });
+                            if tracked_fb.is_some() || hold.free_cost > 0 {
+                                fields["free_balance"] = next_fb.into();
+                            }
+                            if tracked_ab.is_some()
+                                || hold.airdrop_cost > 0
+                                || (!hold.split_tracked && next_ab != tracked_ab.unwrap_or(0))
+                            {
+                                fields["airdrop_balance"] = next_ab.into();
+                            }
+                            self.write_fields(fields).await?;
                         }
-                        if tracked_ab.is_some() || hold.airdrop_cost > 0 {
-                            fields["airdrop_balance"] = next_ab.into();
-                        }
-                        self.write_fields(fields).await?;
                     }
                     used_kv_marker = Some(marker);
                 }
@@ -1980,6 +2138,7 @@ impl UserAccount {
             cost: i64,
             free_cost: i64,
             airdrop_cost: i64,
+            split_tracked: i64,
             day: i64,
             path: String,
             win_start: i64,
@@ -1987,7 +2146,7 @@ impl UserAccount {
         }
         let expired: Vec<ExpiredItemHoldRow> = db
             .exec(
-                "SELECT h.hold_id, h.kind, h.source, h.cost, h.free_cost, h.airdrop_cost, h.day, h.path, h.win_start, hex(h.free_hash) AS free_hash_hex \
+                "SELECT h.hold_id, h.kind, h.source, h.cost, h.free_cost, h.airdrop_cost, h.split_tracked, h.day, h.path, h.win_start, hex(h.free_hash) AS free_hash_hex \
                  FROM charge_holds h \
                  WHERE h.is_guest = ?1 AND h.kind = ?2 AND h.path = ?3 AND h.created_at <= ?4 \
                    AND NOT EXISTS (SELECT 1 FROM hold_leases l WHERE l.hold_id = h.hold_id)",
@@ -2007,6 +2166,7 @@ impl UserAccount {
                 cost: row.cost,
                 free_cost: row.free_cost,
                 airdrop_cost: row.airdrop_cost,
+                split_tracked: row.split_tracked != 0,
                 day: row.day,
                 path: row.path,
                 win_start: row.win_start,
@@ -2043,6 +2203,7 @@ impl UserAccount {
             cost: i64,
             free_cost: i64,
             airdrop_cost: i64,
+            split_tracked: i64,
             day: i64,
             path: String,
             win_start: i64,
@@ -2051,7 +2212,7 @@ impl UserAccount {
         // 2. Only reclaim expired parent holds with zero remaining live leases.
         let expired: Vec<ExpiredHoldRow> = db
             .exec(
-                "SELECT h.hold_id, h.is_guest, h.kind, h.source, h.cost, h.free_cost, h.airdrop_cost, h.day, h.path, h.win_start, hex(h.free_hash) AS free_hash_hex \
+                "SELECT h.hold_id, h.is_guest, h.kind, h.source, h.cost, h.free_cost, h.airdrop_cost, h.split_tracked, h.day, h.path, h.win_start, hex(h.free_hash) AS free_hash_hex \
                  FROM charge_holds h \
                  WHERE h.created_at <= ?1 \
                    AND NOT EXISTS (SELECT 1 FROM hold_leases l WHERE l.hold_id = h.hold_id)",
@@ -2071,6 +2232,7 @@ impl UserAccount {
                 cost: row.cost,
                 free_cost: row.free_cost,
                 airdrop_cost: row.airdrop_cost,
+                split_tracked: row.split_tracked != 0,
                 day: row.day,
                 path: row.path,
                 win_start: row.win_start,
@@ -2304,8 +2466,8 @@ impl UserAccount {
                 let hold_id = uuid::Uuid::new_v4().to_string();
                 holds_db.exec(
                     "INSERT INTO charge_holds \
-                     (hold_id, is_guest, kind, source, cost, free_cost, airdrop_cost, day, path, win_start, free_hash, created_at) \
-                     VALUES (?1, 1, ?2, 'free', 0, 0, 0, ?3, ?4, 0, ?5, ?6)",
+                     (hold_id, is_guest, kind, source, cost, free_cost, airdrop_cost, split_tracked, day, path, win_start, free_hash, created_at) \
+                     VALUES (?1, 1, ?2, 'free', 0, 0, 0, 1, ?3, ?4, 0, ?5, ?6)",
                     vec![
                         hold_id.clone().into(),
                         item.kind.name().into(),
@@ -2391,56 +2553,49 @@ impl UserAccount {
     }
 
     async fn is_closed_or_merged(&self) -> Result<bool> {
-        Ok(self.get_or("suspended", false).await?
-            || self
-                .state
-                .storage()
-                .get::<String>("merged_into")
-                .await?
-                .is_some())
+        let suspended = self.get_or("suspended", false).await?;
+        let merged_into: Option<String> = self.state.storage().get("merged_into").await?;
+        Ok(is_closed_or_merged_state(suspended, merged_into.as_deref()))
     }
 
-    /// Best-effort one-time D1 lookup of historical credited `payments` for a legacy DO
-    /// missing `free_balance`. Runs at most once per legacy account.
-    async fn query_legacy_paid_deposits_d1(&self) -> i64 {
+    /// Authoritative one-time D1 lookup of historical credited `payments` for a legacy DO
+    /// missing `free_balance`. Propagates storage/D1 errors instead of silently returning `0`
+    /// so transient D1 outages can NEVER convert a legacy user's paid balance into free credits.
+    async fn query_legacy_paid_deposits_d1(&self) -> Result<i64> {
         #[derive(serde::Deserialize)]
         struct SumRow {
             paid_sum: i64,
         }
-        let Ok(Some(address)) = self.state.storage().get::<String>("address").await else {
-            return 0;
+        let Some(address) = self.state.storage().get::<String>("address").await? else {
+            return Ok(0);
         };
         let addr = address.trim();
         if addr.is_empty() {
-            return 0;
+            return Ok(0);
         }
-        let Ok(db) = self.env.d1(crate::D1_BINDING) else {
-            return 0;
-        };
-        let Ok(stmt) = db
+        let db = self.env.d1(crate::D1_BINDING)?;
+        let stmt = db
             .prepare(
                 "SELECT COALESCE(SUM(CASE WHEN status = 'credited' THEN points ELSE 0 END), 0) AS paid_sum \
                  FROM payments \
                  WHERE address = ?1 OR address IN (SELECT id FROM users_v2 WHERE account_do_key = ?1)",
             )
-            .bind(&[addr.into()])
-        else {
-            return 0;
-        };
-        stmt.first::<SumRow>(None)
-            .await
-            .ok()
-            .flatten()
-            .map_or(0, |r| r.paid_sum.max(0))
+            .bind(&[addr.into()])?;
+        let row = stmt.first::<SumRow>(None).await?;
+        Ok(row.map_or(0, |r| r.paid_sum.max(0)))
     }
 
     /// Materialize a single explicit funding basis (`free_balance`, `airdrop_balance`, and
     /// active plan `plan_paid_real` / `plan_paid_airdrop`) ONCE for legacy pre-upgrade DOs
     /// missing the `free_balance` key before their first mutation.
-    /// No-op on already-tracked accounts and truly cold/uninitialized accounts.
+    /// No-op on already-tracked accounts, closed/merged accounts, and truly cold/uninitialized accounts.
+    ///
+    /// Concurrency safety: external D1 I/O yields the DO input gate, so after `query_legacy_paid_deposits_d1`
+    /// resolves we ALWAYS re-check `free_balance.is_none()` and `is_closed_or_merged()` and reload
+    /// live `balance`/`airdrop_balance`/`merged_paid_in`/`plan_paid*` before persisting.
     async fn ensure_legacy_balance_basis(&self, policy: &Policy) -> Result<()> {
         let storage = self.state.storage();
-        if storage.get::<i64>("free_balance").await?.is_some() {
+        if storage.get::<i64>("free_balance").await?.is_some() || self.is_closed_or_merged().await? {
             return Ok(());
         }
         let initialized = storage.get::<bool>("init").await?.is_some();
@@ -2455,14 +2610,25 @@ impl UserAccount {
         if !initialized && balance == 0 && active_plan.is_none() {
             return Ok(());
         }
-        let airdrop_balance: i64 = self.get_or("airdrop_balance", 0).await?;
-        let merged_paid_in: i64 = self.get_or("merged_paid_in", 0).await?;
         let legacy_paid_deposits = self.query_legacy_paid_deposits_d1().await;
-        let legacy_paid_in = legacy_paid_deposits
-            .max(0)
-            .saturating_add(merged_paid_in.max(0));
+
+        // Re-check tracking/closure and reload live DO state AFTER the external D1 await
+        // so concurrent mutations or a concurrent `merge_drain` can never be overwritten.
+        let post_free_balance: Option<i64> = storage.get("free_balance").await?;
+        let post_closed = self.is_closed_or_merged().await?;
+        let post_initialized = storage.get::<bool>("init").await?.is_some();
+        let post_balance: i64 = self.get_or("balance", 0).await?.max(0);
+        let post_airdrop_balance: i64 = self.get_or("airdrop_balance", 0).await?;
+        let post_merged_paid_in: i64 = self.get_or("merged_paid_in", 0).await?;
+        let post_plan_id: Option<String> = storage.get("plan").await?;
+        let post_now = now_secs();
+        let post_period_end: u64 = self.get_or("period_end", 0).await?;
+        let post_active_plan = post_plan_id
+            .as_deref()
+            .filter(|_| post_period_end > post_now)
+            .and_then(config::plan);
         let (plan_active, plan_paid, tracked_plan_paid_real, tracked_plan_paid_airdrop) =
-            if let Some(plan) = active_plan {
+            if let Some(plan) = post_active_plan {
                 let paid: i64 = self.get_or("plan_paid", plan.price_points).await?;
                 let paid_real: Option<i64> = storage.get("plan_paid_real").await?;
                 let paid_airdrop: Option<i64> = storage.get("plan_paid_airdrop").await?;
@@ -2470,17 +2636,23 @@ impl UserAccount {
             } else {
                 (false, 0, None, None)
             };
-        let basis = compute_legacy_funding_basis(
-            initialized,
-            balance,
-            airdrop_balance,
+        let Some(basis) = plan_legacy_basis_persist(
+            legacy_paid_deposits,
+            post_free_balance,
+            post_closed,
+            post_initialized,
+            post_balance,
+            post_airdrop_balance,
+            post_merged_paid_in,
             policy.signup_points,
-            legacy_paid_in,
             plan_active,
             plan_paid,
             tracked_plan_paid_real,
             tracked_plan_paid_airdrop,
-        );
+        )?
+        else {
+            return Ok(());
+        };
         let mut fields = serde_json::json!({
             "free_balance": basis.free_balance,
             "airdrop_balance": basis.airdrop_balance,
@@ -2506,6 +2678,12 @@ impl UserAccount {
             return json(&self.status_resp(policy).await?, 200);
         }
         self.ensure_legacy_balance_basis(policy).await?;
+        if self.is_closed_or_merged().await? {
+            return Response::error("account is suspended or merged", 409);
+        }
+        if storage.get::<bool>(&marker).await?.is_some() {
+            return json(&self.status_resp(policy).await?, 200);
+        }
         let now = now_secs();
         let (id, end) = match req.plan.as_str() {
             "none" => ("", 0),
@@ -3123,7 +3301,7 @@ impl UserAccount {
             self.ensure_init(policy).await?;
             self.ensure_legacy_balance_basis(policy).await?;
         }
-        if self.get_or("banned", false).await? || self.get_or("suspended", false).await? {
+        if self.get_or("banned", false).await? || self.is_closed_or_merged().await? {
             return Response::error("banned or suspended", 403);
         }
         let storage = self.state.storage();
@@ -3335,7 +3513,7 @@ impl UserAccount {
     async fn reserve(&self, req: ChargeReq, policy: &Policy) -> Result<Response> {
         self.ensure_init(policy).await?;
         self.ensure_legacy_balance_basis(policy).await?;
-        if self.get_or("banned", false).await? || self.get_or("suspended", false).await? {
+        if self.get_or("banned", false).await? || self.is_closed_or_merged().await? {
             return Response::error("banned or suspended", 403);
         }
         let storage = self.state.storage();
@@ -3565,8 +3743,8 @@ impl UserAccount {
         };
         holds_db.exec(
             "INSERT INTO charge_holds \
-             (hold_id, is_guest, kind, source, cost, free_cost, airdrop_cost, day, path, win_start, free_hash, created_at) \
-             VALUES (?1, 0, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+             (hold_id, is_guest, kind, source, cost, free_cost, airdrop_cost, split_tracked, day, path, win_start, free_hash, created_at) \
+             VALUES (?1, 0, ?2, ?3, ?4, ?5, ?6, 1, ?7, ?8, ?9, ?10, ?11)",
             vec![
                 hold_id.clone().into(),
                 req.kind.name().into(),
@@ -3630,12 +3808,32 @@ impl UserAccount {
         }
         day_map.insert(hold.path, now);
         let total_views: i64 = self.get_or("total_views", 0).await? + 1;
-        // Bucket debits (`balance`, `free_balance`, `airdrop_balance`) were already applied
-        // atomically in `reserve()`; `commit()` only finalizes dedupe & total view count.
-        let fields = serde_json::json!({
+        // For tracked holds (`split_tracked == true`), bucket debits (`balance`, `free_balance`,
+        // `airdrop_balance`) were already applied atomically in `reserve()`.
+        // For pre-upgrade legacy holds (`split_tracked == false`), conservatively clamp KV buckets
+        // to `balance` without reducing `min(free, balance)` so `paid_balance` can never increase.
+        let mut fields = serde_json::json!({
             (day_key): day_map,
             "total_views": total_views,
         });
+        if !hold.split_tracked && hold.source == "balance" && hold.cost > 0 {
+            let tracked_fb: Option<i64> = storage.get("free_balance").await?;
+            let tracked_ab: Option<i64> = storage.get("airdrop_balance").await?;
+            if tracked_fb.is_some() || tracked_ab.is_some() {
+                let cur_bal: i64 = self.get_or("balance", 0).await?;
+                let (clamped_fb, clamped_ab) = clamp_legacy_commit_buckets(
+                    cur_bal,
+                    tracked_fb.unwrap_or(0),
+                    tracked_ab.unwrap_or(0),
+                );
+                if tracked_fb.is_some() {
+                    fields["free_balance"] = clamped_fb.into();
+                }
+                if tracked_ab.is_some() {
+                    fields["airdrop_balance"] = clamped_ab.into();
+                }
+            }
+        }
         self.write_fields(fields).await?;
         let _ = self.reclaim_expired_holds(now as i64, false).await;
         Response::ok("")
@@ -3689,6 +3887,11 @@ impl UserAccount {
             self.ensure_init(policy).await?;
         }
         self.ensure_legacy_balance_basis(policy).await?;
+        // Re-check closure AFTER the external D1 await inside `ensure_legacy_balance_basis()`
+        // so an interleaved `merge_drain` can never be credited after being drained.
+        if self.is_closed_or_merged().await? {
+            return Response::error("account is suspended or merged", 409);
+        }
         let storage = self.state.storage();
         let marker = format!("credit:{}", req.key);
         let credit_type_marker = format!("credit_type:{}", req.key);
@@ -3777,6 +3980,9 @@ impl UserAccount {
         // subscription purchase so stale holds never cause spurious 402s (Cycle 3 H4).
         self.reclaim_expired_holds(now as i64, true).await?;
         self.ensure_legacy_balance_basis(policy).await?;
+        if self.get_or("banned", false).await? || self.is_closed_or_merged().await? {
+            return Response::error("account banned or suspended", 403);
+        }
         let current: Option<String> = storage.get("plan").await?;
         let period_end: u64 = self.get_or("period_end", 0).await?;
 
@@ -3830,6 +4036,9 @@ impl UserAccount {
         // Force-reclaim any expired uncommitted holds so the returned balance is up to date.
         self.reclaim_expired_holds(now as i64, true).await?;
         self.ensure_legacy_balance_basis(policy).await?;
+        if self.get_or("banned", false).await? || self.is_closed_or_merged().await? {
+            return Response::error("account banned or suspended", 403);
+        }
         let current: Option<String> = storage.get("plan").await?;
         let period_end: u64 = self.get_or("period_end", 0).await?;
 
@@ -4021,6 +4230,10 @@ impl UserAccount {
         }
         self.ensure_init(policy).await?;
         self.ensure_legacy_balance_basis(policy).await?;
+        // Re-check ban/closure AFTER the external D1 await inside `ensure_legacy_balance_basis()`.
+        if self.get_or("banned", false).await? || self.is_closed_or_merged().await? {
+            return Response::error("preserved account is banned or suspended", 403);
+        }
         let storage = self.state.storage();
         let marker = format!("merge_in:{}", req.merge_id);
         let balance: i64 = self.get_or("balance", 0).await?;
@@ -4041,7 +4254,7 @@ impl UserAccount {
         let add_views = req.total_views.max(0);
         let next_balance = balance.saturating_add(add_total);
         let next_views = total_views.saturating_add(add_views);
-        let merged_paid_in: i64 = self.get_or("merged_paid_in", 0).await?;
+        let merged_paid_in: i64 = self.get_or("merged_paid_in", 0).await?.max(0);
         let non_d1_paid_delta = merged_paid_in_delta(add_paid, req.reassigned_d1_paid_deposits);
         let cur_free: i64 = self.get_or("free_balance", 0).await?.clamp(0, next_balance);
         let cur_airdrop: i64 = self.get_or("airdrop_balance", 0).await?.max(0);
@@ -4068,6 +4281,9 @@ impl UserAccount {
     }
 
     async fn ban(&self, req: BanReq, policy: &Policy) -> Result<Response> {
+        if self.is_closed_or_merged().await? {
+            return Response::error("account is suspended or merged", 409);
+        }
         self.state.storage().put("banned", req.banned).await?;
         if req.banned {
             // Immediately revoke ALL active revocable `v2` sessions + legacy cookies on ban (H8).
@@ -4304,17 +4520,15 @@ impl UserAccount {
         let db = self.ensure_session_tables(now)?;
         let c: Vec<CountRow> = db
             .exec(
-                "SELECT COUNT(*) AS n FROM sessions WHERE sid = ?1 AND revoked_at IS NULL",
-                vec![req.sid.clone().into()],
+                "SELECT COUNT(*) AS n FROM sessions WHERE sid = ?1 AND revoked_at IS NULL AND expires_at > ?2",
+                vec![req.sid.clone().into(), now.into()],
             )?
             .to_array()?;
         let affected = c.first().map_or(0, |r| r.n.max(0) as u64);
-        if affected > 0 {
-            db.exec(
-                "UPDATE sessions SET revoked_at = ?1 WHERE sid = ?2 AND revoked_at IS NULL",
-                vec![now.into(), req.sid.clone().into()],
-            )?;
-        }
+        db.exec(
+            "UPDATE sessions SET revoked_at = ?1 WHERE sid = ?2 AND revoked_at IS NULL",
+            vec![now.into(), req.sid.clone().into()],
+        )?;
         if let Some(actor) = explicit_admin_actor(req.actor.as_deref()) {
             let detail = admin_event_detail_session_revoke(&req.sid, &actor);
             self.record_admin_event("session_revoke", &actor, &detail, now);
@@ -4330,34 +4544,22 @@ impl UserAccount {
         struct CountRow {
             n: i64,
         }
-        #[derive(serde::Deserialize)]
-        struct LegacyRow {
-            revoked_all_before: i64,
-        }
         let mut count: u64 = 0;
         let has_selective = is_selective_revoke(req);
 
         if !has_selective {
             let c: Vec<CountRow> = db
                 .exec(
-                    "SELECT COUNT(*) AS n FROM sessions WHERE revoked_at IS NULL",
-                    None,
+                    "SELECT COUNT(*) AS n FROM sessions WHERE revoked_at IS NULL AND expires_at > ?1",
+                    vec![now.into()],
                 )?
                 .to_array()?;
             db.exec(
                 "UPDATE sessions SET revoked_at = ?1 WHERE revoked_at IS NULL",
                 vec![now.into()],
             )?;
-            // Also invalidate any legacy cutover sessions that lack a `sid`.
-            let prior: Vec<LegacyRow> = db
-                .exec(
-                    "SELECT revoked_all_before FROM user_safety_state WHERE id = 1",
-                    None,
-                )?
-                .to_array()?;
-            let legacy_was_active = prior
-                .first()
-                .is_none_or(|r| r.revoked_all_before == 0);
+            // Also invalidate any legacy cutover sessions that lack a `sid` without
+            // synthesizing a fake `revoked = 1` count when zero active v2 sessions exist.
             db.exec(
                 "INSERT INTO user_safety_state (id, revoked_all_before) VALUES (1, ?1) \
                  ON CONFLICT(id) DO UPDATE SET \
@@ -4365,16 +4567,13 @@ impl UserAccount {
                 vec![legacy_cutoff.into()],
             )?;
             count = c.first().map_or(0, |r| r.n.max(0) as u64);
-            if legacy_was_active && count == 0 {
-                count = 1;
-            }
         } else {
             // Apply all requested selective revocations atomically in one DO turn (Cycle 2 B-2 / Cycle 3 H3).
             if let Some(ident) = req.identity_key.as_deref() {
                 let c: Vec<CountRow> = db
                     .exec(
-                        "SELECT COUNT(*) AS n FROM sessions WHERE identity_key = ?1 AND revoked_at IS NULL",
-                        vec![ident.into()],
+                        "SELECT COUNT(*) AS n FROM sessions WHERE identity_key = ?1 AND revoked_at IS NULL AND expires_at > ?2",
+                        vec![ident.into(), now.into()],
                     )?
                     .to_array()?;
                 db.exec(
@@ -4386,8 +4585,8 @@ impl UserAccount {
             if req.strict_only {
                 let c: Vec<CountRow> = db
                     .exec(
-                        "SELECT COUNT(*) AS n FROM sessions WHERE strict_age_ok != 0 AND revoked_at IS NULL",
-                        None,
+                        "SELECT COUNT(*) AS n FROM sessions WHERE strict_age_ok != 0 AND revoked_at IS NULL AND expires_at > ?1",
+                        vec![now.into()],
                     )?
                     .to_array()?;
                 db.exec(
@@ -4399,8 +4598,8 @@ impl UserAccount {
             if let Some(sid) = req.revoke_sid.as_deref() {
                 let c: Vec<CountRow> = db
                     .exec(
-                        "SELECT COUNT(*) AS n FROM sessions WHERE sid = ?1 AND revoked_at IS NULL",
-                        vec![sid.into()],
+                        "SELECT COUNT(*) AS n FROM sessions WHERE sid = ?1 AND revoked_at IS NULL AND expires_at > ?2",
+                        vec![sid.into(), now.into()],
                     )?
                     .to_array()?;
                 db.exec(
@@ -4410,24 +4609,12 @@ impl UserAccount {
                 count = count.saturating_add(c.first().map_or(0, |r| r.n.max(0) as u64));
             }
             if req.invalidate_legacy {
-                let prior: Vec<LegacyRow> = db
-                    .exec(
-                        "SELECT revoked_all_before FROM user_safety_state WHERE id = 1",
-                        None,
-                    )?
-                    .to_array()?;
-                let legacy_was_active = prior
-                    .first()
-                    .is_none_or(|r| r.revoked_all_before == 0);
                 db.exec(
                     "INSERT INTO user_safety_state (id, revoked_all_before) VALUES (1, ?1) \
                      ON CONFLICT(id) DO UPDATE SET \
                         revoked_all_before = MAX(user_safety_state.revoked_all_before, excluded.revoked_all_before)",
                     vec![legacy_cutoff.into()],
                 )?;
-                if legacy_was_active {
-                    count = count.saturating_add(1);
-                }
             }
         }
         Ok(count)
@@ -6455,5 +6642,150 @@ mod tests {
         let refreshed = cache.get(t1 + 1_000).expect("hit after refresh");
         assert!(refreshed.login_required);
         assert!(cache.get(t1 + SETTINGS_CACHE_TTL_MS).is_none());
+    }
+
+    #[test]
+    fn n1_merged_paid_in_delta_never_returns_negative() {
+        // When an abandoned account spent part of its D1 deposits before merging
+        // (paid_points < reassigned_d1_paid_deposits), the delta MUST clamp at 0
+        // instead of subtracting from prior `merged_paid_in`.
+        assert_eq!(merged_paid_in_delta(30, 100), 0);
+        assert_eq!(merged_paid_in_delta(0, 20_000), 0);
+        assert_eq!(merged_paid_in_delta(-50, 100), 0);
+        assert_eq!(merged_paid_in_delta(20_000, 20_000), 0);
+        assert_eq!(merged_paid_in_delta(25_000, 20_000), 5_000);
+        assert_eq!(merged_paid_in_delta(10_000, -500), 10_000);
+    }
+
+    #[test]
+    fn n2_legacy_basis_propagates_d1_errors_and_rechecks_post_await_state() {
+        // 1. Transient D1 error MUST propagate `Err` and never collapse paid balance into free.
+        let d1_err = plan_legacy_basis_persist(
+            Err("D1 transient outage"),
+            None,
+            false,
+            true,
+            23_000,
+            0,
+            0,
+            3_000,
+            false,
+            0,
+            None,
+            None,
+        );
+        assert!(d1_err.is_err());
+
+        // 2. If another concurrent turn materialized `free_balance` during the D1 await -> skip.
+        let already_tracked = plan_legacy_basis_persist::<&str>(
+            Ok(20_000),
+            Some(3_000),
+            false,
+            true,
+            23_000,
+            0,
+            0,
+            3_000,
+            false,
+            0,
+            None,
+            None,
+        )
+        .unwrap();
+        assert_eq!(already_tracked, None);
+
+        // 3. If a concurrent `merge_drain` closed/merged the account during the D1 await -> skip.
+        assert!(is_closed_or_merged_state(true, None));
+        assert!(is_closed_or_merged_state(false, Some("usr:target")));
+        assert!(!is_closed_or_merged_state(false, None));
+        let drained = plan_legacy_basis_persist::<&str>(
+            Ok(20_000),
+            None,
+            true,
+            true,
+            0,
+            0,
+            0,
+            3_000,
+            false,
+            0,
+            None,
+            None,
+        )
+        .unwrap();
+        assert_eq!(drained, None);
+
+        // 4. Reloaded live post-await balance/airdrop/plan values govern the persisted basis.
+        let basis = plan_legacy_basis_persist::<&str>(
+            Ok(20_000),
+            None,
+            false,
+            true,
+            25_000, // e.g., +2,000 airdrop landed concurrently
+            2_000,
+            0,
+            3_000,
+            false,
+            0,
+            None,
+            None,
+        )
+        .unwrap()
+        .expect("basis computed");
+        assert_eq!(basis.paid_balance, 20_000);
+        assert_eq!(basis.airdrop_balance, 2_000);
+        assert_eq!(basis.free_balance, 3_000);
+    }
+
+    #[test]
+    fn r1_legacy_untracked_holds_never_launder_paid_balance_and_odd_proration_preserves_paid_buckets() {
+        // 1. Pre-upgrade legacy hold (`split_tracked == false`) on 100% free user:
+        //    Old `reserve(40)` set bal=60 leaving free=100 untouched. Release MUST NOT clamp
+        //    free down to 60 and mint 40 paid!
+        let (b, f, a) = restore_hold_balance_split_with_tracking(60, 100, 0, 40, 0, 0, false);
+        assert_eq!((b, f, a), (100, 100, 0));
+        assert_eq!(compute_balance_split(b, f, a), (0, 0, 100));
+
+        // 2. Overlapping legacy (`split_tracked == false`) + new (`split_tracked == true`) holds:
+        //    Start bal=100, free=100. Old reserve(40) -> bal=60, free=100.
+        //    New reserve(40) -> bal=20, free=20, fc=40.
+        //    Old hold releases -> conservatively restores 40 to free (bal=60, free=60, paid=0).
+        let (b1, f1, a1) = restore_hold_balance_split_with_tracking(20, 20, 0, 40, 0, 0, false);
+        assert_eq!((b1, f1, a1), (60, 60, 0));
+        assert_eq!(compute_balance_split(b1, f1, a1), (0, 0, 60));
+        //    New hold releases -> restores exact fc=40 (bal=100, free=100, paid=0).
+        let (b2, f2, a2) = restore_hold_balance_split_with_tracking(b1, f1, a1, 40, 40, 0, true);
+        assert_eq!((b2, f2, a2), (100, 100, 0));
+        assert_eq!(compute_balance_split(b2, f2, a2), (0, 0, 100));
+
+        // 3. Pre-upgrade hold on 100% airdrop user (`bal=60, free=0, airdrop=100, cost=40`):
+        //    Restores the unclamped 40 overflow back into airdrop with zero paid minted!
+        let (ba, fa, aa) = restore_hold_balance_split_with_tracking(60, 0, 100, 40, 0, 0, false);
+        assert_eq!((ba, fa, aa), (100, 0, 100));
+        assert_eq!(compute_balance_split(ba, fa, aa), (0, 100, 0));
+
+        // 4. Pre-upgrade hold on 100% paid user (`bal=90, free=0, airdrop=0, cost=10`):
+        //    Conservative restoration never inflates paid (`paid_after == 90 <= 90`).
+        let (bp, fp, ap) = restore_hold_balance_split_with_tracking(90, 0, 0, 10, 0, 0, false);
+        assert_eq!((bp, fp, ap), (100, 10, 0));
+        assert_eq!(compute_balance_split(bp, fp, ap), (90, 0, 10));
+
+        // 5. Legacy commit clamp brings `free + airdrop <= balance` back in invariant without
+        //    ever increasing `paid_balance`.
+        assert_eq!(clamp_legacy_commit_buckets(60, 100, 0), (60, 0));
+        assert_eq!(clamp_legacy_commit_buckets(20, 20, 0), (20, 0));
+        assert_eq!(clamp_legacy_commit_buckets(50, 30, 70), (30, 20));
+
+        // 6. Odd-split `prorated_refund_split` rounding residue:
+        //    50 paid + 50 airdrop (0 free), 1/3 remaining -> total=33, floors=16+16 -> +1 residue
+        //    goes to `paid_real` (17, 16, 0), NEVER leaking into `refund_free`!
+        assert_eq!(prorated_refund_split(100, 50, 50, 3, 1), (33, 17, 16, 0));
+        //    0 paid + 50 airdrop + 50 free, 1/3 remaining -> +1 residue goes to `paid_airdrop` (0, 17, 16).
+        assert_eq!(prorated_refund_split(100, 0, 50, 3, 1), (33, 0, 17, 16));
+        //    0 paid + 0 airdrop + 100 free, 1/3 remaining -> all 33 free.
+        assert_eq!(prorated_refund_split(100, 0, 0, 3, 1), (33, 0, 0, 33));
+        //    1 paid + 0 airdrop + 99 free, 99/100 remaining -> total=99, paid floor=0, free floor=98,
+        //    residue=1 capped by `paid_real=1` -> (99, 1, 0, 98).
+        assert_eq!(prorated_refund_split(100, 1, 0, 100, 99), (99, 1, 0, 98));
     }
 }

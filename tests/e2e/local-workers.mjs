@@ -406,6 +406,63 @@ if (appliedQuery && appliedQuery.success === false) {
 }
 const appliedMigrations = new Set((appliedQuery.results || []).map((row) => row.filename));
 
+// Baseline already-applied migrations on pre-existing unjournaled `MF_PERSIST_DIR` databases
+// created before `_local_e2e_migrations` existed so `0004_policy_v3.sql` / `0006_account_merges.sql`
+// don't fail on duplicate `ALTER TABLE` columns while any newer migrations (e.g. `0007`) still run.
+const baselined = [];
+if (appliedMigrations.size === 0) {
+  const tablesQuery = await db
+    .prepare("SELECT name FROM sqlite_master WHERE type = 'table'")
+    .all();
+  const existingTables = new Set((tablesQuery.results || []).map((row) => row.name));
+  const usersV2Cols = new Set();
+  if (existingTables.has('users_v2')) {
+    const colsQuery = await db.prepare('PRAGMA table_info(users_v2)').all();
+    for (const row of colsQuery.results || []) {
+      if (row && typeof row.name === 'string') {
+        usersV2Cols.add(row.name);
+      }
+    }
+  }
+  const hasExistingSchema =
+    existingTables.has('users') ||
+    existingTables.has('site_settings') ||
+    existingTables.has('users_v2') ||
+    existingTables.has('provider_secret_versions') ||
+    existingTables.has('account_merges') ||
+    existingTables.has('user_hidden_items');
+  if (hasExistingSchema) {
+    const isAlreadyApplied = (filename) => {
+      if (filename.startsWith('0001_')) return existingTables.has('users');
+      if (filename.startsWith('0002_')) return existingTables.has('site_settings');
+      if (filename.startsWith('0003_')) return existingTables.has('users_v2');
+      if (filename.startsWith('0004_')) return usersV2Cols.has('pref_version');
+      if (filename.startsWith('0005_')) return existingTables.has('provider_secret_versions');
+      if (filename.startsWith('0006_')) {
+        return usersV2Cols.has('merged_into') || existingTables.has('account_merges');
+      }
+      if (filename.startsWith('0007_')) return existingTables.has('user_hidden_items');
+      return false;
+    };
+    const nowSecs = Math.floor(Date.now() / 1000);
+    const baselineStmts = [];
+    for (const file of migrationFiles) {
+      if (isAlreadyApplied(file)) {
+        baselineStmts.push(
+          db
+            .prepare('INSERT OR IGNORE INTO _local_e2e_migrations (filename, applied_at) VALUES (?, ?)')
+            .bind(file, nowSecs)
+        );
+        appliedMigrations.add(file);
+        baselined.push(file);
+      }
+    }
+    if (baselineStmts.length > 0) {
+      await db.batch(baselineStmts);
+    }
+  }
+}
+
 const newlyApplied = [];
 let skippedCount = 0;
 for (const file of migrationFiles) {
@@ -439,6 +496,8 @@ for (const file of migrationFiles) {
 console.log(
   `[local-dev-workers] D1 migrations ready: applied=${newlyApplied.length}${
     newlyApplied.length ? ` [${newlyApplied.join(', ')}]` : ''
+  }, baselined=${baselined.length}${
+    baselined.length ? ` [${baselined.join(', ')}]` : ''
   }, skipped=${skippedCount}, total=${migrationFiles.length}`
 );
 

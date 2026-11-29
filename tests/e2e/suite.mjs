@@ -1165,17 +1165,24 @@ try {
       const cardsBefore = [...document.querySelectorAll('.u-hidden-card')];
       const firstCard = cardsBefore[0];
       const cardText = firstCard?.innerText || '';
-      let peekToggled = true;
+      let peekToggled = false;
       const peekBtn = firstCard?.querySelector('.u-hidden-peek-btn');
       if (peekBtn) {
         const beforeLbl = peekBtn.textContent.trim();
         peekBtn.click();
         await new Promise(r => setTimeout(r, 150));
         const afterLbl = peekBtn.textContent.trim();
-        const isPeeked = Boolean(firstCard.querySelector('.u-hidden-thumb-img.is-peeked'));
+        const isPeeked = Boolean(
+          firstCard.querySelector('.u-hidden-thumb-img.is-peeked, video.u-hidden-thumb-video')
+        );
         peekBtn.click();
         await new Promise(r => setTimeout(r, 150));
-        peekToggled = beforeLbl === 'Peek' && afterLbl === 'Re-blur' && isPeeked;
+        const restoredLbl = peekBtn.textContent.trim();
+        peekToggled =
+          beforeLbl === 'Peek' &&
+          afterLbl === 'Re-blur' &&
+          isPeeked &&
+          restoredLbl === 'Peek';
       }
       return {
         activeTabText,
@@ -1216,6 +1223,7 @@ try {
         hiddenTabCheck.activeTabText.includes('Hidden / Blurred Items') &&
         hiddenTabCheck.cardCount >= 1 &&
         hiddenTabCheck.hasExpectedId &&
+        hiddenTabCheck.hasPeekBtn &&
         hiddenTabCheck.peekToggled &&
         unhideCheck.remainingCards === 0 &&
         coversAfterUnhide === 0,
@@ -1223,40 +1231,76 @@ try {
     );
 
     // 5i. Admin `/admin#accounts` 4-tab Manage Account Modal + Airdrop credit (#78)
+    // Fetch the created SIWS account's exact `user_id` from `/user/api/me` before mutating
+    // in `/admin#accounts` so we never click a stale unfiltered row or airdrop the wrong user.
+    const siwsMe = await evalJs(`
+      const r = await fetch('/user/api/me', { credentials: 'include' });
+      if (!r.ok) throw new Error('GET /user/api/me failed: ' + r.status);
+      return await r.json();
+    `);
+    const targetUserId = String(siwsMe?.user_id || '').trim();
+    if (!targetUserId) {
+      throw new Error('Could not resolve created SIWS user_id from /user/api/me');
+    }
+
     await navigate(
       `${ORIGIN}/admin#accounts`,
       `document.body.innerText.includes('Total Accounts') && document.querySelector('.adm-filter-bar--accounts input[type="search"]') !== null`
     );
     const adminAccountsCheck = await evalJs(`
-      const targetWallet = ${JSON.stringify(solAddress)};
+      const targetUserId = ${JSON.stringify(targetUserId)};
       const searchInput = document.querySelector('.adm-filter-bar--accounts input[type="search"]');
       const filterBtn = document.querySelector('.adm-filter-bar--accounts button[type="submit"]');
       if (!searchInput || !filterBtn) throw new Error('Accounts filter bar not found');
       const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set;
-      setter.call(searchInput, targetWallet);
+      setter.call(searchInput, targetUserId);
       searchInput.dispatchEvent(new Event('input', { bubbles: true }));
       filterBtn.click();
 
       const deadline = Date.now() + 12000;
       let manageBtn = null;
       while (Date.now() < deadline) {
-        manageBtn = [...document.querySelectorAll('tbody button')].find(b => b.textContent.trim() === 'Manage');
-        if (manageBtn) break;
+        const rows = [...document.querySelectorAll('tbody tr')];
+        const matchingRow = rows.find((tr) =>
+          [...tr.querySelectorAll('[title]')].some((el) => el.getAttribute('title') === targetUserId) ||
+          tr.innerText.includes(targetUserId)
+        );
+        if (matchingRow) {
+          manageBtn = [...matchingRow.querySelectorAll('button')].find(
+            (b) => b.textContent.trim() === 'Manage'
+          );
+          if (manageBtn) break;
+        }
         await new Promise(r => setTimeout(r, 200));
       }
-      if (!manageBtn) throw new Error('Manage button for SIWS account not found');
+      if (!manageBtn) throw new Error('Manage button for SIWS user_id ' + targetUserId + ' not found');
       manageBtn.click();
 
       const modalDeadline = Date.now() + 12000;
+      let modalUserId = '';
       while (Date.now() < modalDeadline) {
         const dlg = document.querySelector('.adm-modal-shell[role="dialog"]');
         const tabs = dlg ? [...dlg.querySelectorAll('.adm-modal-tabs [role="tab"]')] : [];
-        if (dlg && tabs.length === 4 && (dlg.innerText.includes('Airdrop') || dlg.innerText.includes('Paid'))) break;
+        const uidChip = dlg?.querySelector('[data-user-id]');
+        modalUserId = uidChip?.getAttribute('data-user-id') || '';
+        if (
+          dlg &&
+          tabs.length === 4 &&
+          modalUserId === targetUserId &&
+          (dlg.innerText.includes('Airdrop') || dlg.innerText.includes('Paid'))
+        ) {
+          break;
+        }
         await new Promise(r => setTimeout(r, 150));
       }
 
       const dlg = document.querySelector('.adm-modal-shell[role="dialog"]');
       if (!dlg) throw new Error('AccountManageModal did not open');
+      if (modalUserId !== targetUserId) {
+        throw new Error(
+          'AccountManageModal opened for wrong user_id: expected ' + targetUserId + ', got ' + modalUserId
+        );
+      }
       const tabEls = [...dlg.querySelectorAll('.adm-modal-tabs [role="tab"]')];
       const tabLabels = tabEls.map(t => t.textContent.trim());
       const clickModalTab = async (name) => {
@@ -1315,6 +1359,8 @@ try {
       const modalClosed = !document.querySelector('.adm-modal-shell[role="dialog"]');
 
       return {
+        targetUserId,
+        modalUserId,
         tabLabels,
         overviewLoaded,
         securityLoaded,
@@ -1329,7 +1375,8 @@ try {
     await screenshot('e2e_admin_accounts_modal_airdrop.png');
     check(
       '5i. Admin /admin#accounts opens 4-tab Manage Modal & applies +5,000 Airdrop credit',
-      adminAccountsCheck.tabLabels.length === 4 &&
+      adminAccountsCheck.modalUserId === targetUserId &&
+        adminAccountsCheck.tabLabels.length === 4 &&
         adminAccountsCheck.overviewLoaded &&
         adminAccountsCheck.securityLoaded &&
         adminAccountsCheck.billingLoaded &&

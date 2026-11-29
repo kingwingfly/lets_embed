@@ -84,8 +84,7 @@ pub fn Lightbox(post: PostItem, lightbox: RwSignal<Option<PostItem>>) -> impl In
     let need_images = initial_img_len < expected_img_count;
     let need_videos = initial_vid_len < expected_vid_count;
 
-    let images_sig: RwSignal<Vec<ProjectedImage>> = RwSignal::new(post.images.clone());
-    let viewer_images: StoredValue<Vec<ProjectedImage>> = StoredValue::new(post.images);
+    let images_sig: RwSignal<Vec<ProjectedImage>> = RwSignal::new(post.images);
     let videos_sig: RwSignal<Vec<ProjectedVideo>> = RwSignal::new(post.videos);
     let images_err: RwSignal<Option<String>> = RwSignal::new(None);
     let title = post.title;
@@ -138,7 +137,6 @@ pub fn Lightbox(post: PostItem, lightbox: RwSignal<Option<PostItem>>) -> impl In
                 }
                 images_sig.set(Vec::new());
                 videos_sig.set(Vec::new());
-                viewer_images.set_value(Vec::new());
                 viewer.set(None);
                 lightbox.set(None);
             }
@@ -151,7 +149,6 @@ pub fn Lightbox(post: PostItem, lightbox: RwSignal<Option<PostItem>>) -> impl In
                 match result {
                     Ok(list) => {
                         let new_len = list.len();
-                        viewer_images.set_value(list.clone());
                         images_sig.set(list);
                         images_err.set(None);
                         visible.update(|v| {
@@ -345,6 +342,7 @@ pub fn Lightbox(post: PostItem, lightbox: RwSignal<Option<PostItem>>) -> impl In
                                 <BlurredMediaCard
                                     kind=MediaKind::Video
                                     asset_id=vid_id
+                                    post_id=Some(post_id)
                                     width=*width
                                     height=*height
                                     preview_url=preview_url.clone().unwrap_or_default()
@@ -659,7 +657,6 @@ pub fn Lightbox(post: PostItem, lightbox: RwSignal<Option<PostItem>>) -> impl In
                                                                     class="block w-full p-0 border-0 bg-transparent cursor-zoom-in focus-visible:outline-2 focus-visible:outline-sky-400"
                                                                     style=aspect_style.clone()
                                                                     on:click=move |_| {
-                                                                        viewer_images.set_value(images_sig.get_untracked());
                                                                         viewer.set(Some(i));
                                                                     }
                                                                 >
@@ -689,7 +686,6 @@ pub fn Lightbox(post: PostItem, lightbox: RwSignal<Option<PostItem>>) -> impl In
                                                 ..
                                             } => {
                                                 let open_cb = Callback::new(move |()| {
-                                                    viewer_images.set_value(images_sig.get_untracked());
                                                     viewer.set(Some(i));
                                                 });
                                                 let alt = format!("Image #{img_id}");
@@ -697,6 +693,7 @@ pub fn Lightbox(post: PostItem, lightbox: RwSignal<Option<PostItem>>) -> impl In
                                                     <BlurredMediaCard
                                                         kind=MediaKind::Image
                                                         asset_id=img_id
+                                                        post_id=Some(post_id)
                                                         width=w
                                                         height=h
                                                         preview_url=preview_url.unwrap_or_default()
@@ -805,7 +802,7 @@ pub fn Lightbox(post: PostItem, lightbox: RwSignal<Option<PostItem>>) -> impl In
 
         {move || viewer_open.get().then(|| view! {
             <Viewer
-                images=viewer_images
+                images=images_sig
                 index=viewer
                 post_id=post_id
                 on_navigate=Callback::new(move |_| lightbox.set(None))
@@ -827,25 +824,16 @@ async fn fetch_post_meta(post_id: i64) -> Result<PostMeta, ServerFnError> {
     let ctx = RequestSafetyContext::from_leptos_context(&state)?;
     let State(engine): State<Arc<Engine>> = extract_with_state(&state).await?;
 
-    if ctx.policy.is_enabled() {
-        let has_displayable = engine
-            .post_has_any_displayable_media(post_id, &ctx.policy, &ctx.caller)
-            .await
-            .map_err(|e| -> ServerFnError {
-                tracing::error!(post_id, "fetch_post_meta safety check failed: {e}");
-                ServerFnError::Response("Failed to load post metadata".to_string())
-            })?;
-        if !has_displayable {
-            return Ok(PostMeta {
-                authors: Vec::new(),
-            });
-        }
-    }
-
-    engine.post_meta(post_id).await.map_err(|e| {
-        tracing::error!(post_id, "fetch_post_meta failed: {e}");
-        ServerFnError::Response("Failed to load post metadata".to_string())
-    })
+    // Load safety projection & authors inside ONE `REPEATABLE READ` snapshot (strictly Clear-only
+    // author projection matching `previews.rs` / `projected_post_album` so blur-only and locked
+    // posts never leak authors).
+    engine
+        .projected_post_meta(post_id, &ctx.policy, &ctx.caller)
+        .await
+        .map_err(|e| {
+            tracing::error!(post_id, "fetch_post_meta failed: {e}");
+            ServerFnError::Response("Failed to load post metadata".to_string())
+        })
 }
 
 #[cfg(feature = "ssr")]
