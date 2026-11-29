@@ -214,7 +214,7 @@ npm ci
 
 2. Deploy `lets-embed-web:cpu` (or `:cuda12` / `:cuda13`) as a Cloud Run service listening on container port **`8080`**.
    - Inside the container, `start.sh` launches `lets-embed-web "$@"` on `127.0.0.1:3000`, polls `GET http://127.0.0.1:3000/health` for up to 60 seconds, and then starts the bundled Pingora `gateway` sidecar on `0.0.0.0:8080` (verifying `Cf-Access-Jwt-Assertion` and setting immutable `Cache-Control` headers strictly on content-hashed `/pkg/*` assets; see [`gateway/README.md`](gateway/README.md)).
-   - Configure the following environment variables (or mount a Cloud Run secret file at `/app/.env`; `lets-embed-web` loads `.env` via `dotenvy` while process env vars take precedence):
+   - Configure the following environment variables. Cloud Run secret files mounted at `/app/.env` are loaded only by `lets-embed-web` (via `dotenvy`, with process env vars taking precedence); **they are NOT read by the sibling Pingora `gateway` process**. Therefore `TEAM_NAME` and `POLICY_AUD` **MUST** be configured as container/process environment variables (not only in `/app/.env`), or Pingora will fail to start:
 
    | Variable | Required | Purpose |
    | :--- | :--- | :--- |
@@ -225,8 +225,8 @@ npm ci
    | `SITE_SECRET` | Yes* | Shared master secret (`>= 32` bytes) deriving `GatewayAssertion`, `MediaCap`, and `InternalApi` keys via HKDF-SHA256 |
    | `GATEWAY_ASSERTION_SECRET`, `MEDIA_CAP_SECRET`, `INTERNAL_API_SECRET` | Optional* | Explicit per-domain overrides (take precedence over `SITE_SECRET`; if `SITE_SECRET` is omitted, all three are required) |
    | `CF_ACCESS_CLIENT_ID`, `CF_ACCESS_CLIENT_SECRET` | Optional | Cloudflare Access service token sent when fetching `POLICY_URL`, if `POLICY_URL` is behind Access |
-   | `TEAM_NAME` | Yes (Pingora) | Cloudflare Zero Trust team name for `gateway` JWT cert lookup (`https://<TEAM_NAME>.cloudflareaccess.com/cdn-cgi/access/certs`) |
-   | `POLICY_AUD` | Yes (Pingora) | Cloudflare Access Application AUD tag protecting the private Cloud Run API origin hostname |
+   | `TEAM_NAME` | Yes (Pingora process env) | **Must be a container/process env var (not only `/app/.env`).** Cloudflare Zero Trust team name for `gateway` JWT cert lookup (`https://<TEAM_NAME>.cloudflareaccess.com/cdn-cgi/access/certs`) |
+   | `POLICY_AUD` | Yes (Pingora process env) | **Must be a container/process env var (not only `/app/.env`).** Cloudflare Access Application AUD tag protecting the private Cloud Run API origin hostname |
 
    Pass model paths or idle timeout as container args if your mounted ONNX paths differ from the defaults (`--clip-text-model`, `--tokenizer`, `--dinov3-model`, `--idle-timeout`).
 
@@ -254,11 +254,12 @@ npm ci
    - `0006_account_merges.sql` — `users_v2.merged_into` tombstone and `account_merges` audit ledger
    - `0007_user_hidden_items.sql` — per-user hidden / disliked (blurred) items (`user_hidden_items`)
 
-   On a **fresh** database, apply every `user_worker/migrations/000*.sql` file in sorted order (which automatically picks up any newer migrations added later):
+   On a **fresh** database, apply every `user_worker/migrations/[0-9][0-9][0-9][0-9]_*.sql` file in sorted order (which automatically covers `0010+` and stops immediately on any SQL error):
 
    ```sh
-   for f in user_worker/migrations/000*.sql; do
-     npx wrangler d1 execute lets-embed --cwd user_worker --remote --file "migrations/$(basename "$f")"
+   set -e
+   for f in user_worker/migrations/[0-9][0-9][0-9][0-9]_*.sql; do
+     npx wrangler d1 execute lets-embed --cwd user_worker --remote --file "migrations/$(basename "$f")" || exit 1
    done
    ```
 
@@ -287,8 +288,10 @@ npx wrangler secret put SITE_SECRET --cwd gateway_worker
 
 `site_access::kdf` derives cryptographically isolated 256-bit keys via RFC 5869 HKDF-SHA256 for `Session`, `MediaCap`, `GatewayAssertion`, `InternalApi`, `AdminAssertion`, `ProviderSecrets`, and `GuestSession`.
 
-- Optional per-domain overrides (take precedence over `SITE_SECRET` for independent zero-downtime rotation): `SESSION_SECRET` (alias `SESSION_V2_SECRET`), `MEDIA_CAP_SECRET`, `GATEWAY_ASSERTION_SECRET`, `INTERNAL_API_SECRET`, `GUEST_SESSION_SECRET`, `ADMIN_ASSERTION_SECRET`, `PROVIDER_SECRETS_KEY`, `PROVIDER_SECRETS_KEY_PREV`, and legacy `JWT_SECRET` (cutover only).
-- **Security invariant:** never bind `PROVIDER_SECRETS_KEY` to `lets-embed-gateway-worker` — provider secrets stay isolated to `lets-embed-user-worker` and `lets-embed-admin-dashboard-worker`.
+- Optional per-domain overrides (take precedence over `SITE_SECRET`): `SESSION_SECRET` / `SESSION_V2_SECRET`, `MEDIA_CAP_SECRET`, `GATEWAY_ASSERTION_SECRET`, `INTERNAL_API_SECRET`, `GUEST_SESSION_SECRET`, `ADMIN_ASSERTION_SECRET`, `PROVIDER_SECRETS_KEY`, `PROVIDER_SECRETS_KEY_PREV` (or `SITE_SECRET_PREV`), and legacy `JWT_SECRET` (cutover only).
+  - **Single active key vs. dual-key rotation:** all signing/auth per-domain overrides (`Session`, `MediaCap`, `GatewayAssertion`, `InternalApi`, `GuestSession`, `AdminAssertion`) use a **single active key** and require coordinated cutover across services. Zero-downtime dual-key rotation applies **only** to AES-256-GCM encrypted provider secrets via `PROVIDER_SECRETS_KEY_PREV` (or `SITE_SECRET_PREV`) + `POST /admin/api/secrets/rotate`.
+  - **Session override precedence:** `gateway_worker` prefers `SESSION_V2_SECRET` over `SESSION_SECRET`, whereas `user_worker` prefers `SESSION_SECRET` over `SESSION_V2_SECRET`. Prefer relying on shared `SITE_SECRET` alone; if you override session signing, set only one name consistently or set both `SESSION_SECRET` and `SESSION_V2_SECRET` to the exact same value on both Workers.
+- **Security invariant:** never bind `PROVIDER_SECRETS_KEY`, `PROVIDER_SECRETS_KEY_PREV`, `SITE_SECRET_PREV`, or legacy `SETTINGS_ENCRYPTION_KEY*` to `lets-embed-gateway-worker` — encrypted provider secrets stay isolated to `lets-embed-user-worker` and `lets-embed-admin-dashboard-worker`.
 
 ### 2. Worker `[vars]` Configuration
 
@@ -346,7 +349,7 @@ You can also run `(cd user_worker && ./build-web.sh)` and `(cd admin_dashboard_w
    - **Auth Providers** — Ethereum/Solana wallets, OAuth2 (Google/GitHub/X/Discord), Email OTP, Telegram, OIDC Age Assurance
    - **Access & Pricing** — wallet-required vs. public browsing, daily free allowances, point prices, subscription plans, and Ethereum/Solana receiving addresses (fresh deployments start with deposits closed)
    - **Geo-Blocking** and **Age & Legal** — country blocks (`451`) and legal documents (`/terms`, `/privacy`, `/dmca`, `/content-policy`)
-3. Publish **revision #1** to activate Policy v3 in `SitePolicyDO` (until an active Policy v3 revision exists, the gateway fails closed with `503`).
+3. Publish **revision #1** right away to activate Policy v3 rules in `SitePolicyDO`. Note that a fresh install bootstraps at revision **`0`** with `safety_enabled = false` (it does **not** fail closed with `503` before revision #1; `503` occurs only when `SitePolicyDO` is unreachable, corrupted, or holds a legacy non-v3 policy), so publish revision #1 before opening public traffic.
 4. Use **View gallery** (`/admin/browse`, which issues a 15-minute billing-waived browse pass that never bypasses content safety) and verify both a normal user account and a signed-out private browser session.
 
 ### Further Reading

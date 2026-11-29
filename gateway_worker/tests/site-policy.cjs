@@ -36,6 +36,7 @@ const adminHost = 'staff.gallery.test';
 const adminNoPropHost = 'staff-noprop.gallery.test';
 const deniedStaffHost = 'denied-staff.gallery.test';
 const lazyNoAdminSecretHost = 'lazy-gallery.test';
+const badInternalSecretHost = 'bad-internal.gallery.test';
 const appHost = 'gallery.test';
 const otherHost = 'other.gallery.test';
 const apiUpstream = 'https://api.gallery.test';
@@ -628,6 +629,9 @@ function gatewayWorkerConfig(name, hostname, access, onUpstream, extra = {}) {
       assert.equal(request.headers.get('x-policy-revision'), null);
       assert.equal(request.headers.get('x-policy-min-revision'), null);
       assert.equal(request.headers.get('cf-ipcountry'), null);
+      if (!(target.host === new URL(apiUpstream).host && target.pathname.startsWith('/internal/facts-rev/'))) {
+        assert.equal(request.headers.get('x-internal-api-secret'), null);
+      }
       assert.doesNotMatch(
         request.headers.get('cookie') || '',
         /ue_admin_view|ue_session|le_guest_sid|gw_token|gw_app|__Host-auth_tx|CF_Authorization|__le_gw_wake/
@@ -661,11 +665,21 @@ test('Policy v3 gateway enforces HKDF SITE_SECRET, zero implicit admin unlock, f
   let nextUpstreamResponse = null;
   let factsRevHandler = () => Response.json({ facts_rev: 7 });
   let upstreamCalls = 0;
+  const observedFactsRevSecrets = [];
+
+  const handleOriginFactsRev = (request, target) => {
+    const suppliedSecret = request.headers.get('x-internal-api-secret');
+    observedFactsRevSecrets.push(suppliedSecret);
+    if (!suppliedSecret || suppliedSecret !== internalApiSecret) {
+      return new Response('Forbidden', { status: 403 });
+    }
+    return factsRevHandler(request, target);
+  };
 
   const sharedOutbound = (request, target) => {
     upstreamCalls += 1;
     if (target.host === new URL(apiUpstream).host && target.pathname.startsWith('/internal/facts-rev/')) {
-      return factsRevHandler(request, target);
+      return handleOriginFactsRev(request, target);
     }
     if (nextUpstreamResponse) {
       const reply = nextUpstreamResponse(request, target);
@@ -719,6 +733,11 @@ test('Policy v3 gateway enforces HKDF SITE_SECRET, zero implicit admin unlock, f
           aud: 'other-app',
           identity: { email: 'operator@example.test' },
         }, sharedOutbound),
+        // Gateway with a mismatched INTERNAL_API_SECRET override: verifies origin
+        // `/internal/facts-rev/*` rejects invalid X-Internal-Api-Secret and gateway fails closed 503.
+        gatewayWorkerConfig('bad-internal-secret-gateway', badInternalSecretHost, undefined, sharedOutbound, {
+          bindings: { INTERNAL_API_SECRET: 'wrong-internal-api-secret-value' },
+        }),
         {
           name: 'lets-embed-user-worker',
           compatibilityDate: '2026-06-01',
@@ -1107,6 +1126,40 @@ test('Policy v3 gateway enforces HKDF SITE_SECRET, zero implicit admin unlock, f
   });
   assert.equal((await site(`/media/image/42?cap=${legacyV1Cap}`)).status, 403);
 
+  // Verify `/internal/facts-rev/*` enforces `X-Internal-Api-Secret`:
+  // - Origin handler rejects missing or invalid `X-Internal-Api-Secret` with 403 and accepts valid secret.
+  // - External caller cannot reach `/internal/facts-rev/*` directly even with valid `X-Internal-Api-Secret` (404).
+  // - Gateway strips spoofed client `X-Internal-Api-Secret` on normal upstream routes and sends its derived secret
+  //   on `/internal/facts-rev/*`; a mismatched `INTERNAL_API_SECRET` causes origin 403 -> gateway fail-closed 503.
+  const factsRevUrl = new URL(`${apiUpstream}/internal/facts-rev/image/42`);
+  assert.equal(handleOriginFactsRev(new Request(factsRevUrl), factsRevUrl).status, 403);
+  assert.equal(
+    handleOriginFactsRev(
+      new Request(factsRevUrl, { headers: { 'x-internal-api-secret': 'invalid-secret' } }),
+      factsRevUrl
+    ).status,
+    403
+  );
+  const directValidOriginFacts = handleOriginFactsRev(
+    new Request(factsRevUrl, { headers: { 'x-internal-api-secret': internalApiSecret } }),
+    factsRevUrl
+  );
+  assert.equal(directValidOriginFacts.status, 200);
+  assert.deepEqual(await directValidOriginFacts.json(), { facts_rev: 7 });
+
+  assert.equal(
+    (await site('/internal/facts-rev/image/42', {
+      headers: { 'x-internal-api-secret': internalApiSecret },
+    })).status,
+    404
+  );
+  assert.equal(
+    (await site('/robots.txt', {
+      headers: { 'x-internal-api-secret': 'spoofed-client-secret' },
+    })).status,
+    200
+  );
+
   // Public Anon mc3. cap still checks /internal/facts-rev/image/42!
   const anonCap = signMediaCapV3({
     v: 3,
@@ -1122,6 +1175,12 @@ test('Policy v3 gateway enforces HKDF SITE_SECRET, zero implicit admin unlock, f
     revealed_refs: [],
     exp: now + 300,
   });
+  // Mismatched INTERNAL_API_SECRET -> origin `/internal/facts-rev/*` returns 403 -> gateway fails closed 503!
+  observedFactsRevSecrets.length = 0;
+  const badInternalResp = await visit(badInternalSecretHost, `/media/image/42?cap=${anonCap}`);
+  assert.equal(badInternalResp.status, 503);
+  assert.equal(observedFactsRevSecrets.at(-1), 'wrong-internal-api-secret-value');
+
   factsRevHandler = () => Response.json({ facts_rev: 8 }); // mismatch!
   assert.equal((await site(`/media/image/42?cap=${anonCap}`)).status, 403);
   factsRevHandler = () => new Response('not found', { status: 404 });
@@ -1129,11 +1188,13 @@ test('Policy v3 gateway enforces HKDF SITE_SECRET, zero implicit admin unlock, f
   factsRevHandler = () => new Response('error', { status: 500 });
   assert.equal((await site(`/media/image/42?cap=${anonCap}`)).status, 503);
   factsRevHandler = () => Response.json({ facts_rev: 7 });
+  observedFactsRevSecrets.length = 0;
   const anonOk = await site(`/media/image/42?cap=${anonCap}`, {
-    headers: { range: 'bytes=0-100' },
+    headers: { range: 'bytes=0-100', 'x-internal-api-secret': 'spoofed-client-secret' },
   });
   assert.equal(anonOk.status, 200);
   assert.equal(anonOk.headers.get('cache-control'), 'private, no-store');
+  assert.equal(observedFactsRevSecrets.at(-1), internalApiSecret);
 
   // Guest revealed mc3. cap: works in US with matching le_guest_sid, DENIED in GB (exclude_countries)!
   const revealedCap = signMediaCapV3({

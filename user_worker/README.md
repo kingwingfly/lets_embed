@@ -7,8 +7,9 @@ Identity, session, billing, and safety-preference Cloudflare Worker for lets_emb
 - **Admin Dashboard**: lives in the separate `lets-embed-admin-dashboard-worker` mounted at `/admin` behind Cloudflare Access (`/user/admin*` is retired and returns `404`).
 - **Metering & Billing (v2)**: pay-as-you-go points balance + optional subscription plans
   (per-window view/search allowances, bought/renewed **from** the balance, **no
-  auto-renew** — they lapse to PAYG at period end). Overage falls back to PAYG.
-  New users get a free grant.
+  auto-renew** — they lapse to PAYG at period end). Search overage falls back to
+  PAYG automatically, while image/video PAYG spending requires explicit per-account
+  opt-in (`allow_paid_media`, which defaults to `false`). New users get a free grant.
 - **Top-ups**: support ETH, SOL, USDT and USDC. The account page opens the transfer in the customer's wallet and automatically checks the receipt for points.
 - **Likes**: post/image/video favorites stored in D1, surfaced as like buttons
   on the Leptos details page and a `/user/favorites` page.
@@ -42,9 +43,9 @@ Identity, session, billing, and safety-preference Cloudflare Worker for lets_emb
 | `/user/api/like` | GET/POST/DELETE | check / add / remove a like |
 | `/user/api/likes` | GET | list likes (keyset paginated) |
 | `/user/api/likes/status` | GET | batch check liked status for comma-separated `kind:target_id` pairs |
-| `/user/api/hidden` | GET/POST/DELETE | list (keyset paginated), hide/dislike, or unhide a post/image/video |
+| `/user/api/hidden` | GET/POST/DELETE | list (keyset paginated), hide/dislike, or unhide a post/image/video (`POST`/`DELETE` require same-origin + `X-CSRF-Token` header) |
 | `/user/api/hidden/status` | GET | batch check hidden status for comma-separated `kind:target_id` pairs |
-| `/user/api/hidden/bulk-remove` | POST | bulk unhide up to 100 `{kind, target_id}` items |
+| `/user/api/hidden/bulk-remove` | POST | bulk unhide up to 100 items; requires same-origin + `X-CSRF-Token` header and JSON body `{"items":[{"kind","target_id"}]}` (`kind`: `"post"\|"image"\|"video"`) |
 | `/admin/*` | — | Served by `lets-embed-admin-dashboard-worker` behind Cloudflare Access (`/user/admin*` returns `404`) |
 
 ## Points & billing model (v2)
@@ -70,7 +71,7 @@ The tables below show the initial billing values from `src/config.rs`. Existing 
     inference — cheap), so it is a view-class charge: for subscribers it draws
     from the (abundant) view allowance, not the scarce search allowance.
 - Repeat use of the same resource within 24h (`DEDUPE_WINDOW_SECS`) is free —
-  dedupe happens inside the DO (per media path, per search query).
+  dedupe happens inside the DO (per canonical media key `media:image:{id}` / `media:video:{id}`, or per search query).
 - New accounts get a **3,000 pt** free grant on first touch
   (`FREE_GRANT_POINTS`).
 
@@ -113,7 +114,7 @@ A customer who signed in with Solana can pay directly from that wallet. To pay f
 1. Install build prerequisites (`rustup target add wasm32-unknown-unknown`, `cargo install --locked wasm-bindgen-cli --version 0.2.130`, `cargo install "worker-build@^0.9"`) and run `npm ci` from the repository root. All single-use auth nonces, OAuth/OIDC/Telegram transactions, Email OTP challenges, and Policy v3 snapshots live in Durable Object SQLite (`UserAccount`, `AuthChallengeDO`, `SitePolicyDO`) — no KV `NONCES` namespace is required.
 2. Configure `SIWE_DOMAIN`, `PUBLIC_URL`, `DEPLOYMENT_ID`, `RPC_URL`, `CHAIN_ID`, and `SOL_RPC_URL` in `user_worker/wrangler.toml`, and matching host/upstream settings (`ADMIN_DOMAIN`, optional `APP_ORIGIN` for catalog validation, `API_UPSTREAM`, `IMAGE_UPSTREAM`, `VIDEO_UPSTREAM`) in `admin_dashboard_worker/wrangler.toml` and `gateway_worker/wrangler.toml`. Fresh deployments start with deposits closed; configure receiving addresses in `/admin` → **Access & Pricing**.
 3. Protect ONLY the public gateway's `/admin` and `/admin/*` paths with an administrator-only Cloudflare Access policy (do NOT attach Access to public gallery routes). Put its audience in `CF_ACCESS_AUD` and allowlisted staff emails in `ADMIN_ALLOWED_EMAILS` in `gateway_worker/wrangler.toml`. (`/user/admin` is retired and returns `404`.) See [Gateway Access setup](../gateway_worker/README.md#cloudflare-access-and-deployment).
-4. Apply ALL D1 migrations in sorted order (`0001` through `0007`, plus any newer `000*.sql` files). On an upgrading deployment, apply only the files newer than your last applied migration (SQLite `ALTER TABLE ... ADD COLUMN` statements in `0004` and `0006` should only run once):
+4. Apply ALL D1 migrations in sorted order (`0001` through `0007`, plus any newer `[0-9][0-9][0-9][0-9]_*.sql` files). On an upgrading deployment, apply only the files newer than your last applied migration (SQLite `ALTER TABLE ... ADD COLUMN` statements in `0004` and `0006` should only run once):
 
    ```sh
    npx wrangler d1 execute lets-embed --cwd user_worker --remote --file migrations/0001_users.sql
@@ -126,11 +127,12 @@ A customer who signed in with Solana can pay directly from that wallet. To pay f
    npx wrangler d1 execute lets-embed --cwd user_worker --remote --command 'SELECT MAX(revision) AS revision FROM site_settings'
    ```
 
-   On a fresh database you can also apply all files in order with a single loop:
+   On a fresh database you can also apply all files in order with a fail-fast loop (covers `0010+` and aborts on any SQL error):
 
    ```sh
-   for f in user_worker/migrations/000*.sql; do
-     npx wrangler d1 execute lets-embed --cwd user_worker --remote --file "migrations/$(basename "$f")"
+   set -e
+   for f in user_worker/migrations/[0-9][0-9][0-9][0-9]_*.sql; do
+     npx wrangler d1 execute lets-embed --cwd user_worker --remote --file "migrations/$(basename "$f")" || exit 1
    done
    ```
 
@@ -142,7 +144,7 @@ A customer who signed in with Solana can pay directly from that wallet. To pay f
    npx wrangler secret put SITE_SECRET --cwd gateway_worker
    ```
 
-   Upgrading deployments with live legacy wallet sessions may additionally keep `JWT_SECRET` set on `user_worker` and `gateway_worker` during the cutover window. Set the gateway's upstream variables (`API_UPSTREAM`, `IMAGE_UPSTREAM`, `VIDEO_UPSTREAM`) and upstream Access service token (`CF_ACCESS_CLIENT_ID` / `CF_ACCESS_CLIENT_SECRET`) on `gateway_worker` (and on `admin_dashboard_worker` if `APP_ORIGIN` sits behind Access).
+   Optional per-domain overrides (`SESSION_SECRET` / `SESSION_V2_SECRET`, `INTERNAL_API_SECRET`, etc.) use a **single active key** (coordinated cutover across services); zero-downtime dual-key rotation applies only to encrypted provider secrets via `PROVIDER_SECRETS_KEY_PREV` or `SITE_SECRET_PREV`. Note that `user_worker` prefers `SESSION_SECRET` over `SESSION_V2_SECRET` whereas `gateway_worker` prefers `SESSION_V2_SECRET` over `SESSION_SECRET` — prefer relying on shared `SITE_SECRET` alone, or set both identically across both Workers if overriding. Upgrading deployments with live legacy wallet sessions may additionally keep `JWT_SECRET` set on `user_worker` and `gateway_worker` during the cutover window. Set the gateway's upstream variables (`API_UPSTREAM`, `IMAGE_UPSTREAM`, `VIDEO_UPSTREAM`) and upstream Access service token (`CF_ACCESS_CLIENT_ID` / `CF_ACCESS_CLIENT_SECRET`) on `gateway_worker` (and on `admin_dashboard_worker` if `APP_ORIGIN` sits behind Access).
 6. Deploy `lets-embed-user-worker` first, then `lets-embed-admin-dashboard-worker`, then `lets-embed-gateway-worker` (each Worker's `[build]` command runs `./build-web.sh` where present and `worker-build --profile wasm-release` automatically; you can also invoke `./build-web.sh` directly to pre-build/test the SPAs):
 
    ```sh
@@ -151,9 +153,9 @@ A customer who signed in with Solana can pay directly from that wallet. To pay f
    npx wrangler deploy --cwd gateway_worker
    ```
 
-   > **Upgrading from legacy `user-worker` / `gateway-worker` script names:** `user_worker/wrangler.toml` keeps `[[migrations]] tag = "v1" new_sqlite_classes = ["UserAccount"]` (and subsequent tags for `AuthChallengeDO` and `SitePolicyDO`) for fresh installs. Cloudflare scopes Durable Object namespaces to the owning Worker script name, so deploying under the new `lets-embed-user-worker` name creates a separate empty `UserAccount` namespace rather than inheriting state from an existing `user-worker` script. Existing deployments with live Durable Object balances/plans must either keep the old script name until migrating state or run a Cloudflare Durable Objects transfer migration (`transferred_classes` from `user-worker` to `lets-embed-user-worker`) before retiring `user-worker` and switching bindings.
+   > **Upgrading from legacy `user-worker` / `gateway-worker` script names:** `user_worker/wrangler.toml` keeps `[[migrations]] tag = "v1"` (`new_sqlite_classes = ["UserAccount"]`) and a single `[[migrations]] tag = "v2"` (`new_sqlite_classes = ["AuthChallengeDO", "SitePolicyDO"]`) for fresh installs. Cloudflare scopes Durable Object namespaces to the owning Worker script name, so deploying under the new `lets-embed-user-worker` name creates a separate empty `UserAccount` namespace rather than inheriting state from an existing `user-worker` script. Existing deployments with live Durable Object balances/plans must either keep the old script name until migrating state or run a Cloudflare Durable Objects transfer migration (`transferred_classes` from `user-worker` to `lets-embed-user-worker`) before retiring `user-worker` and switching bindings.
 
-7. Open `/admin` from the public gallery hostname (authenticated via Cloudflare Access). Verify **Content Safety**, **Auth Providers**, and **Access & Pricing**, then publish revision #1 to activate Policy v3 in `SitePolicyDO`.
+7. Open `/admin` from the public gallery hostname (authenticated via Cloudflare Access). Fresh installs start in `SitePolicyDO` at revision `0` with `safety_enabled = false` (they do **not** fail closed with `503` before rev #1), so verify **Content Safety**, **Auth Providers**, and **Access & Pricing** and publish **revision #1** right away before opening public traffic to activate Policy v3 rules.
 8. Leave **Require sign-in** selected for the first save if you want a closed gallery, or disable it for public browsing with daily free quotas. Use **View gallery** to obtain a billing-waived browse pass (note that the browse pass never waives content safety rules), and test both a normal customer account and a signed-out private window.
 
 ## Limitations

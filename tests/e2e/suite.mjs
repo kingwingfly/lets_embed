@@ -11,7 +11,11 @@
  *    Age 18+ auto-JustInTime, RTA meta SSR hydration, Notice Banner default fallback
  *  - Logged-out placeholder search -> real Ed25519 SIWS login -> in-page <AgeGateModal> ->
  *    /user/account clear switcher cards & read-only Terms -> unlocked clear images
+ *  - Per-user Dislike / Hide (blur) on `/` -> `/user/account#hidden` Peek/Re-blur & Unhide (#79)
+ *  - Admin `/admin#accounts` 4-tab Manage Account modal + Airdrop credit (#78)
  *  - Blur + Fixed Server-Side Blurred Preview + Guest Click-to-Reveal (`POST /api/safety/reveal`)
+ *    with `__Host-ue_admin_view` strictly cleared before guest checks
+ *  - Automatic snapshot & restore of original site policy on exit (safe for `--attach` runs)
  *  - Zero uncaught exceptions / zero console errors
  */
 import { spawn, execFileSync } from 'node:child_process';
@@ -239,6 +243,121 @@ async function setViewport(width, height, mobile = false) {
   await sleep(180);
 }
 
+async function snapshotAdminSitePolicy() {
+  const [overviewResp, safetyResp, providersResp] = await Promise.all([
+    fetch(`${ORIGIN}/admin/api/overview`),
+    fetch(`${ORIGIN}/admin/api/safety`),
+    fetch(`${ORIGIN}/admin/api/providers`),
+  ]);
+  if (!overviewResp.ok || !safetyResp.ok || !providersResp.ok) {
+    throw new Error(
+      `Failed to snapshot site policy (overview=${overviewResp.status}, safety=${safetyResp.status}, providers=${providersResp.status})`
+    );
+  }
+  return {
+    overview: await overviewResp.json(),
+    safety: await safetyResp.json(),
+    providers: await providersResp.json(),
+  };
+}
+
+async function restoreAdminSitePolicy(snapshot) {
+  if (!snapshot) return;
+  const adminPostHeaders = {
+    'content-type': 'application/json',
+    origin: ORIGIN,
+    'sec-fetch-site': 'same-origin',
+    'x-admin-csrf': '1',
+    'x-requested-with': 'fetch',
+  };
+  const currentRev = async () => {
+    const r = await fetch(`${ORIGIN}/admin/api/overview`);
+    if (!r.ok) throw new Error(`restore overview fetch failed: ${r.status}`);
+    return (await r.json()).revision;
+  };
+
+  let rev = await currentRev();
+
+  // 1. Restore safety, geo, similarity, age & legal policy
+  const s = snapshot.safety;
+  const safetyResp = await fetch(`${ORIGIN}/admin/api/safety`, {
+    method: 'POST',
+    headers: adminPostHeaders,
+    body: JSON.stringify({
+      revision: rev,
+      safety_enabled: s.safety_enabled,
+      policies: s.policies,
+      unclassified_mode: s.unclassified_mode,
+      fixed_blur_enabled: s.fixed_blur_enabled,
+      age_policy: s.age_policy,
+      age_gate_trigger: s.age_gate_trigger,
+      similarity: s.similarity,
+      geo: s.geo,
+      legal: s.legal,
+      confirm_policy_v3_migration: true,
+    }),
+  });
+  if (!safetyResp.ok) {
+    throw new Error(`restore /admin/api/safety failed: ${safetyResp.status} ${await safetyResp.text()}`);
+  }
+  const savedSafety = await safetyResp.json();
+  rev = savedSafety.revision ?? (await currentRev());
+
+  // 2. Restore auth provider toggles (leaving encrypted secrets untouched)
+  const provPayload = (snapshot.providers.providers || []).map((p) => ({
+    id: p.config.id,
+    enabled: p.config.enabled,
+    display_name: p.config.display_name ?? null,
+    issuer: p.config.issuer ?? null,
+    public_client_id: p.config.public_client_id ?? null,
+    soft_birthday_check: Boolean(p.config.soft_birthday_check),
+    secret_value: null,
+    clear_secret: false,
+  }));
+  const provResp = await fetch(`${ORIGIN}/admin/api/providers`, {
+    method: 'POST',
+    headers: adminPostHeaders,
+    body: JSON.stringify({
+      revision: rev,
+      providers: provPayload,
+    }),
+  });
+  if (!provResp.ok) {
+    throw new Error(`restore /admin/api/providers failed: ${provResp.status} ${await provResp.text()}`);
+  }
+  const savedProv = await provResp.json();
+  rev = savedProv.revision ?? (await currentRev());
+
+  // 3. Restore access & pricing settings
+  const accessResp = await fetch(`${ORIGIN}/admin/api/settings/access`, {
+    method: 'POST',
+    headers: adminPostHeaders,
+    body: JSON.stringify({
+      revision: rev,
+      access: snapshot.overview.access,
+    }),
+  });
+  if (!accessResp.ok) {
+    throw new Error(`restore /admin/api/settings/access failed: ${accessResp.status} ${await accessResp.text()}`);
+  }
+  const savedAccess = await accessResp.json();
+  console.log(`[e2e] Restored original site policy (rev #${savedAccess.revision ?? rev})`);
+}
+
+async function clearGuestCookiesAndVerifyNoAdminView() {
+  await cdp('Network.clearBrowserCookies');
+  for (const name of ['__Host-ue_admin_view', '__Host-ue_session', '__Host-le_guest_sid']) {
+    await cdp('Network.deleteCookies', { name, url: ORIGIN }).catch(() => {});
+  }
+  const { cookies } = await cdp('Network.getCookies', { urls: [ORIGIN] });
+  if (cookies.some((c) => c.name === '__Host-ue_admin_view')) {
+    throw new Error('__Host-ue_admin_view billing-waiver cookie still present before guest test');
+  }
+  return cookies;
+}
+
+let initialPolicySnapshot = null;
+
 try {
   await cdp('Page.enable');
   await cdp('Runtime.enable');
@@ -393,6 +512,10 @@ try {
   // 3. ADMIN DASHBOARD: NO-OP SAVE, SITE_SECRET COPY, SIWS, GEO PRESET + WAF COPY,
   //    SAFETY PRESETS + FOLDING + CROSS-TAB DRAFTS + AGE/NOTICE/RTA
   // =========================================================================
+  // Snapshot original site policy before mutating so `--attach` (and isolated) runs
+  // always restore the live policy in the `finally` block even on early failures.
+  initialPolicySnapshot = await snapshotAdminSitePolicy();
+
   await navigate(
     `${ORIGIN}/admin`,
     `document.body.innerText.includes('Access & Pricing') && document.querySelector('button') !== null`
@@ -781,6 +904,8 @@ try {
   // =========================================================================
   // 4. LOGGED-OUT GALLERY: RTA META SSR HYDRATION, NOTICE BANNER, PLACEHOLDER SEARCH
   // =========================================================================
+  // Visiting `/admin` in Step 3 sets `__Host-ue_admin_view`; clear it so Step 4 runs as a true guest!
+  await clearGuestCookiesAndVerifyNoAdminView();
   const errorsBeforeHome = consoleErrors.length + pageExceptions.length;
   await navigate(`${ORIGIN}/`, `document.querySelector('main') !== null`);
   await sleep(600);
@@ -1000,9 +1125,223 @@ try {
       toggleRes.checked === 'true' && unlockedMaid.clearImgs > 0 && unlockedMaid.placeholders === 0,
       JSON.stringify({ toggleRes, unlockedMaid })
     );
+
+    // 5h. Per-user Dislike / Hide (blur) on `/` -> `/user/account#hidden` Peek/Re-blur & Unhide (#79)
+    await waitFor(
+      `document.querySelector('button.web-hide-btn[aria-pressed="false"]') !== null`,
+      15000,
+      'HideButton hydrated on unlocked results'
+    );
+    const hideResult = await evalJs(`
+      const btn = document.querySelector('button.web-hide-btn[aria-pressed="false"]');
+      if (!btn) throw new Error('Active HideButton not found');
+      btn.click();
+      const deadline = Date.now() + 10000;
+      while (Date.now() < deadline) {
+        const cover = document.querySelector('.web-hidden-cover');
+        if (cover) {
+          const blurImg = cover.querySelector('img.web-hidden-blur-img');
+          const unhideBtn = cover.querySelector('.web-hidden-unhide-btn');
+          const toast = (document.querySelector('.le-toast-host')?.innerText || '').trim();
+          return {
+            hiddenItem: cover.getAttribute('data-hidden-item') || '',
+            hasBlurImg: Boolean(blurImg),
+            hasInlineUnhide: Boolean(unhideBtn),
+            toast,
+          };
+        }
+        await new Promise(r => setTimeout(r, 150));
+      }
+      throw new Error('Timed out waiting for .web-hidden-cover after clicking Hide');
+    `);
+    await screenshot('e2e_hide_blur_cover.png');
+
+    await navigate(
+      `${ORIGIN}/user/account#hidden`,
+      `document.body.innerText.includes('Hidden / Blurred Items') && document.querySelector('.u-hidden-card') !== null`
+    );
+    const hiddenTabCheck = await evalJs(`
+      const activeTabText = document.querySelector('.u-account-tab.is-active')?.innerText?.trim() || '';
+      const cardsBefore = [...document.querySelectorAll('.u-hidden-card')];
+      const firstCard = cardsBefore[0];
+      const cardText = firstCard?.innerText || '';
+      let peekToggled = true;
+      const peekBtn = firstCard?.querySelector('.u-hidden-peek-btn');
+      if (peekBtn) {
+        const beforeLbl = peekBtn.textContent.trim();
+        peekBtn.click();
+        await new Promise(r => setTimeout(r, 150));
+        const afterLbl = peekBtn.textContent.trim();
+        const isPeeked = Boolean(firstCard.querySelector('.u-hidden-thumb-img.is-peeked'));
+        peekBtn.click();
+        await new Promise(r => setTimeout(r, 150));
+        peekToggled = beforeLbl === 'Peek' && afterLbl === 'Re-blur' && isPeeked;
+      }
+      return {
+        activeTabText,
+        cardCount: cardsBefore.length,
+        hasExpectedId: cardText.includes('#' + ${JSON.stringify(String(hideResult.hiddenItem).split(':')[1] || '')}),
+        hasPeekBtn: Boolean(peekBtn),
+        peekToggled,
+      };
+    `);
+    await screenshot('e2e_account_hidden_tab.png');
+
+    const unhideCheck = await evalJs(`
+      const unhideBtn = [...document.querySelectorAll('.u-hidden-card button')].find(
+        b => b.textContent.includes('Unhide')
+      );
+      if (!unhideBtn) throw new Error('Cancel blur / Unhide button not found on #hidden');
+      unhideBtn.click();
+      const deadline = Date.now() + 10000;
+      while (Date.now() < deadline) {
+        if (document.querySelectorAll('.u-hidden-card').length === 0) {
+          return { remainingCards: 0, emptyText: document.body.innerText.includes('No hidden or blurred items') };
+        }
+        await new Promise(r => setTimeout(r, 150));
+      }
+      return { remainingCards: document.querySelectorAll('.u-hidden-card').length, emptyText: false };
+    `);
+
+    await navigate(
+      `${ORIGIN}/?mode=advanced&adv=${encodeURIComponent('tag:maid')}`,
+      `document.querySelectorAll('img').length > 0`
+    );
+    await sleep(500);
+    const coversAfterUnhide = await evalJs(`return document.querySelectorAll('.web-hidden-cover').length;`);
+    check(
+      '5h. Hide / blur card on `/` persists to /user/account#hidden, supports Peek & Unhide cleanly',
+      Boolean(hideResult.hiddenItem) &&
+        hideResult.hasInlineUnhide &&
+        hiddenTabCheck.activeTabText.includes('Hidden / Blurred Items') &&
+        hiddenTabCheck.cardCount >= 1 &&
+        hiddenTabCheck.hasExpectedId &&
+        hiddenTabCheck.peekToggled &&
+        unhideCheck.remainingCards === 0 &&
+        coversAfterUnhide === 0,
+      JSON.stringify({ hideResult, hiddenTabCheck, unhideCheck, coversAfterUnhide })
+    );
+
+    // 5i. Admin `/admin#accounts` 4-tab Manage Account Modal + Airdrop credit (#78)
+    await navigate(
+      `${ORIGIN}/admin#accounts`,
+      `document.body.innerText.includes('Total Accounts') && document.querySelector('.adm-filter-bar--accounts input[type="search"]') !== null`
+    );
+    const adminAccountsCheck = await evalJs(`
+      const targetWallet = ${JSON.stringify(solAddress)};
+      const searchInput = document.querySelector('.adm-filter-bar--accounts input[type="search"]');
+      const filterBtn = document.querySelector('.adm-filter-bar--accounts button[type="submit"]');
+      if (!searchInput || !filterBtn) throw new Error('Accounts filter bar not found');
+      const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set;
+      setter.call(searchInput, targetWallet);
+      searchInput.dispatchEvent(new Event('input', { bubbles: true }));
+      filterBtn.click();
+
+      const deadline = Date.now() + 12000;
+      let manageBtn = null;
+      while (Date.now() < deadline) {
+        manageBtn = [...document.querySelectorAll('tbody button')].find(b => b.textContent.trim() === 'Manage');
+        if (manageBtn) break;
+        await new Promise(r => setTimeout(r, 200));
+      }
+      if (!manageBtn) throw new Error('Manage button for SIWS account not found');
+      manageBtn.click();
+
+      const modalDeadline = Date.now() + 12000;
+      while (Date.now() < modalDeadline) {
+        const dlg = document.querySelector('.adm-modal-shell[role="dialog"]');
+        const tabs = dlg ? [...dlg.querySelectorAll('.adm-modal-tabs [role="tab"]')] : [];
+        if (dlg && tabs.length === 4 && (dlg.innerText.includes('Airdrop') || dlg.innerText.includes('Paid'))) break;
+        await new Promise(r => setTimeout(r, 150));
+      }
+
+      const dlg = document.querySelector('.adm-modal-shell[role="dialog"]');
+      if (!dlg) throw new Error('AccountManageModal did not open');
+      const tabEls = [...dlg.querySelectorAll('.adm-modal-tabs [role="tab"]')];
+      const tabLabels = tabEls.map(t => t.textContent.trim());
+      const clickModalTab = async (name) => {
+        const t = [...dlg.querySelectorAll('.adm-modal-tabs [role="tab"]')].find(x => x.textContent.includes(name));
+        if (!t) throw new Error('Modal tab not found: ' + name);
+        t.click();
+        await new Promise(r => setTimeout(r, 220));
+      };
+
+      const overviewLoaded = dlg.innerText.includes('Paid') && dlg.innerText.includes('Airdrop');
+      await clickModalTab('Identities & Security');
+      const securityLoaded = dlg.innerText.includes('Identities') || dlg.innerText.includes('Sessions');
+      await clickModalTab('Billing & Activity');
+      const billingLoaded = dlg.innerText.includes('Payments') || dlg.innerText.includes('Audit') || dlg.innerText.includes('Likes');
+      await clickModalTab('Actions');
+      const actionsLoaded = dlg.innerText.includes('Adjust Points Balance');
+
+      const airdropRadio = dlg.querySelector('input[name="adm-credit-type"][value="airdrop"]');
+      if (!airdropRadio) throw new Error('Airdrop credit radio not found');
+      airdropRadio.click();
+      await new Promise(r => setTimeout(r, 120));
+
+      const preset5k = [...dlg.querySelectorAll('.adm-preset-row button')].find(b => b.textContent.trim() === '+5,000');
+      if (!preset5k) throw new Error('+5,000 preset button not found');
+      preset5k.click();
+      await new Promise(r => setTimeout(r, 120));
+
+      const reasonInput = dlg.querySelector('input[maxlength="300"]');
+      if (reasonInput) {
+        setter.call(reasonInput, 'E2E promo airdrop');
+        reasonInput.dispatchEvent(new Event('input', { bubbles: true }));
+      }
+      await new Promise(r => setTimeout(r, 100));
+      const previewText = dlg.querySelector('.adm-preview-bar')?.innerText?.trim() || '';
+
+      const applyBtn = [...dlg.querySelectorAll('button[type="submit"]')].find(b => b.textContent.includes('Apply Airdrop'));
+      if (!applyBtn) throw new Error('Apply Airdrop submit button not found');
+      applyBtn.click();
+
+      let toastText = '';
+      const toastDeadline = Date.now() + 12000;
+      while (Date.now() < toastDeadline) {
+        toastText = (document.querySelector('.le-toast-host')?.innerText || '').trim();
+        if (toastText.includes('Airdrop') || toastText.includes('5,000')) break;
+        await new Promise(r => setTimeout(r, 200));
+      }
+
+      await clickModalTab('Overview & Quotas');
+      await new Promise(r => setTimeout(r, 400));
+      const overviewAfter = dlg.innerText;
+      const airdropUpdated = overviewAfter.includes('Airdrop 5,000');
+
+      const closeBtn = dlg.querySelector('.adm-modal-close');
+      if (closeBtn) closeBtn.click();
+      await new Promise(r => setTimeout(r, 200));
+      const modalClosed = !document.querySelector('.adm-modal-shell[role="dialog"]');
+
+      return {
+        tabLabels,
+        overviewLoaded,
+        securityLoaded,
+        billingLoaded,
+        actionsLoaded,
+        previewText,
+        toastText,
+        airdropUpdated,
+        modalClosed,
+      };
+    `);
+    await screenshot('e2e_admin_accounts_modal_airdrop.png');
+    check(
+      '5i. Admin /admin#accounts opens 4-tab Manage Modal & applies +5,000 Airdrop credit',
+      adminAccountsCheck.tabLabels.length === 4 &&
+        adminAccountsCheck.overviewLoaded &&
+        adminAccountsCheck.securityLoaded &&
+        adminAccountsCheck.billingLoaded &&
+        adminAccountsCheck.actionsLoaded &&
+        adminAccountsCheck.previewText.includes('Airdrop bucket') &&
+        adminAccountsCheck.airdropUpdated &&
+        adminAccountsCheck.modalClosed,
+      JSON.stringify(adminAccountsCheck)
+    );
   }
 
-  // 5h. Blur + Fixed Server-Side Blurred Preview + Guest Click-to-Reveal (POST /api/safety/reveal)
+  // 5j. Blur + Fixed Server-Side Blurred Preview + Guest Click-to-Reveal (POST /api/safety/reveal)
   await cdp('Network.clearBrowserCookies');
   await navigate(`${ORIGIN}/admin`, `document.body.innerText.includes('Content Safety')`);
   await evalJs(`
@@ -1041,6 +1380,10 @@ try {
     await new Promise(r => setTimeout(r, 1100));
   `);
 
+  // CRITICAL: Visiting `/admin` above minted `__Host-ue_admin_view`; clear all cookies AFTER
+  // leaving `/admin` so the guest click-to-reveal test runs strictly without billing waiver!
+  await clearGuestCookiesAndVerifyNoAdminView();
+
   await navigate(
     `${ORIGIN}/?mode=advanced&adv=${encodeURIComponent('tag:maid')}`,
     `document.querySelector('.le-spoiler') !== null`
@@ -1068,10 +1411,11 @@ try {
     }
     return { clearNow: 0, hasHideBtn: false, firstClearSrc: '' };
   `);
-  // F31: Verify guest click-to-reveal ran as an unprivileged GuestSession (NOT LiveAdmin):
-  // `__Host-le_guest_sid` cookie was minted AND the revealed `mc3.` capability binds to `guest_session`.
+  // F31: Verify guest click-to-reveal ran as an unprivileged GuestSession (NOT LiveAdmin and
+  // WITHOUT `__Host-ue_admin_view`): `__Host-le_guest_sid` was minted AND `mc3.` binds to `guest_session`.
   const { cookies: postRevealCookies } = await cdp('Network.getCookies', { urls: [ORIGIN] });
   const guestCookie = postRevealCookies.find((c) => c.name === '__Host-le_guest_sid');
+  const hasAdminViewCookie = postRevealCookies.some((c) => c.name === '__Host-ue_admin_view');
   let revealedActorKind = null;
   if (afterReveal.firstClearSrc) {
     const capParam = new URL(afterReveal.firstClearSrc).searchParams.get('cap') || '';
@@ -1083,18 +1427,20 @@ try {
   }
   await screenshot('e2e_blur_click_after.png');
   check(
-    '5h. Blur + Fixed Server Preview hides clear URL until click -> guest POST /api/safety/reveal mints GuestSession cap + loads clear image',
+    '5j. Blur + Fixed Server Preview hides clear URL until click -> guest POST /api/safety/reveal mints GuestSession cap + loads clear image (no admin-view cookie)',
     beforeReveal.spoilers > 0 &&
       beforeReveal.clearBefore === 0 &&
       beforeReveal.hasRevealBtn &&
       afterReveal.clearNow > 0 &&
       afterReveal.hasHideBtn &&
       Boolean(guestCookie?.value) &&
+      !hasAdminViewCookie &&
       revealedActorKind === 'guest_session',
     JSON.stringify({
       beforeReveal,
       afterReveal,
       hasGuestCookie: Boolean(guestCookie?.value),
+      hasAdminViewCookie,
       revealedActorKind,
     })
   );
@@ -1110,6 +1456,14 @@ try {
   console.log(`PASSED ${passed}/${results.length} (screenshots -> ${OUT_DIR})`);
   if (passed < results.length) process.exitCode = 1;
 } finally {
+  if (initialPolicySnapshot) {
+    try {
+      await restoreAdminSitePolicy(initialPolicySnapshot);
+    } catch (restoreErr) {
+      console.error('[e2e] WARNING: failed to restore original site policy:', restoreErr?.message || restoreErr);
+      process.exitCode = 1;
+    }
+  }
   if (consoleErrors.length || pageExceptions.length || failedRequests.length) {
     console.log('DIAGNOSTICS:', JSON.stringify({ consoleErrors, pageExceptions, failedRequests }, null, 2));
   }
