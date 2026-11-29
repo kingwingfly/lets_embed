@@ -248,7 +248,31 @@ fn PostAlbumMasonry(
                             each=move || {
                                 cols.with(|c| c.get(col_idx).cloned().unwrap_or_default())
                             }
-                            key=|(_, im)| im.id()
+                            key=|(i, im)| {
+                                (
+                                    *i,
+                                    im.id(),
+                                    match im {
+                                        ProjectedImage::Clear { url, .. } => (0u8, 0u64, url.clone()),
+                                        ProjectedImage::Blurred {
+                                            policy_rev,
+                                            can_click_reveal,
+                                            preview_url,
+                                            ..
+                                        } => (
+                                            1u8,
+                                            *policy_rev,
+                                            format!(
+                                                "{can_click_reveal}|{}",
+                                                preview_url.as_deref().unwrap_or("")
+                                            ),
+                                        ),
+                                        ProjectedImage::Placeholder {
+                                            policy_rev, mask, ..
+                                        } => (2u8, *policy_rev, mask.policy_id.clone()),
+                                    },
+                                )
+                            }
                             let((i, image))
                         >
                             {
@@ -289,6 +313,7 @@ fn PostAlbumMasonry(
                                                                 target_id=img_id
                                                                 unhide_kind=if p_hidden { Some("post") } else { None }
                                                                 unhide_id=if p_hidden { post_id } else { None }
+                                                                item_also_hidden=i_hidden
                                                                 aspect_style=aspect_style.clone()
                                                                 img_src=url.clone()
                                                                 alt=alt.clone()
@@ -986,6 +1011,7 @@ fn ImageDetailPage(id: String) -> impl IntoView {
                                     target_id=image_id
                                     unhide_kind=if p_hidden { Some("post") } else { None }
                                     unhide_id=if p_hidden { post_like_id } else { None }
+                                    item_also_hidden=i_hidden
                                     img_src=url.clone()
                                     alt=alt.clone()
                                     fill_parent=true

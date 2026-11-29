@@ -280,6 +280,7 @@ pub fn Viewer(
                                                 target_id=img_id
                                                 unhide_kind=if p_hidden { Some("post") } else { None }
                                                 unhide_id=if p_hidden { post_id } else { None }
+                                                item_also_hidden=i_hidden
                                                 aspect_style=aspect_style.clone()
                                                 img_src=src.clone()
                                                 alt=alt.clone()

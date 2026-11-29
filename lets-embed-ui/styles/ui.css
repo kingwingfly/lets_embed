@@ -3839,6 +3839,14 @@
   text-align: center;
 }
 
+.le-hidden-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+}
+
 .le-hidden-badge {
   display: inline-flex;
   align-items: center;

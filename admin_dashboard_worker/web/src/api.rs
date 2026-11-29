@@ -322,6 +322,10 @@ pub struct DoAdminInspectResp {
     pub sessions: Vec<DoAdminInspectSession>,
     pub safety_state: DoAdminInspectSafetyState,
     pub admin_events: Vec<DoAdminInspectEvent>,
+    #[serde(default)]
+    pub total_sessions_count: Option<u64>,
+    #[serde(default)]
+    pub total_admin_events_count: Option<u64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -461,6 +465,7 @@ pub struct AdminBanMutationResp {
 pub struct AdminSessionRevokeReq {
     pub user_id: String,
     pub sid: Option<String>,
+    pub revoke_all: bool,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -1003,6 +1008,100 @@ pub fn format_token_amount(chain: &str, token: &str, raw_amount: &str) -> String
     }
 }
 
+/// Generate an RFC 4122 UUID v4 string using `window.crypto.getRandomValues`
+/// when available (with a `Math.random` fallback).
+pub fn generate_uuid_v4() -> String {
+    let mut bytes = [0u8; 16];
+    let mut filled = false;
+    if let Some(win) = web_sys::window()
+        && let Ok(crypto) =
+            js_sys::Reflect::get(win.as_ref(), &wasm_bindgen::JsValue::from_str("crypto"))
+        && !crypto.is_undefined()
+        && !crypto.is_null()
+        && let Ok(get_random_fn) =
+            js_sys::Reflect::get(&crypto, &wasm_bindgen::JsValue::from_str("getRandomValues"))
+        && let Ok(func) = get_random_fn.dyn_into::<js_sys::Function>()
+    {
+        let arr = js_sys::Uint8Array::new_with_length(16);
+        if func.call1(&crypto, &arr).is_ok() {
+            arr.copy_to(&mut bytes);
+            filled = true;
+        }
+    }
+    if !filled {
+        for b in &mut bytes {
+            *b = (js_sys::Math::random() * 256.0) as u8;
+        }
+    }
+    bytes[6] = (bytes[6] & 0x0f) | 0x40;
+    bytes[8] = (bytes[8] & 0x3f) | 0x80;
+    format!(
+        "{:02x}{:02x}{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}",
+        bytes[0],
+        bytes[1],
+        bytes[2],
+        bytes[3],
+        bytes[4],
+        bytes[5],
+        bytes[6],
+        bytes[7],
+        bytes[8],
+        bytes[9],
+        bytes[10],
+        bytes[11],
+        bytes[12],
+        bytes[13],
+        bytes[14],
+        bytes[15]
+    )
+}
+
+fn base58_val(b: u8) -> Option<u8> {
+    match b {
+        b'1'..=b'9' => Some(b - b'1'),
+        b'A'..=b'H' => Some(9 + (b - b'A')),
+        b'J'..=b'N' => Some(17 + (b - b'J')),
+        b'P'..=b'Z' => Some(22 + (b - b'P')),
+        b'a'..=b'k' => Some(33 + (b - b'a')),
+        b'm'..=b'z' => Some(44 + (b - b'm')),
+        _ => None,
+    }
+}
+
+/// Returns `true` iff `input` is canonical Base58 that decodes to exactly 64 bytes
+/// (Solana Ed25519 transaction signature length).
+pub fn is_valid_solana_signature(input: &str) -> bool {
+    if input.is_empty() || input.len() > 88 {
+        return false;
+    }
+    let zeros = input.bytes().take_while(|&b| b == b'1').count();
+    if zeros > 64 {
+        return false;
+    }
+    let mut out = [0u8; 65];
+    let mut len = 0usize;
+    for b in input.bytes() {
+        let Some(val) = base58_val(b) else {
+            return false;
+        };
+        let mut carry = val as u32;
+        for byte in out[..len].iter_mut() {
+            carry += (*byte as u32) * 58;
+            *byte = (carry & 0xff) as u8;
+            carry >>= 8;
+        }
+        while carry > 0 {
+            if len >= 65 {
+                return false;
+            }
+            out[len] = (carry & 0xff) as u8;
+            len += 1;
+            carry >>= 8;
+        }
+    }
+    zeros + len == 64
+}
+
 pub fn tx_explorer_url(chain: &str, tx_hash: &str) -> Option<String> {
     let hash = tx_hash.trim();
     match chain.trim().to_ascii_lowercase().as_str() {
@@ -1017,13 +1116,7 @@ pub fn tx_explorer_url(chain: &str, tx_hash: &str) -> Option<String> {
             }
         }
         "solana" => {
-            let valid_b58 = |b: u8| {
-                matches!(
-                    b,
-                    b'1'..=b'9' | b'A'..=b'H' | b'J'..=b'N' | b'P'..=b'Z' | b'a'..=b'k' | b'm'..=b'z'
-                )
-            };
-            if (32..=128).contains(&hash.len()) && hash.bytes().all(valid_b58) {
+            if is_valid_solana_signature(hash) {
                 Some(format!("https://solscan.io/tx/{hash}"))
             } else {
                 None
@@ -1069,5 +1162,39 @@ pub fn format_duration_secs(secs: u64) -> String {
         format!("{mins}m {rem}s")
     } else {
         format!("{rem}s")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{is_valid_solana_signature, tx_explorer_url};
+
+    #[test]
+    fn solana_signature_validation_checks_exact_64_bytes() {
+        // 64 leading '1's = 64 zero bytes (valid 64-byte signature)
+        let all_zeros = "1".repeat(64);
+        assert!(is_valid_solana_signature(&all_zeros));
+        assert!(tx_explorer_url("solana", &all_zeros).is_some());
+
+        // Real 64-byte Ed25519 Solana signature (88 Base58 chars)
+        let real_sig = "5VERv8NMvzbJMEkV8xnrLkEaWRtSz9CosKDYjCJjBRnbJLgp8uirBgmQpjKhoR4tjF3ZpRzrFmBV6UjKdiSZkQUW";
+        assert!(is_valid_solana_signature(real_sig));
+        assert_eq!(
+            tx_explorer_url("solana", real_sig).as_deref(),
+            Some("https://solscan.io/tx/5VERv8NMvzbJMEkV8xnrLkEaWRtSz9CosKDYjCJjBRnbJLgp8uirBgmQpjKhoR4tjF3ZpRzrFmBV6UjKdiSZkQUW")
+        );
+
+        // 32-byte Solana pubkey (44 chars) must be rejected
+        assert!(!is_valid_solana_signature("11111111111111111111111111111111"));
+        assert!(tx_explorer_url("solana", "So11111111111111111111111111111111111111112").is_none());
+
+        // 63 bytes and 65 bytes must be rejected
+        assert!(!is_valid_solana_signature(&"1".repeat(63)));
+        assert!(!is_valid_solana_signature(&"1".repeat(65)));
+        assert!(!is_valid_solana_signature(&format!("{}2", "1".repeat(64))));
+
+        // Invalid Base58 characters must be rejected
+        assert!(!is_valid_solana_signature(&format!("0{}", "1".repeat(63))));
+        assert!(!is_valid_solana_signature(&format!("O{}", "1".repeat(63))));
     }
 }

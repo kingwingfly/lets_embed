@@ -24,15 +24,35 @@ use crate::{
 
 const PAYMENTS_PAGE_SIZE: usize = 25;
 
-fn identity_chip_text(id: &IdentitySummary) -> String {
+fn identity_is_expired(id: &IdentitySummary, now: i64) -> bool {
+    id.assurance_expires_at.is_some_and(|exp| exp > 0 && exp <= now)
+}
+
+fn identity_chip_text(id: &IdentitySummary, now: i64) -> String {
     if id.purpose == "payment" {
         format!("{} (pay)", id.provider_id)
     } else {
+        let expired = identity_is_expired(id, now);
         match id.assurance_level.as_str() {
+            "verified_18" if expired => format!("{} (18+ expired)", id.provider_id),
             "verified_18" => format!("{} (18+)", id.provider_id),
+            "provider_self_reported_dob" if expired => format!("{} (DOB expired)", id.provider_id),
             "provider_self_reported_dob" => format!("{} (DOB)", id.provider_id),
             _ => id.provider_id.clone(),
         }
+    }
+}
+
+fn identity_chip_cls(id: &IdentitySummary, now: i64) -> &'static str {
+    if identity_is_expired(id, now)
+        && matches!(
+            id.assurance_level.as_str(),
+            "verified_18" | "provider_self_reported_dob"
+        )
+    {
+        "adm-badge adm-badge--err"
+    } else {
+        assurance_badge_cls(&id.assurance_level)
     }
 }
 
@@ -97,10 +117,12 @@ pub fn AccountsTab(
     let accounts_data = RwSignal::new(Option::<AccountsListResp>::None);
     let selected_account_id = RwSignal::new(Option::<String>::None);
     let loading = RwSignal::new(false);
+    let accounts_req_seq = RwSignal::new(0u64);
 
     // Payments filter & pagination state
     let payments_data = RwSignal::new(Option::<PaymentsListResp>::None);
     let payments_loading = RwSignal::new(false);
+    let payments_req_seq = RwSignal::new(0u64);
     let payments_q = RwSignal::new(String::new());
     let payments_chain = RwSignal::new("all".to_string());
     let payments_token = RwSignal::new("all".to_string());
@@ -126,6 +148,10 @@ pub fn AccountsTab(
         let Some(pg) = page.try_get_untracked() else {
             return;
         };
+        let Some(seq) = accounts_req_seq.try_get_untracked().map(|s| s.wrapping_add(1)) else {
+            return;
+        };
+        let _ = accounts_req_seq.try_set(seq);
         let _ = loading.try_set(true);
 
         let mut url = format!("/admin/api/accounts?plan={pl}&status={st}&sort={so}&page={pg}");
@@ -139,7 +165,11 @@ pub fn AccountsTab(
         }
 
         spawn_local(async move {
-            match get_json::<AccountsListResp>(&url).await {
+            let res = get_json::<AccountsListResp>(&url).await;
+            if accounts_req_seq.try_get_untracked() != Some(seq) {
+                return;
+            }
+            match res {
                 Ok(resp) => {
                     let _ = page.try_set(resp.page.max(1));
                     let _ = accounts_data.try_set(Some(resp));
@@ -168,27 +198,60 @@ pub fn AccountsTab(
         let Some(off) = payments_offset.try_get_untracked() else {
             return;
         };
+        let Some(seq) = payments_req_seq.try_get_untracked().map(|s| s.wrapping_add(1)) else {
+            return;
+        };
+        let _ = payments_req_seq.try_set(seq);
         let _ = payments_loading.try_set(true);
 
-        let mut url = format!(
-            "/admin/api/payments?status={st}&limit={PAYMENTS_PAGE_SIZE}&offset={off}"
+        let mut base_url = format!(
+            "/admin/api/payments?status={st}&limit={PAYMENTS_PAGE_SIZE}"
         );
         if ch != "all" {
-            url.push_str("&chain=");
-            url.push_str(&url_encode_component(&ch));
+            base_url.push_str("&chain=");
+            base_url.push_str(&url_encode_component(&ch));
         }
         if tk != "all" {
-            url.push_str("&token=");
-            url.push_str(&url_encode_component(&tk));
+            base_url.push_str("&token=");
+            base_url.push_str(&url_encode_component(&tk));
         }
         if !q.trim().is_empty() {
-            url.push_str("&q=");
-            url.push_str(&url_encode_component(q.trim()));
+            base_url.push_str("&q=");
+            base_url.push_str(&url_encode_component(q.trim()));
         }
+        let url = format!("{base_url}&offset={off}");
 
         spawn_local(async move {
-            match get_json::<PaymentsListResp>(&url).await {
+            let res = get_json::<PaymentsListResp>(&url).await;
+            if payments_req_seq.try_get_untracked() != Some(seq) {
+                return;
+            }
+            match res {
                 Ok(resp) => {
+                    let limit = resp.limit.max(1);
+                    if resp.total > 0 && resp.payments.is_empty() && resp.offset >= resp.total {
+                        let clamped_off = ((resp.total - 1) / limit) * limit;
+                        if clamped_off < resp.offset {
+                            let _ = payments_offset.try_set(clamped_off);
+                            let retry_url = format!("{base_url}&offset={clamped_off}");
+                            let retry_res = get_json::<PaymentsListResp>(&retry_url).await;
+                            if payments_req_seq.try_get_untracked() != Some(seq) {
+                                return;
+                            }
+                            match retry_res {
+                                Ok(clamped_resp) => {
+                                    let _ = payments_offset.try_set(clamped_resp.offset);
+                                    let _ = payments_data.try_set(Some(clamped_resp));
+                                }
+                                Err(err) => {
+                                    toasts.error("Failed to load payments", Some(err));
+                                }
+                            }
+                            let _ = payments_loading.try_set(false);
+                            return;
+                        }
+                    }
+                    let _ = payments_offset.try_set(resp.offset);
                     let _ = payments_data.try_set(Some(resp));
                 }
                 Err(err) => {
@@ -321,7 +384,7 @@ pub fn AccountsTab(
             <section class="adm-card">
                 <div class="adm-card-head">
                     <div>
-                        <h2>"Accounts (`users_v2`)"</h2>
+                        <h2>"Accounts"</h2>
                         <p class="adm-sub">
                             "Click any account row to inspect live quotas, 3-way balance split, sessions, merge lineage, audit history, and controls."
                         </p>
@@ -462,7 +525,8 @@ pub fn AccountsTab(
                                             let plan_str = account_plan_label(acc.plan.as_deref(), live);
                                             let plan_cd = live
                                                 .and_then(|s| format_countdown(s.period_end, now));
-                                            let (age_label, age_cls) = account_age_badge(&acc.identities, live);
+                                            let (age_label, age_cls) =
+                                                account_age_badge(&acc.identities, live, now as i64);
                                             let (status_label, status_cls) = account_status_badge(
                                                 acc.banned,
                                                 acc.merged_into.as_deref(),
@@ -497,8 +561,8 @@ pub fn AccountsTab(
                                                     <td>
                                                         <div class="adm-chips">
                                                             {acc.identities.iter().map(|id| view! {
-                                                                <span class=assurance_badge_cls(&id.assurance_level)>
-                                                                    {identity_chip_text(id)}
+                                                                <span class=identity_chip_cls(id, now as i64)>
+                                                                    {identity_chip_text(id, now as i64)}
                                                                 </span>
                                                             }).collect_view()}
                                                             <span class=age_cls>{age_label}</span>
@@ -511,9 +575,9 @@ pub fn AccountsTab(
                                                         })}
                                                     </td>
                                                     <td>
-                                                        <div class="adm-mono">{balance_str}</div>
+                                                        <div class="adm-mono adm-num">{balance_str}</div>
                                                         {balance_usd.map(|u| view! {
-                                                            <div class="adm-sub">{u}</div>
+                                                            <div class="adm-sub adm-num">{u}</div>
                                                         })}
                                                     </td>
                                                     <td>{quota_view}</td>
@@ -605,7 +669,7 @@ pub fn AccountsTab(
                     <div>
                         <h2>"Payments Ledger"</h2>
                         <p class="adm-sub">
-                            "On-chain top-up ledger (`payments` with global tx_hash replay guard). Click an account to open its management modal."
+                            "On-chain top-up ledger with global transaction hash replay guard. Click an account to open its management modal."
                         </p>
                     </div>
                     <button
@@ -769,8 +833,8 @@ pub fn AccountsTab(
                                                         {format!("{} / {}", row.chain, row.token.to_uppercase())}
                                                     </span>
                                                 </td>
-                                                <td class="adm-mono">{formatted_amt}</td>
-                                                <td class="adm-mono">{format!("{} pts", format_points_str(&row.points))}</td>
+                                                <td class="adm-mono adm-num">{formatted_amt}</td>
+                                                <td class="adm-mono adm-num">{format!("{} pts", format_points_str(&row.points))}</td>
                                                 <td><span class=status_cls>{row.status}</span></td>
                                                 <td>{format_ts_utc(row.created_at)}</td>
                                             </tr>
@@ -784,17 +848,32 @@ pub fn AccountsTab(
 
                 {move || payments_data.get().map(|p| {
                     let limit = p.limit.max(1);
-                    let start = if p.total == 0 { 0 } else { p.offset + 1 };
-                    let end = (p.offset + p.payments.len()).min(p.total);
+                    let count = p.payments.len();
+                    let (start, end) = if p.total == 0 || count == 0 {
+                        (0usize, 0usize)
+                    } else {
+                        let s = p.offset.saturating_add(1).min(p.total);
+                        let e = p.offset.saturating_add(count).min(p.total);
+                        (s, e)
+                    };
                     let has_prev = p.offset > 0;
-                    let has_next = p.offset + limit < p.total;
+                    let has_next = p.offset.saturating_add(limit) < p.total;
                     let prev_off = p.offset.saturating_sub(limit);
                     let next_off = p.offset.saturating_add(limit);
+                    let caption = if start == 0 {
+                        format!(
+                            "Showing 0 of {} matching payments",
+                            format_number(p.total as i64)
+                        )
+                    } else {
+                        format!(
+                            "Showing {start}–{end} of {} matching payments",
+                            format_number(p.total as i64)
+                        )
+                    };
                     view! {
                         <div class="adm-pagination-bar">
-                            <span class="adm-sub">
-                                {format!("Showing {start}–{end} of {} matching payments", format_number(p.total as i64))}
-                            </span>
+                            <span class="adm-sub">{caption}</span>
                             <div class="adm-pagination-btns">
                                 <button
                                     type="button"

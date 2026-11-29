@@ -130,30 +130,15 @@ fn LightboxDialog(
     });
 
     let image_cards: Signal<Vec<GalleryCard>> = Signal::derive(move || {
-        album.with(|a| {
-            a.as_ref()
-                .map(|x| {
-                    if x.hidden {
-                        x.images
-                            .iter()
-                            .cloned()
-                            .map(|mut c| {
-                                // Only blur Clear children when parent post is hidden; Policy v3
-                                // Locked/Spoiler states remain untouched via resolve_effective_visibility.
-                                c.hidden = true;
-                                c
-                            })
-                            .collect()
-                    } else {
-                        x.images.clone()
-                    }
-                })
-                .unwrap_or_default()
-        })
+        album.with(|a| a.as_ref().map(|x| x.images.clone()).unwrap_or_default())
     });
 
     let post_hidden_sig: Signal<bool> = Signal::derive(move || {
         album.with(|a| a.as_ref().is_some_and(|x| x.hidden))
+    });
+
+    let post_liked_sig: Signal<bool> = Signal::derive(move || {
+        album.with(|a| a.as_ref().and_then(|x| x.liked).unwrap_or(false))
     });
 
     let viewer_items: Signal<Vec<ViewerItem>> = Signal::derive(move || {
@@ -164,7 +149,7 @@ fn LightboxDialog(
         let list = viewer_items.get_untracked();
         let idx = list
             .iter()
-            .position(|it| it.id == card.media.id())
+            .position(|it| it.kind == card.media.kind() && it.id == card.media.id())
             .unwrap_or(0);
         if let Some(ext) = on_open_viewer {
             ext.run((idx, list));
@@ -173,19 +158,38 @@ fn LightboxDialog(
         }
     });
 
-    let gallery_hide_cb = if on_hide_item.is_some() || on_hide_post.is_some() {
+    let unhide_post_cb = on_hide_post.map(|cb| {
+        Callback::new(move |()| {
+            if let Some(pid) = album.with_untracked(|a| a.as_ref().map(|x| x.post_id)) {
+                cb.run((pid, false));
+            }
+        })
+    });
+
+    let viewer_like_cb = if on_like_item.is_some() || on_like_post.is_some() {
+        Some(Callback::new(
+            move |(kind, id, next_liked): (LikeTargetKind, i64, bool)| {
+                if kind == LikeTargetKind::Post {
+                    if let Some(cb) = on_like_post {
+                        cb.run((id, next_liked));
+                    }
+                } else if let Some(cb) = on_like_item {
+                    cb.run((kind, id, next_liked));
+                }
+            },
+        ))
+    } else {
+        None
+    };
+
+    let viewer_hide_cb = if on_hide_item.is_some() || on_hide_post.is_some() {
         Some(Callback::new(
             move |(kind, id, next_hidden): (LikeTargetKind, i64, bool)| {
-                let post_is_hidden = album.with_untracked(|a| a.as_ref().is_some_and(|x| x.hidden));
-                if !next_hidden && post_is_hidden {
-                    if let Some(pid) = album.with_untracked(|a| a.as_ref().map(|x| x.post_id))
-                        && let Some(cb) = on_hide_post
-                    {
-                        cb.run((pid, false));
-                        return;
+                if kind == LikeTargetKind::Post {
+                    if let Some(cb) = on_hide_post {
+                        cb.run((id, next_hidden));
                     }
-                }
-                if let Some(cb) = on_hide_item {
+                } else if let Some(cb) = on_hide_item {
                     cb.run((kind, id, next_hidden));
                 }
             },
@@ -202,10 +206,12 @@ fn LightboxDialog(
             embedded: true,
             selected_id: None,
             empty_message: None,
+            parent_post_hidden: Some(post_hidden_sig),
             on_open: Some(handle_open_card),
             on_unlock_click,
             on_like_toggle: on_like_item,
-            on_hide_toggle: gallery_hide_cb,
+            on_hide_toggle: on_hide_item,
+            on_unhide_post: unhide_post_cb,
             on_details_click,
             on_report_click: on_report,
         })
@@ -403,8 +409,13 @@ fn LightboxDialog(
                                     match vid {
                                         GalleryMedia::Clear { url, .. } => {
                                             if vid_vis == EffectiveMediaVisibility::UserHidden {
-                                                let badge = if post_hidden { "Post hidden" } else { "Hidden" };
-                                                let unhide_txt = if post_hidden { "Unhide post" } else { "Unhide" };
+                                                let badge = if post_hidden && vid_user_hidden {
+                                                    "Post & video hidden"
+                                                } else if post_hidden {
+                                                    "Post hidden"
+                                                } else {
+                                                    "Hidden"
+                                                };
                                                 view! {
                                                     <div class="le-lightbox-video-card">
                                                         <div
@@ -416,8 +427,8 @@ fn LightboxDialog(
                                                             <div class="le-hidden-scrim" aria-hidden="true" />
                                                             <div class="le-hidden-overlay">
                                                                 <span class="le-hidden-badge">{badge}</span>
-                                                                {if post_hidden {
-                                                                    on_hide_post.map(|cb| view! {
+                                                                <div class="le-hidden-actions">
+                                                                    {post_hidden.then(|| on_hide_post.map(|cb| view! {
                                                                         <button
                                                                             type="button"
                                                                             class="le-hidden-unhide-btn"
@@ -426,11 +437,10 @@ fn LightboxDialog(
                                                                                 cb.run((post_id, false));
                                                                             }
                                                                         >
-                                                                            {unhide_txt}
+                                                                            "Unhide post"
                                                                         </button>
-                                                                    }.into_any())
-                                                                } else {
-                                                                    on_hide_item.map(|cb| view! {
+                                                                    }))}
+                                                                    {vid_user_hidden.then(|| on_hide_item.map(|cb| view! {
                                                                         <button
                                                                             type="button"
                                                                             class="le-hidden-unhide-btn"
@@ -439,10 +449,10 @@ fn LightboxDialog(
                                                                                 cb.run((LikeTargetKind::Video, vid_id, false));
                                                                             }
                                                                         >
-                                                                            {unhide_txt}
+                                                                            "Unhide video"
                                                                         </button>
-                                                                    }.into_any())
-                                                                }}
+                                                                    }))}
+                                                                </div>
                                                             </div>
                                                         </div>
                                                     </div>
@@ -581,11 +591,11 @@ fn LightboxDialog(
             index: viewer_index,
             panic_epoch,
             post_id: album.with_untracked(|a| a.as_ref().map(|x| x.post_id)),
-            post_liked: None,
+            post_liked: Some(post_liked_sig),
             post_hidden: Some(post_hidden_sig),
             on_close: None,
-            on_like_toggle: on_like_item,
-            on_hide_toggle: gallery_hide_cb,
+            on_like_toggle: viewer_like_cb,
+            on_hide_toggle: viewer_hide_cb,
             on_report,
             on_unlock_click,
             on_details_click: None,

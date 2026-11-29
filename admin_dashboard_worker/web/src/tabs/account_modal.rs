@@ -21,6 +21,7 @@ use lets_embed_ui::{
     },
     use_toast_store,
 };
+use wasm_bindgen::JsCast;
 use wasm_bindgen_futures::spawn_local;
 
 use crate::api::{
@@ -30,8 +31,8 @@ use crate::api::{
     DoAdminInspectDailyFreeItem, DoAdminInspectEvent, DoStatusResp, IdentitySummary, OverviewResp,
     SafetyConfigResp, copy_text_to_clipboard, format_countdown, format_duration_secs,
     format_number, format_points_str, format_token_amount, format_ts_utc, format_usd_from_points,
-    format_usd_from_points_str, get_json, now_epoch_secs, post_json, truncate_middle,
-    tx_explorer_url, url_encode_component,
+    format_usd_from_points_str, generate_uuid_v4, get_json, now_epoch_secs, post_json,
+    truncate_middle, tx_explorer_url, url_encode_component,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -45,6 +46,24 @@ enum ModalTab {
 impl ModalTab {
     const ALL: [Self; 4] = [Self::Overview, Self::Security, Self::Billing, Self::Actions];
 
+    const fn index(self) -> usize {
+        match self {
+            Self::Overview => 0,
+            Self::Security => 1,
+            Self::Billing => 2,
+            Self::Actions => 3,
+        }
+    }
+
+    const fn tab_id(self) -> &'static str {
+        match self {
+            Self::Overview => "adm-acct-tab-overview",
+            Self::Security => "adm-acct-tab-security",
+            Self::Billing => "adm-acct-tab-billing",
+            Self::Actions => "adm-acct-tab-actions",
+        }
+    }
+
     const fn label(self) -> &'static str {
         match self {
             Self::Overview => "Overview & Quotas",
@@ -53,6 +72,32 @@ impl ModalTab {
             Self::Actions => "Actions",
         }
     }
+}
+
+struct RestoreFocusOnDrop(Option<web_sys::HtmlElement>);
+
+impl Drop for RestoreFocusOnDrop {
+    fn drop(&mut self) {
+        if let Some(el) = self.0.take()
+            && el.is_connected()
+        {
+            let _ = el.focus();
+        }
+    }
+}
+
+fn parse_credit_points(raw: &str) -> Option<i64> {
+    let v = raw.trim().parse::<i64>().ok()?;
+    if v == 0 { None } else { Some(v) }
+}
+
+fn parse_plan_days(raw: &str) -> Option<u32> {
+    let v = raw.trim().parse::<u32>().ok()?;
+    if (1..=3650).contains(&v) { Some(v) } else { None }
+}
+
+fn identity_assurance_expired(id: &IdentitySummary, now: i64) -> bool {
+    id.assurance_expires_at.is_some_and(|exp| exp > 0 && exp <= now)
 }
 
 pub(crate) fn assurance_badge_cls(level: &str) -> &'static str {
@@ -84,18 +129,40 @@ fn report_status_badge_cls(status: &str) -> &'static str {
 pub(crate) fn account_age_badge(
     identities: &[IdentitySummary],
     live_status: Option<&DoStatusResp>,
+    now: i64,
 ) -> (&'static str, &'static str) {
-    if identities
-        .iter()
-        .any(|id| id.purpose == "login" && id.assurance_level == "verified_18")
-    {
-        ("Verified 18+", "adm-badge adm-badge--ok")
-    } else if identities
-        .iter()
-        .any(|id| id.purpose == "login" && id.assurance_level == "provider_self_reported_dob")
-    {
-        ("DOB 18+", "adm-badge adm-badge--warn")
-    } else if live_status.is_some_and(|s| s.self_attested_18) {
+    let has_active_verified = identities.iter().any(|id| {
+        id.purpose == "login"
+            && id.assurance_level == "verified_18"
+            && !identity_assurance_expired(id, now)
+    });
+    if has_active_verified {
+        return ("Verified 18+", "adm-badge adm-badge--ok");
+    }
+    let has_active_dob = identities.iter().any(|id| {
+        id.purpose == "login"
+            && id.assurance_level == "provider_self_reported_dob"
+            && !identity_assurance_expired(id, now)
+    });
+    if has_active_dob {
+        return ("DOB 18+", "adm-badge adm-badge--warn");
+    }
+    let has_expired_assurance = identities.iter().any(|id| {
+        id.purpose == "login"
+            && matches!(
+                id.assurance_level.as_str(),
+                "verified_18" | "provider_self_reported_dob"
+            )
+            && identity_assurance_expired(id, now)
+    });
+    let self_attested = live_status.is_some_and(|s| s.self_attested_18);
+    if has_expired_assurance {
+        if self_attested {
+            ("18+ Expired (self-attested)", "adm-badge adm-badge--warn")
+        } else {
+            ("18+ Expired", "adm-badge adm-badge--err")
+        }
+    } else if self_attested {
         ("Self-attested 18+", "adm-badge adm-badge--ok")
     } else {
         ("Unconfirmed", "adm-badge")
@@ -484,10 +551,23 @@ fn AccountManageDialog(
 ) -> impl IntoView {
     let toasts = use_toast_store();
 
-    // Accessible modal lifecycle: body scroll lock, top-layer stacking, Escape & Tab focus trap.
+    // Accessible modal lifecycle: save & restore trigger focus, body scroll lock,
+    // top-layer stacking, Escape & Tab focus trap.
+    let prev_focus = web_sys::window()
+        .and_then(|w| w.document())
+        .and_then(|d| d.active_element())
+        .and_then(|el| el.dyn_into::<web_sys::HtmlElement>().ok());
+    let _restore_focus = StoredValue::new_local(RestoreFocusOnDrop(prev_focus));
+
     lock_body_scroll();
     let modal_layer = push_modal_layer();
     let dialog_ref = NodeRef::<html::Div>::new();
+    let tab_refs = [
+        NodeRef::<html::Button>::new(),
+        NodeRef::<html::Button>::new(),
+        NodeRef::<html::Button>::new(),
+        NodeRef::<html::Button>::new(),
+    ];
 
     Effect::new(move |_| {
         if let Some(el) = dialog_ref.get() {
@@ -500,7 +580,7 @@ fn AccountManageDialog(
             return;
         }
         if e.key() == "Tab" {
-            trap_dialog_tab(&e, dialog_ref.get_untracked());
+            trap_dialog_tab(&e, dialog_ref.try_get_untracked().flatten());
             return;
         }
         if e.key() == "Escape"
@@ -510,7 +590,7 @@ fn AccountManageDialog(
             && !e.meta_key()
         {
             e.prevent_default();
-            on_close.run(());
+            let _ = on_close.try_run(());
         }
     });
 
@@ -519,27 +599,41 @@ fn AccountManageDialog(
     let loading = RwSignal::new(false);
     let load_err = RwSignal::new(Option::<String>::None);
     let fetch_seq = RwSignal::new(0u64);
+    let account_gen = RwSignal::new(0u64);
     let busy = RwSignal::new(false);
 
-    // Actions form state (auto-reset/synced when switching accounts)
+    // Actions form state (raw strings + client-side UUID idempotency tokens per intent)
     let credit_type = RwSignal::new("standard".to_string());
-    let credit_points = RwSignal::new(1_000i64);
+    let credit_points_raw = RwSignal::new("1000".to_string());
     let credit_reason = RwSignal::new(String::new());
+    let credit_intent_token = RwSignal::new(Option::<String>::None);
     let plan_choice = RwSignal::new("none".to_string());
-    let plan_days = RwSignal::new(30u32);
+    let plan_days_raw = RwSignal::new("30".to_string());
+    let plan_intent_token = RwSignal::new(Option::<String>::None);
     let confirm_ban_step = RwSignal::new(false);
     let synced_plan_for_id = RwSignal::new(Option::<String>::None);
 
     let fetch_detail = move |uid: String| {
-        let seq = fetch_seq.get_untracked().wrapping_add(1);
-        fetch_seq.set(seq);
-        loading.set(true);
-        load_err.set(None);
+        let Some(prev_seq) = fetch_seq.try_get_untracked() else {
+            return;
+        };
+        let Some(req_gen) = account_gen.try_get_untracked() else {
+            return;
+        };
+        let seq = prev_seq.wrapping_add(1);
+        let _ = fetch_seq.try_set(seq);
+        let _ = loading.try_set(true);
+        let _ = load_err.try_set(None);
+        let req_uid = uid.clone();
         let url = format!("/admin/api/accounts/{}", url_encode_component(&uid));
         spawn_local(async move {
             match get_json::<AccountDetailResp>(&url).await {
                 Ok(resp) => {
-                    if fetch_seq.try_get_untracked() == Some(seq) {
+                    if fetch_seq.try_get_untracked() == Some(seq)
+                        && account_gen.try_get_untracked() == Some(req_gen)
+                        && selected_id.try_get_untracked().flatten().as_deref()
+                            == Some(req_uid.as_str())
+                    {
                         let current_plan = resp
                             .account
                             .plan
@@ -552,6 +646,7 @@ fn AccountManageDialog(
                             != Some(resp.account.id.as_str())
                         {
                             let _ = plan_choice.try_set(current_plan);
+                            let _ = plan_intent_token.try_set(None);
                             let _ = synced_plan_for_id.try_set(Some(resp.account.id.clone()));
                         }
                         let _ = detail.try_set(Some(resp));
@@ -559,7 +654,11 @@ fn AccountManageDialog(
                     }
                 }
                 Err(err) => {
-                    if fetch_seq.try_get_untracked() == Some(seq) {
+                    if fetch_seq.try_get_untracked() == Some(seq)
+                        && account_gen.try_get_untracked() == Some(req_gen)
+                        && selected_id.try_get_untracked().flatten().as_deref()
+                            == Some(req_uid.as_str())
+                    {
                         let _ = load_err.try_set(Some(err.clone()));
                         let _ = loading.try_set(false);
                         toasts.error("Failed to load account details", Some(err));
@@ -574,14 +673,22 @@ fn AccountManageDialog(
         let Some(uid) = selected_id.get() else {
             return;
         };
-        detail.set(None);
-        confirm_ban_step.set(false);
-        credit_reason.set(String::new());
-        credit_points.set(1_000);
-        credit_type.set("standard".to_string());
-        plan_days.set(30);
-        synced_plan_for_id.set(None);
-        if let Some(cached) = cached_account.get_untracked()
+        let next_gen = account_gen
+            .try_get_untracked()
+            .unwrap_or(0)
+            .wrapping_add(1);
+        let _ = account_gen.try_set(next_gen);
+        let _ = busy.try_set(false);
+        let _ = detail.try_set(None);
+        let _ = confirm_ban_step.try_set(false);
+        let _ = credit_reason.try_set(String::new());
+        let _ = credit_points_raw.try_set("1000".to_string());
+        let _ = credit_type.try_set("standard".to_string());
+        let _ = credit_intent_token.try_set(None);
+        let _ = plan_days_raw.try_set("30".to_string());
+        let _ = plan_intent_token.try_set(None);
+        let _ = synced_plan_for_id.try_set(None);
+        if let Some(cached) = cached_account.try_get_untracked().flatten()
             && (cached.id == uid || cached.account_do_key == uid)
         {
             let cur_plan = cached
@@ -591,7 +698,7 @@ fn AccountManageDialog(
                 .filter(|s| !s.is_empty())
                 .unwrap_or("none")
                 .to_string();
-            plan_choice.set(cur_plan);
+            let _ = plan_choice.try_set(cur_plan);
         }
         fetch_detail(uid);
     });
@@ -608,7 +715,7 @@ fn AccountManageDialog(
     });
 
     let trigger_refresh = move || {
-        if let Some(uid) = selected_id.get_untracked() {
+        if let Some(uid) = selected_id.try_get_untracked().flatten() {
             fetch_detail(uid);
         }
     };
@@ -629,29 +736,56 @@ fn AccountManageDialog(
     // Mutation handlers
     let on_apply_credit = move |ev: ev::SubmitEvent| {
         ev.prevent_default();
-        let Some(acc) = current_account.get_untracked() else {
+        let Some(acc) = current_account.try_get_untracked().flatten() else {
             return;
         };
-        if busy.get_untracked() {
+        if busy.try_get_untracked().unwrap_or(true) {
             return;
         }
-        let pts = credit_points.get_untracked();
-        if pts == 0 {
-            toasts.warning("Enter a non-zero points amount", None);
+        let raw_pts = credit_points_raw.try_get_untracked().unwrap_or_default();
+        let Some(pts) = parse_credit_points(&raw_pts) else {
+            toasts.warning("Enter a valid non-zero integer points delta", None);
+            return;
+        };
+        let reason = credit_reason.try_get_untracked().unwrap_or_default();
+        let reason_chars = reason.trim().chars().count();
+        if reason_chars > 300 {
+            toasts.warning(
+                "Reason exceeds 300 characters",
+                Some(format!("Currently {reason_chars} characters (max 300).")),
+            );
             return;
         }
-        busy.set(true);
-        let ctype = credit_type.get_untracked();
+        let Some(req_gen) = account_gen.try_get_untracked() else {
+            return;
+        };
+        let req_uid = acc.id.clone();
+        let req_sel = selected_id.try_get_untracked().flatten();
+        let tok = credit_intent_token
+            .try_get_untracked()
+            .flatten()
+            .unwrap_or_else(|| {
+                let fresh = generate_uuid_v4();
+                let _ = credit_intent_token.try_set(Some(fresh.clone()));
+                fresh
+            });
+        let _ = busy.try_set(true);
+        let ctype = credit_type
+            .try_get_untracked()
+            .unwrap_or_else(|| "standard".to_string());
         let req = AdminCreditMutationReq {
-            user_id: acc.id.clone(),
+            user_id: req_uid,
             points: pts,
-            credit_type: ctype.clone(),
-            reason: credit_reason.get_untracked(),
-            token: None,
+            credit_type: ctype,
+            reason,
+            token: Some(tok),
         };
         spawn_local(async move {
-            match post_json::<_, AdminCreditMutationResp>("/admin/api/accounts/credit", &req).await
-            {
+            let res =
+                post_json::<_, AdminCreditMutationResp>("/admin/api/accounts/credit", &req).await;
+            let same_ctx = account_gen.try_get_untracked() == Some(req_gen)
+                && selected_id.try_get_untracked().flatten() == req_sel;
+            match res {
                 Ok(resp) => {
                     let kind_label = if resp.credit_type == "airdrop" {
                         "Airdrop"
@@ -666,40 +800,70 @@ fn AccountManageDialog(
                             resp.applied
                         )),
                     );
-                    let _ = credit_reason.try_set(String::new());
-                    trigger_refresh();
-                    on_mutated.run(());
+                    if same_ctx {
+                        let _ = credit_intent_token.try_set(None);
+                        let _ = credit_reason.try_set(String::new());
+                        trigger_refresh();
+                    }
+                    let _ = on_mutated.try_run(());
                 }
                 Err(err) => {
+                    // Retain `credit_intent_token` so operator retry reuses the same UUID.
                     toasts.error("Credit adjustment failed", Some(err));
                 }
             }
-            let _ = busy.try_set(false);
+            if same_ctx {
+                let _ = busy.try_set(false);
+            }
         });
     };
 
     let on_apply_plan = move |ev: ev::SubmitEvent| {
         ev.prevent_default();
-        let Some(acc) = current_account.get_untracked() else {
+        let Some(acc) = current_account.try_get_untracked().flatten() else {
             return;
         };
-        if busy.get_untracked() {
+        if busy.try_get_untracked().unwrap_or(true) {
             return;
         }
-        busy.set(true);
-        let pl = plan_choice.get_untracked();
+        let pl = plan_choice
+            .try_get_untracked()
+            .unwrap_or_else(|| "none".to_string());
+        let days = if pl == "none" {
+            None
+        } else {
+            let raw_days = plan_days_raw.try_get_untracked().unwrap_or_default();
+            let Some(parsed) = parse_plan_days(&raw_days) else {
+                toasts.warning("Enter a valid duration between 1 and 3,650 days", None);
+                return;
+            };
+            Some(parsed)
+        };
+        let Some(req_gen) = account_gen.try_get_untracked() else {
+            return;
+        };
+        let req_uid = acc.id.clone();
+        let req_sel = selected_id.try_get_untracked().flatten();
+        let tok = plan_intent_token
+            .try_get_untracked()
+            .flatten()
+            .unwrap_or_else(|| {
+                let fresh = generate_uuid_v4();
+                let _ = plan_intent_token.try_set(Some(fresh.clone()));
+                fresh
+            });
+        let _ = busy.try_set(true);
         let req = AdminPlanMutationReq {
-            user_id: acc.id.clone(),
-            days: if pl == "none" {
-                None
-            } else {
-                Some(plan_days.get_untracked())
-            },
+            user_id: req_uid,
+            days,
             plan: pl,
-            token: None,
+            token: Some(tok),
         };
         spawn_local(async move {
-            match post_json::<_, AdminPlanMutationResp>("/admin/api/accounts/plan", &req).await {
+            let res = post_json::<_, AdminPlanMutationResp>("/admin/api/accounts/plan", &req).await;
+            let same_ctx = account_gen.try_get_untracked() == Some(req_gen)
+                && selected_id.try_get_untracked().flatten() == req_sel;
+            match res {
                 Ok(resp) => {
                     toasts.success(
                         format!("Updated plan for {}", resp.user_id),
@@ -709,34 +873,49 @@ fn AccountManageDialog(
                             format_ts_utc(resp.period_end as i64)
                         )),
                     );
-                    let _ = synced_plan_for_id.try_set(None);
-                    trigger_refresh();
-                    on_mutated.run(());
+                    if same_ctx {
+                        let _ = plan_intent_token.try_set(None);
+                        let _ = synced_plan_for_id.try_set(None);
+                        trigger_refresh();
+                    }
+                    let _ = on_mutated.try_run(());
                 }
                 Err(err) => {
+                    // Retain `plan_intent_token` so operator retry reuses the same UUID.
                     toasts.error("Plan update failed", Some(err));
                 }
             }
-            let _ = busy.try_set(false);
+            if same_ctx {
+                let _ = busy.try_set(false);
+            }
         });
     };
 
     let on_toggle_paid_media = move |next_val: bool| {
-        let Some(acc) = current_account.get_untracked() else {
+        let Some(acc) = current_account.try_get_untracked().flatten() else {
             return;
         };
-        if busy.get_untracked() {
+        if busy.try_get_untracked().unwrap_or(true) {
             return;
         }
-        busy.set(true);
+        let Some(req_gen) = account_gen.try_get_untracked() else {
+            return;
+        };
+        let req_sel = selected_id.try_get_untracked().flatten();
+        let _ = busy.try_set(true);
         let req = AdminBillingPrefsReq {
             user_id: acc.id.clone(),
             allow_paid_media: next_val,
         };
         spawn_local(async move {
-            match post_json::<_, AdminBillingPrefsResp>("/admin/api/accounts/billing-prefs", &req)
-                .await
-            {
+            let res = post_json::<_, AdminBillingPrefsResp>(
+                "/admin/api/accounts/billing-prefs",
+                &req,
+            )
+            .await;
+            let same_ctx = account_gen.try_get_untracked() == Some(req_gen)
+                && selected_id.try_get_untracked().flatten() == req_sel;
+            match res {
                 Ok(resp) => {
                     toasts.success(
                         format!("Updated billing preference for {}", resp.user_id),
@@ -745,36 +924,58 @@ fn AccountManageDialog(
                             if resp.allow_paid_media { "On" } else { "Off" }
                         )),
                     );
-                    trigger_refresh();
-                    on_mutated.run(());
+                    if same_ctx {
+                        trigger_refresh();
+                    }
+                    let _ = on_mutated.try_run(());
                 }
                 Err(err) => {
                     toasts.error("Billing preference update failed", Some(err));
                 }
             }
-            let _ = busy.try_set(false);
+            if same_ctx {
+                let _ = busy.try_set(false);
+            }
         });
     };
 
     let on_revoke_session = move |sid: Option<String>| {
-        let Some(acc) = current_account.get_untracked() else {
+        let Some(acc) = current_account.try_get_untracked().flatten() else {
             return;
         };
-        if busy.get_untracked() {
+        if busy.try_get_untracked().unwrap_or(true) {
             return;
         }
-        busy.set(true);
+        let (revoke_all, normalized_sid) = match sid {
+            None => (true, None),
+            Some(raw) => {
+                let trimmed = raw.trim().to_string();
+                if trimmed.is_empty() {
+                    toasts.warning("Invalid session ID", None);
+                    return;
+                }
+                (false, Some(trimmed))
+            }
+        };
+        let Some(req_gen) = account_gen.try_get_untracked() else {
+            return;
+        };
+        let req_sel = selected_id.try_get_untracked().flatten();
+        let _ = busy.try_set(true);
         let req = AdminSessionRevokeReq {
             user_id: acc.id.clone(),
-            sid: sid.clone(),
+            sid: normalized_sid,
+            revoke_all,
         };
         spawn_local(async move {
-            match post_json::<_, AdminSessionRevokeResp>(
+            let res = post_json::<_, AdminSessionRevokeResp>(
                 "/admin/api/accounts/sessions/revoke",
                 &req,
             )
-            .await
-            {
+            .await;
+            let same_ctx = account_gen.try_get_untracked() == Some(req_gen)
+                && selected_id.try_get_untracked().flatten() == req_sel;
+            match res {
                 Ok(resp) => {
                     if let Some(s) = resp.sid {
                         toasts.success(
@@ -790,30 +991,41 @@ fn AccountManageDialog(
                             )),
                         );
                     }
-                    trigger_refresh();
+                    if same_ctx {
+                        trigger_refresh();
+                    }
                 }
                 Err(err) => {
                     toasts.error("Session revocation failed", Some(err));
                 }
             }
-            let _ = busy.try_set(false);
+            if same_ctx {
+                let _ = busy.try_set(false);
+            }
         });
     };
 
     let on_confirm_ban_toggle = move |next_banned: bool| {
-        let Some(acc) = current_account.get_untracked() else {
+        let Some(acc) = current_account.try_get_untracked().flatten() else {
             return;
         };
-        if busy.get_untracked() {
+        if busy.try_get_untracked().unwrap_or(true) {
             return;
         }
-        busy.set(true);
+        let Some(req_gen) = account_gen.try_get_untracked() else {
+            return;
+        };
+        let req_sel = selected_id.try_get_untracked().flatten();
+        let _ = busy.try_set(true);
         let req = AdminBanMutationReq {
             user_id: acc.id.clone(),
             banned: next_banned,
         };
         spawn_local(async move {
-            match post_json::<_, AdminBanMutationResp>("/admin/api/accounts/ban", &req).await {
+            let res = post_json::<_, AdminBanMutationResp>("/admin/api/accounts/ban", &req).await;
+            let same_ctx = account_gen.try_get_untracked() == Some(req_gen)
+                && selected_id.try_get_untracked().flatten() == req_sel;
+            match res {
                 Ok(resp) => {
                     let title = if resp.banned {
                         format!("Banned {}", resp.user_id)
@@ -826,15 +1038,19 @@ fn AccountManageDialog(
                         "Account access restored."
                     };
                     toasts.success(title, Some(desc.to_string()));
-                    let _ = confirm_ban_step.try_set(false);
-                    trigger_refresh();
-                    on_mutated.run(());
+                    if same_ctx {
+                        let _ = confirm_ban_step.try_set(false);
+                        trigger_refresh();
+                    }
+                    let _ = on_mutated.try_run(());
                 }
                 Err(err) => {
                     toasts.error("Ban update failed", Some(err));
                 }
             }
-            let _ = busy.try_set(false);
+            if same_ctx {
+                let _ = busy.try_set(false);
+            }
         });
     };
 
@@ -878,6 +1094,7 @@ fn AccountManageDialog(
                                     let (age_lbl, age_cls) = account_age_badge(
                                         &acc.identities,
                                         acc.live_status.as_ref(),
+                                        now_epoch_secs() as i64,
                                     );
                                     let uid_copy = acc.id.clone();
                                     let do_copy = acc.account_do_key.clone();
@@ -948,10 +1165,16 @@ fn AccountManageDialog(
 
                     <nav class="adm-modal-tabs" role="tablist" aria-label="Account sections">
                         {ModalTab::ALL.into_iter().map(|tab| {
+                            let idx = tab.index();
+                            let tab_ref = tab_refs[idx];
                             view! {
                                 <button
+                                    node_ref=tab_ref
+                                    id=tab.tab_id()
                                     type="button"
                                     role="tab"
+                                    aria-controls="adm-acct-modal-panel"
+                                    tabindex=move || if active_tab.get() == tab { "0" } else { "-1" }
                                     class=move || if active_tab.get() == tab {
                                         "adm-modal-tab is-active"
                                     } else {
@@ -959,6 +1182,23 @@ fn AccountManageDialog(
                                     }
                                     aria-selected=move || (active_tab.get() == tab).to_string()
                                     on:click=move |_| active_tab.set(tab)
+                                    on:keydown=move |ev: ev::KeyboardEvent| {
+                                        let next_idx = match ev.key().as_str() {
+                                            "ArrowRight" => Some((idx + 1) % ModalTab::ALL.len()),
+                                            "ArrowLeft" => Some((idx + ModalTab::ALL.len() - 1) % ModalTab::ALL.len()),
+                                            "Home" => Some(0),
+                                            "End" => Some(ModalTab::ALL.len() - 1),
+                                            _ => None,
+                                        };
+                                        if let Some(target_idx) = next_idx {
+                                            ev.prevent_default();
+                                            let next_tab = ModalTab::ALL[target_idx];
+                                            active_tab.set(next_tab);
+                                            if let Some(btn) = tab_refs[target_idx].try_get_untracked().flatten() {
+                                                let _ = btn.focus();
+                                            }
+                                        }
+                                    }
                                 >
                                     {tab.label()}
                                 </button>
@@ -968,7 +1208,12 @@ fn AccountManageDialog(
                 </header>
 
                 // Scrollable Body
-                <div class="adm-modal-body">
+                <div
+                    id="adm-acct-modal-panel"
+                    class="adm-modal-body"
+                    role="tabpanel"
+                    aria-labelledby=move || active_tab.get().tab_id()
+                >
                     {move || load_err.get().map(|err| view! {
                         <div class="adm-alert adm-alert--err" role="alert">
                             <strong>"Detail fetch error: "</strong>
@@ -1079,20 +1324,43 @@ fn AccountManageDialog(
                                 .map(|c| format!("Resets in {c} (00:00 UTC)"))
                                 .unwrap_or_else(|| "00:00 UTC".to_string());
 
-                            // Terms freshness
+                            // Terms freshness (requires exact version AND digest match)
                             let current_terms_ver = saf.as_ref().map(|s| s.legal.terms_version);
+                            let current_terms_digest = saf
+                                .as_ref()
+                                .map(|s| s.legal.terms_digest.trim())
+                                .filter(|s| !s.is_empty());
                             let accepted_terms_ver = inspect
                                 .and_then(|i| i.safety_state.terms_version)
                                 .or_else(|| acc.terms_version_accepted.and_then(|v| u32::try_from(v).ok()));
+                            let accepted_terms_digest = inspect
+                                .and_then(|i| i.safety_state.terms_digest.as_deref())
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty());
                             let accepted_terms_at = inspect
                                 .and_then(|i| i.safety_state.terms_accepted_at.map(|v| v as i64))
                                 .or(acc.terms_accepted_at);
                             let (terms_badge, terms_cls) = match (accepted_terms_ver, current_terms_ver) {
-                                (Some(a), Some(cur)) if a >= cur => ("Current", "adm-badge adm-badge--ok"),
-                                (Some(_), Some(_)) => ("Outdated", "adm-badge adm-badge--warn"),
-                                (Some(_), None) => ("Accepted", "adm-badge adm-badge--ok"),
                                 (None, _) => ("Not accepted", "adm-badge"),
+                                (Some(a), Some(cur)) if a != cur => ("Outdated", "adm-badge adm-badge--warn"),
+                                (Some(_), Some(_)) => match current_terms_digest {
+                                    Some(cur_dig) => match accepted_terms_digest {
+                                        Some(acc_dig) if acc_dig.eq_ignore_ascii_case(cur_dig) => {
+                                            ("Current", "adm-badge adm-badge--ok")
+                                        }
+                                        Some(_) => ("Digest mismatch", "adm-badge adm-badge--warn"),
+                                        None if inspect.is_some() => {
+                                            ("Digest missing", "adm-badge adm-badge--warn")
+                                        }
+                                        None => ("Version matched", "adm-badge adm-badge--warn"),
+                                    },
+                                    None => ("Current", "adm-badge adm-badge--ok"),
+                                },
+                                (Some(_), None) => ("Accepted", "adm-badge adm-badge--ok"),
                             };
+                            let terms_digest_note = accepted_terms_digest.map(|d| {
+                                format!("Digest {}", truncate_middle(d, 8, 6))
+                            });
 
                             view! {
                                 <div class="adm-stack">
@@ -1152,7 +1420,7 @@ fn AccountManageDialog(
                                             <div class="adm-metric-sub">
                                                 {if let Some(ins) = inspect {
                                                     format!(
-                                                        "24h dedupe: {} ({} today · {} yest)",
+                                                        "24h dedupe: {} ({} today · {} yest UTC)",
                                                         format_number(ins.dedupe.total_24h as i64),
                                                         format_number(ins.dedupe.today_count as i64),
                                                         format_number(ins.dedupe.yesterday_count as i64)
@@ -1240,6 +1508,7 @@ fn AccountManageDialog(
                                                         <strong>
                                                             {format!("{} active · {} pts reserved", ins.holds.active_count, format_number(ins.holds.reserved_points))}
                                                         </strong>
+                                                        <span class="adm-sub">"Uncommitted gateway charge leases (live TTL)"</span>
                                                     }.into_any()
                                                 } else {
                                                     view! { <strong class="adm-sub">"—"</strong> }.into_any()
@@ -1292,6 +1561,9 @@ fn AccountManageDialog(
                                                 {accepted_terms_at.map(|ts| view! {
                                                     <span class="adm-sub">{format_ts_utc(ts)}</span>
                                                 })}
+                                                {terms_digest_note.map(|dig| view! {
+                                                    <span class="adm-mono adm-sub">{dig}</span>
+                                                })}
                                             </div>
                                         </div>
 
@@ -1314,7 +1586,7 @@ fn AccountManageDialog(
                                                                 <td class="adm-mono">{truncate_middle(&h.hold_id, 8, 6)}</td>
                                                                 <td><span class="adm-badge">{h.kind.clone()}</span></td>
                                                                 <td>{h.source.clone()}</td>
-                                                                <td class="adm-mono">{format_number(h.cost)}</td>
+                                                                <td class="adm-mono adm-num">{format_number(h.cost)}</td>
                                                                 <td class="adm-mono">{truncate_middle(&h.path, 22, 12)}</td>
                                                                 <td>{format_ts_utc(h.created_at)}</td>
                                                             </tr>
@@ -1339,7 +1611,8 @@ fn AccountManageDialog(
                             let inspect = det.as_ref().and_then(|d| d.inspect.as_ref());
                             let saf = safety.get();
                             let now = now_epoch_secs() as i64;
-                            let (age_lbl, age_cls) = account_age_badge(&acc.identities, acc.live_status.as_ref());
+                            let (age_lbl, age_cls) =
+                                account_age_badge(&acc.identities, acc.live_status.as_ref(), now);
 
                             view! {
                                 <div class="adm-stack">
@@ -1373,7 +1646,12 @@ fn AccountManageDialog(
                                                     {acc.identities.iter().map(|id| {
                                                         let iss_sub = format!("{} / {}", id.issuer, id.subject);
                                                         let iss_sub_copy = iss_sub.clone();
-                                                        let is_expired = id.assurance_expires_at.is_some_and(|exp| exp > 0 && exp <= now);
+                                                        let is_expired = identity_assurance_expired(id, now);
+                                                        let assurance_cls = if is_expired {
+                                                            "adm-badge adm-badge--err"
+                                                        } else {
+                                                            assurance_badge_cls(&id.assurance_level)
+                                                        };
                                                         view! {
                                                             <div class="adm-identity-card">
                                                                 <div class="adm-identity-top">
@@ -1382,7 +1660,7 @@ fn AccountManageDialog(
                                                                         <span class=if id.purpose == "login" { "adm-badge adm-badge--info" } else { "adm-badge" }>
                                                                             {id.purpose.clone()}
                                                                         </span>
-                                                                        <span class=assurance_badge_cls(&id.assurance_level)>
+                                                                        <span class=assurance_cls>
                                                                             {id.assurance_level.clone()}
                                                                         </span>
                                                                         {is_expired.then(|| view! {
@@ -1443,18 +1721,30 @@ fn AccountManageDialog(
                                                 view! {
                                                     <div class="adm-chips">
                                                         {ins.safety_state.enabled_switchers.iter().map(|sw| {
-                                                            let matched = saf.as_ref().and_then(|s| {
-                                                                s.policies.iter().find(|p| p.id == sw.id)
-                                                            });
-                                                            let display = match matched {
-                                                                Some(p) => format!("{} ({}@{})", p.name, sw.id, sw.grant_generation),
-                                                                None => format!("{}@{}", sw.id, sw.grant_generation),
+                                                            let (cls, text) = match saf.as_ref() {
+                                                                Some(s) => match s.policies.iter().find(|p| p.id == sw.id) {
+                                                                    Some(p) => {
+                                                                        let base = format!("{} ({}@{})", p.name, sw.id, sw.grant_generation);
+                                                                        if p.grant_generation != sw.grant_generation {
+                                                                            ("adm-badge adm-badge--warn", format!("{base} · stale gen"))
+                                                                        } else if !p.enabled {
+                                                                            ("adm-badge adm-badge--warn", format!("{base} · disabled"))
+                                                                        } else {
+                                                                            ("adm-badge adm-badge--ok", base)
+                                                                        }
+                                                                    }
+                                                                    None => (
+                                                                        "adm-badge adm-badge--err",
+                                                                        format!("{}@{} · removed/unknown", sw.id, sw.grant_generation),
+                                                                    ),
+                                                                },
+                                                                None => (
+                                                                    "adm-badge",
+                                                                    format!("{}@{}", sw.id, sw.grant_generation),
+                                                                ),
                                                             };
-                                                            let stale = matched.is_some_and(|p| p.grant_generation != sw.grant_generation);
                                                             view! {
-                                                                <span class=if stale { "adm-badge adm-badge--warn" } else { "adm-badge adm-badge--ok" }>
-                                                                    {if stale { format!("{display} · stale gen") } else { display }}
-                                                                </span>
+                                                                <span class=cls>{text}</span>
                                                             }
                                                         }).collect_view()}
                                                     </div>
@@ -1471,7 +1761,27 @@ fn AccountManageDialog(
                                             <div>
                                                 <h3>
                                                     {match inspect {
-                                                        Some(ins) => format!("Active & Recent Sessions ({} active)", ins.active_session_count),
+                                                        Some(ins) => {
+                                                            let shown = ins.sessions.len();
+                                                            match ins.total_sessions_count {
+                                                                Some(total) if total > shown as u64 => format!(
+                                                                    "Active & Recent Sessions ({} active · showing latest {shown} of {total})",
+                                                                    ins.active_session_count
+                                                                ),
+                                                                Some(total) => format!(
+                                                                    "Active & Recent Sessions ({} active · {total} recorded)",
+                                                                    ins.active_session_count
+                                                                ),
+                                                                None if shown >= 25 => format!(
+                                                                    "Active & Recent Sessions ({} active · showing latest {shown})",
+                                                                    ins.active_session_count
+                                                                ),
+                                                                None => format!(
+                                                                    "Active & Recent Sessions ({} active)",
+                                                                    ins.active_session_count
+                                                                ),
+                                                            }
+                                                        }
                                                         None => "Active & Recent Sessions".to_string(),
                                                     }}
                                                 </h3>
@@ -1566,7 +1876,13 @@ fn AccountManageDialog(
 
                                     // Account Merge Lineage
                                     <section class="adm-subcard">
-                                        <h3>"Account Merge Lineage"</h3>
+                                        <h3>
+                                            {match det.as_ref().map(|d| d.merges.len()) {
+                                                Some(n) if n >= 25 => format!("Account Merge Lineage (showing latest {n})"),
+                                                Some(n) if n > 0 => format!("Account Merge Lineage ({n})"),
+                                                _ => "Account Merge Lineage".to_string(),
+                                            }}
+                                        </h3>
                                         {if let Some(d) = det.as_ref() {
                                             if d.merges.is_empty() {
                                                 view! { <p class="adm-sub">"No account merges recorded for this user."</p> }.into_any()
@@ -1637,10 +1953,11 @@ fn AccountManageDialog(
                                     // Per-Account Payments
                                     <section class="adm-subcard">
                                         <h3>
-                                            {format!(
-                                                "Account Payments ({})",
-                                                det.as_ref().map(|d| d.payments.len()).unwrap_or(0)
-                                            )}
+                                            {match det.as_ref().map(|d| d.payments.len()) {
+                                                Some(n) if n >= 50 => format!("Account Payments (showing latest {n})"),
+                                                Some(n) => format!("Account Payments ({n})"),
+                                                None => "Account Payments".to_string(),
+                                            }}
                                         </h3>
                                         {if let Some(d) = det.as_ref() {
                                             if d.payments.is_empty() {
@@ -1691,8 +2008,8 @@ fn AccountManageDialog(
                                                                                 </div>
                                                                             </td>
                                                                             <td>{format!("{} / {}", p.chain, p.token.to_uppercase())}</td>
-                                                                            <td class="adm-mono">{formatted_amt}</td>
-                                                                            <td class="adm-mono">{format!("{} pts", format_points_str(&p.points))}</td>
+                                                                            <td class="adm-mono adm-num">{formatted_amt}</td>
+                                                                            <td class="adm-mono adm-num">{format!("{} pts", format_points_str(&p.points))}</td>
                                                                             <td><span class=payment_status_badge_cls(&p.status)>{p.status.clone()}</span></td>
                                                                             <td>{format_ts_utc(p.created_at)}</td>
                                                                         </tr>
@@ -1728,10 +2045,11 @@ fn AccountManageDialog(
 
                                         <section class="adm-subcard">
                                             <h3>
-                                                {format!(
-                                                    "Content Reports Filed ({})",
-                                                    det.as_ref().map(|d| d.reports.len()).unwrap_or(0)
-                                                )}
+                                                {match det.as_ref().map(|d| d.reports.len()) {
+                                                    Some(n) if n >= 20 => format!("Content Reports Filed (showing latest {n})"),
+                                                    Some(n) => format!("Content Reports Filed ({n})"),
+                                                    None => "Content Reports Filed".to_string(),
+                                                }}
                                             </h3>
                                             {if let Some(d) = det.as_ref() {
                                                 if d.reports.is_empty() {
@@ -1770,10 +2088,22 @@ fn AccountManageDialog(
                                     // Per-User Admin Audit Log
                                     <section class="adm-subcard">
                                         <h3>
-                                            {format!(
-                                                "Per-User Admin Audit Log ({})",
-                                                inspect.map(|i| i.admin_events.len()).unwrap_or(0)
-                                            )}
+                                            {match inspect {
+                                                Some(ins) => {
+                                                    let shown = ins.admin_events.len();
+                                                    match ins.total_admin_events_count {
+                                                        Some(total) if total > shown as u64 => format!(
+                                                            "Per-User Admin Audit Log (showing latest {shown} of {total})"
+                                                        ),
+                                                        Some(total) => format!("Per-User Admin Audit Log ({total})"),
+                                                        None if shown >= 50 => format!(
+                                                            "Per-User Admin Audit Log (showing latest {shown})"
+                                                        ),
+                                                        None => format!("Per-User Admin Audit Log ({shown})"),
+                                                    }
+                                                }
+                                                None => "Per-User Admin Audit Log".to_string(),
+                                            }}
                                         </h3>
                                         {if let Some(ins) = inspect {
                                             if ins.admin_events.is_empty() {
@@ -1897,7 +2227,10 @@ fn AccountManageDialog(
                                                         value="standard"
                                                         disabled=locked
                                                         prop:checked=move || credit_type.get() == "standard"
-                                                        on:change=move |_| credit_type.set("standard".to_string())
+                                                        on:change=move |_| {
+                                                            credit_type.set("standard".to_string());
+                                                            credit_intent_token.set(None);
+                                                        }
                                                     />
                                                     <div class="adm-radio-copy">
                                                         <strong>"Standard / Paid"</strong>
@@ -1911,7 +2244,10 @@ fn AccountManageDialog(
                                                         value="airdrop"
                                                         disabled=locked
                                                         prop:checked=move || credit_type.get() == "airdrop"
-                                                        on:change=move |_| credit_type.set("airdrop".to_string())
+                                                        on:change=move |_| {
+                                                            credit_type.set("airdrop".to_string());
+                                                            credit_intent_token.set(None);
+                                                        }
                                                     />
                                                     <div class="adm-radio-copy">
                                                         <strong>"Airdrop — Promotional, Free & Transferable"</strong>
@@ -1933,7 +2269,10 @@ fn AccountManageDialog(
                                                             type="button"
                                                             class="adm-btn adm-btn--sm"
                                                             disabled=move || locked || busy.get()
-                                                            on:click=move |_| credit_points.set(val)
+                                                            on:click=move |_| {
+                                                                credit_points_raw.set(val.to_string());
+                                                                credit_intent_token.set(None);
+                                                            }
                                                         >
                                                             {label}
                                                         </button>
@@ -1947,29 +2286,49 @@ fn AccountManageDialog(
                                                     <input
                                                         type="number"
                                                         disabled=locked
-                                                        prop:value=move || credit_points.get().to_string()
+                                                        prop:value=move || credit_points_raw.get()
                                                         on:input=move |ev| {
-                                                            if let Ok(v) = event_target_value(&ev).parse::<i64>() {
-                                                                credit_points.set(v);
-                                                            }
+                                                            credit_points_raw.set(event_target_value(&ev));
+                                                            credit_intent_token.set(None);
                                                         }
                                                     />
                                                 </label>
                                                 <label class="adm-field" style="flex: 2 1 220px;">
-                                                    <span>"Reason (recorded in DO admin_events)"</span>
+                                                    <span>"Reason (recorded in DO admin_events, max 300 chars)"</span>
                                                     <input
                                                         type="text"
                                                         maxlength="300"
                                                         disabled=locked
                                                         placeholder="Support adjustment or promo airdrop…"
                                                         prop:value=move || credit_reason.get()
-                                                        on:input=move |ev| credit_reason.set(event_target_value(&ev))
+                                                        on:input=move |ev| {
+                                                            credit_reason.set(event_target_value(&ev));
+                                                            credit_intent_token.set(None);
+                                                        }
                                                     />
+                                                    {move || {
+                                                        let char_len = credit_reason.get().trim().chars().count();
+                                                        let cls = if char_len > 300 {
+                                                            "adm-sub adm-badge--err"
+                                                        } else {
+                                                            "adm-field-hint"
+                                                        };
+                                                        (char_len > 240).then(|| view! {
+                                                            <span class=cls>
+                                                                {format!("{char_len} / 300 chars")}
+                                                            </span>
+                                                        })
+                                                    }}
                                                 </label>
                                                 <button
                                                     type="submit"
                                                     class="adm-btn adm-btn--primary"
-                                                    disabled=move || locked || busy.get()
+                                                    disabled=move || {
+                                                        locked
+                                                            || busy.get()
+                                                            || parse_credit_points(&credit_points_raw.get()).is_none()
+                                                            || credit_reason.get().trim().chars().count() > 300
+                                                    }
                                                 >
                                                     {move || if credit_type.get() == "airdrop" {
                                                         "Apply Airdrop"
@@ -1981,32 +2340,41 @@ fn AccountManageDialog(
 
                                             // Live Resulting-Balance Preview
                                             {move || {
-                                                let delta = credit_points.get();
-                                                let next_bal = cur_balance.saturating_add(delta).max(0);
-                                                let delta_usd = format_usd_from_points(delta, ppu)
-                                                    .map(|u| format!(" ({u})"))
-                                                    .unwrap_or_default();
-                                                let next_usd = format_usd_from_points(next_bal, ppu)
-                                                    .map(|u| format!(" ≈ {u}"))
-                                                    .unwrap_or_default();
-                                                let sign = if delta >= 0 { "+" } else { "" };
-                                                let bucket_note = if credit_type.get() == "airdrop" {
-                                                    "Airdrop bucket (free & transferable)"
+                                                if let Some(delta) = parse_credit_points(&credit_points_raw.get()) {
+                                                    let next_bal = cur_balance.saturating_add(delta).max(0);
+                                                    let delta_usd = format_usd_from_points(delta, ppu)
+                                                        .map(|u| format!(" ({u})"))
+                                                        .unwrap_or_default();
+                                                    let next_usd = format_usd_from_points(next_bal, ppu)
+                                                        .map(|u| format!(" ≈ {u}"))
+                                                        .unwrap_or_default();
+                                                    let sign = if delta >= 0 { "+" } else { "" };
+                                                    let bucket_note = if credit_type.get() == "airdrop" {
+                                                        "Airdrop bucket (free & transferable)"
+                                                    } else {
+                                                        "Standard / paid bucket"
+                                                    };
+                                                    view! {
+                                                        <div class="adm-preview-bar">
+                                                            <span>
+                                                                <strong>"Preview: "</strong>
+                                                                {format!(
+                                                                    "{} pts → {} pts ({sign}{} pts{delta_usd}{next_usd}) · {bucket_note}",
+                                                                    format_number(cur_balance),
+                                                                    format_number(next_bal),
+                                                                    format_number(delta)
+                                                                )}
+                                                            </span>
+                                                        </div>
+                                                    }.into_any()
                                                 } else {
-                                                    "Standard / paid bucket"
-                                                };
-                                                view! {
-                                                    <div class="adm-preview-bar">
-                                                        <span>
-                                                            <strong>"Preview: "</strong>
-                                                            {format!(
-                                                                "{} pts → {} pts ({sign}{} pts{delta_usd}{next_usd}) · {bucket_note}",
-                                                                format_number(cur_balance),
-                                                                format_number(next_bal),
-                                                                format_number(delta)
-                                                            )}
-                                                        </span>
-                                                    </div>
+                                                    view! {
+                                                        <div class="adm-preview-bar">
+                                                            <span class="adm-sub">
+                                                                "Enter a non-zero integer points delta to preview the balance change."
+                                                            </span>
+                                                        </div>
+                                                    }.into_any()
                                                 }
                                             }}
                                         </form>
@@ -2030,7 +2398,10 @@ fn AccountManageDialog(
                                                     <select
                                                         disabled=locked
                                                         prop:value=move || plan_choice.get()
-                                                        on:change=move |ev| plan_choice.set(event_target_value(&ev))
+                                                        on:change=move |ev| {
+                                                            plan_choice.set(event_target_value(&ev));
+                                                            plan_intent_token.set(None);
+                                                        }
                                                     >
                                                         <option value="none">"None (Free / PAYG)"</option>
                                                         <option value="basic">"Basic"</option>
@@ -2044,18 +2415,22 @@ fn AccountManageDialog(
                                                         min="1"
                                                         max="3650"
                                                         disabled=move || locked || plan_choice.get() == "none"
-                                                        prop:value=move || plan_days.get().to_string()
+                                                        prop:value=move || plan_days_raw.get()
                                                         on:input=move |ev| {
-                                                            if let Ok(v) = event_target_value(&ev).parse::<u32>() {
-                                                                plan_days.set(v);
-                                                            }
+                                                            plan_days_raw.set(event_target_value(&ev));
+                                                            plan_intent_token.set(None);
                                                         }
                                                     />
                                                 </label>
                                                 <button
                                                     type="submit"
                                                     class="adm-btn"
-                                                    disabled=move || locked || busy.get()
+                                                    disabled=move || {
+                                                        locked
+                                                            || busy.get()
+                                                            || (plan_choice.get() != "none"
+                                                                && parse_plan_days(&plan_days_raw.get()).is_none())
+                                                    }
                                                 >
                                                     "Update Plan"
                                                 </button>
@@ -2069,7 +2444,10 @@ fn AccountManageDialog(
                                                             type="button"
                                                             class="adm-btn adm-btn--sm"
                                                             disabled=move || locked || busy.get()
-                                                            on:click=move |_| plan_days.set(d)
+                                                            on:click=move |_| {
+                                                                plan_days_raw.set(d.to_string());
+                                                                plan_intent_token.set(None);
+                                                            }
                                                         >
                                                             {format!("{d}d")}
                                                         </button>
@@ -2082,14 +2460,15 @@ fn AccountManageDialog(
                                                     let pl = plan_choice.get();
                                                     if pl == "none" {
                                                         "Preview: Immediately clears subscription plan and reverts to Free / PAYG.".to_string()
-                                                    } else {
-                                                        let days = plan_days.get().clamp(1, 3650);
+                                                    } else if let Some(days) = parse_plan_days(&plan_days_raw.get()) {
                                                         let exp = now_epoch_secs().saturating_add(u64::from(days) * 86_400);
                                                         format!(
                                                             "Preview: Grants {} for {days} day(s) — expires {}",
                                                             pl.to_uppercase(),
                                                             format_ts_utc(exp as i64)
                                                         )
+                                                    } else {
+                                                        "Enter a valid duration between 1 and 3,650 days.".to_string()
                                                     }
                                                 }}
                                             </div>
@@ -2103,7 +2482,7 @@ fn AccountManageDialog(
                                             checked=Signal::derive(move || cur_paid_media)
                                             disabled=Signal::derive(move || locked || busy.get())
                                             on_change=Callback::new(on_toggle_paid_media)
-                                            label="Allow spending PAYG points on images & videos (`allow_paid_media`)"
+                                            label="Allow spending PAYG points on images & videos"
                                             description="When enabled, media views draw from the account's points balance after daily free allowances and any active subscription window run out."
                                         />
                                     </section>

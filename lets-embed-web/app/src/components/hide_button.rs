@@ -1,4 +1,6 @@
 use std::collections::{HashMap, HashSet};
+#[cfg(any(test, feature = "hydrate"))]
+use std::collections::VecDeque;
 
 use leptos::{ev, prelude::*};
 #[cfg(feature = "hydrate")]
@@ -9,11 +11,17 @@ use search_types::{ProjectedImage, ProjectedVideo};
 #[cfg_attr(not(feature = "hydrate"), allow(dead_code))]
 const HIDDEN_CACHE_PREFIX: &str = "lets-embed:hidden:v1:";
 #[cfg_attr(not(feature = "hydrate"), allow(dead_code))]
+const HIDDEN_CACHE_NAMESPACE: &str = "lets-embed:hidden:";
+#[cfg_attr(not(feature = "hydrate"), allow(dead_code))]
 const HIDDEN_LAST_UID_KEY: &str = "lets-embed:hidden:last_uid";
 #[cfg_attr(not(feature = "hydrate"), allow(dead_code))]
 pub const HIDDEN_CHANGE_STORAGE_KEY: &str = "lets-embed:hidden-change";
 #[cfg_attr(not(feature = "hydrate"), allow(dead_code))]
+const SAFETY_INVALIDATE_STORAGE_KEY: &str = "lets-embed:safety-invalidate";
+#[cfg_attr(not(feature = "hydrate"), allow(dead_code))]
 const MAX_SESSION_CACHE_ENTRIES: usize = 500;
+#[cfg(any(test, feature = "hydrate"))]
+const MAX_SEEN_EVENT_NONCES: usize = 64;
 
 /// Visual style of a [`HideButton`].
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -87,6 +95,109 @@ fn storage_key_for_user(uid: &str) -> String {
     format!("{HIDDEN_CACHE_PREFIX}{uid}")
 }
 
+#[cfg(any(test, feature = "hydrate"))]
+pub(crate) fn parse_target_id_value(raw: &str) -> Option<i64> {
+    raw.trim().parse::<i64>().ok().filter(|&id| id > 0)
+}
+
+#[cfg(feature = "hydrate")]
+fn parse_js_target_id(val: &wasm_bindgen::JsValue) -> Option<i64> {
+    if let Some(s) = val.as_string() {
+        return parse_target_id_value(&s);
+    }
+    val.as_f64()
+        .filter(|n| n.is_finite() && *n > 0.0)
+        .map(|n| n as i64)
+}
+
+#[cfg(any(test, feature = "hydrate"))]
+fn random_hex_token() -> String {
+    #[cfg(feature = "hydrate")]
+    {
+        use wasm_bindgen::JsCast;
+
+        let mut bytes = [0u8; 16];
+        let mut filled = false;
+        if let Some(win) = web_sys::window()
+            && let Ok(crypto) =
+                js_sys::Reflect::get(win.as_ref(), &wasm_bindgen::JsValue::from_str("crypto"))
+            && !crypto.is_undefined()
+            && !crypto.is_null()
+            && let Ok(fn_val) = js_sys::Reflect::get(
+                &crypto,
+                &wasm_bindgen::JsValue::from_str("getRandomValues"),
+            )
+            && let Ok(func) = fn_val.dyn_into::<js_sys::Function>()
+        {
+            let arr = js_sys::Uint8Array::new_with_length(16);
+            if func.call1(&crypto, &arr).is_ok() {
+                arr.copy_to(&mut bytes);
+                filled = true;
+            }
+        }
+        if !filled {
+            for b in &mut bytes {
+                *b = (js_sys::Math::random() * 256.0) as u8;
+            }
+        }
+        let mut out = String::with_capacity(32);
+        for b in bytes {
+            use std::fmt::Write;
+            let _ = write!(&mut out, "{b:02x}");
+        }
+        out
+    }
+    #[cfg(not(feature = "hydrate"))]
+    {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static COUNTER: AtomicU64 = AtomicU64::new(1);
+        let n = COUNTER.fetch_add(1, Ordering::Relaxed);
+        format!("test-{n:016x}")
+    }
+}
+
+#[cfg(any(test, feature = "hydrate"))]
+fn local_tab_sender_id() -> String {
+    thread_local! {
+        static SENDER_ID: std::cell::OnceCell<String> = const { std::cell::OnceCell::new() };
+    }
+    SENDER_ID.with(|cell| cell.get_or_init(random_hex_token).clone())
+}
+
+#[cfg(any(test, feature = "hydrate"))]
+fn next_event_nonce() -> String {
+    thread_local! {
+        static NONCE_SEQ: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    }
+    let seq = NONCE_SEQ.with(|c| {
+        let next = c.get().wrapping_add(1);
+        c.set(next);
+        next
+    });
+    format!("{}:{seq}:{}", local_tab_sender_id(), random_hex_token())
+}
+
+#[cfg(any(test, feature = "hydrate"))]
+fn record_and_check_new_nonce(nonce: &str) -> bool {
+    if nonce.trim().is_empty() {
+        return true;
+    }
+    thread_local! {
+        static SEEN: std::cell::RefCell<VecDeque<String>> = const { std::cell::RefCell::new(VecDeque::new()) };
+    }
+    SEEN.with(|cell| {
+        let mut q = cell.borrow_mut();
+        if q.iter().any(|existing| existing == nonce) {
+            return false;
+        }
+        if q.len() >= MAX_SEEN_EVENT_NONCES {
+            q.pop_front();
+        }
+        q.push_back(nonce.to_string());
+        true
+    })
+}
+
 #[cfg(feature = "hydrate")]
 fn read_session_cache(uid: &str) -> HashSet<(&'static str, i64)> {
     let Some(storage) = web_sys::window().and_then(|w| w.session_storage().ok().flatten()) else {
@@ -118,32 +229,53 @@ fn write_session_cache(uid: &str, set: &HashSet<(&'static str, i64)>) {
         .collect();
     if let Ok(json) = serde_json::to_string(&list) {
         let _ = storage.set_item(&storage_key_for_user(uid), &json);
-        let _ = storage.set_item(HIDDEN_LAST_UID_KEY, uid);
+    }
+}
+
+/// Purge all user-scoped hidden caches from `sessionStorage` and clear any sync ping
+/// from `localStorage` so logout or principal switches never leak prior hidden state.
+#[cfg(feature = "hydrate")]
+pub(crate) fn clear_session_cache(prev_uid: Option<&str>) {
+    if let Some(storage) = web_sys::window().and_then(|w| w.session_storage().ok().flatten()) {
+        if let Some(uid) = prev_uid {
+            let _ = storage.remove_item(&storage_key_for_user(uid));
+        }
+        let _ = storage.remove_item(HIDDEN_LAST_UID_KEY);
+        if let Ok(len) = storage.length() {
+            let mut to_remove = Vec::new();
+            for i in 0..len {
+                if let Ok(Some(k)) = storage.key(i)
+                    && k.starts_with(HIDDEN_CACHE_NAMESPACE)
+                {
+                    to_remove.push(k);
+                }
+            }
+            for k in to_remove {
+                let _ = storage.remove_item(&k);
+            }
+        }
+    }
+    if let Some(storage) = web_sys::window().and_then(|w| w.local_storage().ok().flatten()) {
+        let _ = storage.remove_item(HIDDEN_CHANGE_STORAGE_KEY);
     }
 }
 
 #[cfg(feature = "hydrate")]
-fn clear_session_cache(prev_uid: Option<&str>) {
-    let Some(storage) = web_sys::window().and_then(|w| w.session_storage().ok().flatten()) else {
-        return;
-    };
-    if let Some(uid) = prev_uid {
-        let _ = storage.remove_item(&storage_key_for_user(uid));
-    }
-    if let Some(last) = storage.get_item(HIDDEN_LAST_UID_KEY).ok().flatten() {
-        let _ = storage.remove_item(&storage_key_for_user(&last));
-    }
-    let _ = storage.remove_item(HIDDEN_LAST_UID_KEY);
-}
-
-#[cfg(feature = "hydrate")]
-pub(crate) fn broadcast_hidden_change(items: &[(&'static str, i64, bool)]) {
+pub(crate) fn broadcast_hidden_change(
+    user_id: Option<&str>,
+    items: &[(&'static str, i64, bool)],
+) {
     use wasm_bindgen::JsValue;
 
     if items.is_empty() {
         return;
     }
     let ts = js_sys::Date::now();
+    let sender = local_tab_sender_id();
+    let nonce = next_event_nonce();
+    // Mark our own nonce as seen so neither channel nor storage ever double-delivers locally.
+    let _ = record_and_check_new_nonce(&nonce);
+
     if let Ok(ch) = web_sys::BroadcastChannel::new(lets_embed_ui::browser::SAFETY_CHANNEL_NAME) {
         let payload = js_sys::Object::new();
         let _ = js_sys::Reflect::set(
@@ -151,8 +283,26 @@ pub(crate) fn broadcast_hidden_change(items: &[(&'static str, i64, bool)]) {
             &JsValue::from_str("type"),
             &JsValue::from_str("hidden_change"),
         );
+        let _ = js_sys::Reflect::set(
+            &payload,
+            &JsValue::from_str("sender"),
+            &JsValue::from_str(&sender),
+        );
+        let _ = js_sys::Reflect::set(
+            &payload,
+            &JsValue::from_str("nonce"),
+            &JsValue::from_str(&nonce),
+        );
+        if let Some(uid) = user_id {
+            let _ = js_sys::Reflect::set(
+                &payload,
+                &JsValue::from_str("user_id"),
+                &JsValue::from_str(uid),
+            );
+        }
         let arr = js_sys::Array::new();
         for &(kind, target_id, hidden) in items {
+            let id_str = target_id.to_string();
             let entry = js_sys::Object::new();
             let _ = js_sys::Reflect::set(
                 &entry,
@@ -162,7 +312,7 @@ pub(crate) fn broadcast_hidden_change(items: &[(&'static str, i64, bool)]) {
             let _ = js_sys::Reflect::set(
                 &entry,
                 &JsValue::from_str("target_id"),
-                &JsValue::from_f64(target_id as f64),
+                &JsValue::from_str(&id_str),
             );
             let _ = js_sys::Reflect::set(
                 &entry,
@@ -174,6 +324,7 @@ pub(crate) fn broadcast_hidden_change(items: &[(&'static str, i64, bool)]) {
         let _ = js_sys::Reflect::set(&payload, &JsValue::from_str("items"), &arr);
         if items.len() == 1 {
             let (kind, target_id, hidden) = items[0];
+            let id_str = target_id.to_string();
             let _ = js_sys::Reflect::set(
                 &payload,
                 &JsValue::from_str("kind"),
@@ -182,7 +333,7 @@ pub(crate) fn broadcast_hidden_change(items: &[(&'static str, i64, bool)]) {
             let _ = js_sys::Reflect::set(
                 &payload,
                 &JsValue::from_str("target_id"),
-                &JsValue::from_f64(target_id as f64),
+                &JsValue::from_str(&id_str),
             );
             let _ = js_sys::Reflect::set(
                 &payload,
@@ -199,14 +350,13 @@ pub(crate) fn broadcast_hidden_change(items: &[(&'static str, i64, bool)]) {
         ch.close();
     }
 
+    // Store ONLY a minimal sync ping (no raw hidden item IDs) in `localStorage`.
     if let Some(storage) = web_sys::window().and_then(|w| w.local_storage().ok().flatten()) {
         let encoded = serde_json::json!({
+            "sender": sender,
+            "nonce": nonce,
             "ts": ts,
-            "items": items.iter().map(|&(k, id, h)| serde_json::json!({
-                "kind": k,
-                "target_id": id,
-                "hidden": h,
-            })).collect::<Vec<_>>()
+            "user_id": user_id,
         })
         .to_string();
         let _ = storage.set_item(HIDDEN_CHANGE_STORAGE_KEY, &encoded);
@@ -234,6 +384,8 @@ pub struct HideStore {
     epoch_sig: RwSignal<u64>,
     principal: StoredValue<Option<Option<String>>>,
     #[cfg_attr(not(feature = "hydrate"), allow(dead_code))]
+    revalidate_seq: StoredValue<u64>,
+    #[cfg_attr(not(feature = "hydrate"), allow(dead_code))]
     queued: StoredValue<Vec<(&'static str, i64)>>,
     #[cfg_attr(not(feature = "hydrate"), allow(dead_code))]
     in_flight: StoredValue<HashSet<(&'static str, i64)>>,
@@ -257,6 +409,7 @@ impl HideStore {
             signed_out: RwSignal::new(false),
             epoch_sig: RwSignal::new(0),
             principal: StoredValue::new(None),
+            revalidate_seq: StoredValue::new(0),
             queued: StoredValue::new(Vec::new()),
             in_flight: StoredValue::new(HashSet::new()),
             flush_scheduled: StoredValue::new(false),
@@ -267,9 +420,15 @@ impl HideStore {
         self.epoch_sig.get()
     }
 
-    /// Install client-side `sessionStorage` cache seeding and cross-tab
-    /// `BroadcastChannel("lets_embed_safety")` + `storage` listeners for `"hidden_change"`.
-    /// Must be called once near `<App/>` root; no-op during SSR so hydration DOM stays identical.
+    fn current_uid(&self) -> Option<String> {
+        self.principal
+            .try_with_value(|p| p.as_ref().and_then(|inner| inner.clone()))
+            .flatten()
+    }
+
+    /// Install cross-tab `BroadcastChannel("lets_embed_safety")` + `storage` listeners
+    /// for `"hidden_change"`, `"logout"`, and `"account_change"`.
+    /// Does NOT pre-load any `sessionStorage` cache before `/me` confirms the active principal.
     pub fn install_browser_sync(&self) {
         #[cfg(feature = "hydrate")]
         {
@@ -285,27 +444,12 @@ impl HideStore {
             }
 
             let store = *self;
-            // Seed sessionStorage mirror strictly post-hydration inside an Effect so
-            // initial SSR and hydrated DOM match 100% while preventing blur flash on reload.
-            Effect::new(move |_| {
-                if let Some(storage) =
-                    web_sys::window().and_then(|w| w.session_storage().ok().flatten())
-                    && let Some(last_uid) = storage
-                        .get_item(HIDDEN_LAST_UID_KEY)
-                        .ok()
-                        .flatten()
-                        .filter(|s| !s.trim().is_empty())
-                {
-                    let cached = read_session_cache(&last_uid);
-                    if !cached.is_empty() && !store.signed_out.get_untracked() {
-                        let _ = store.cached_hidden.try_set(cached);
-                    }
-                }
-            });
+            let my_sender = local_tab_sender_id();
 
             if let Ok(ch) =
                 web_sys::BroadcastChannel::new(lets_embed_ui::browser::SAFETY_CHANNEL_NAME)
             {
+                let my_sender_bc = my_sender.clone();
                 let cb =
                     Closure::<dyn Fn(web_sys::MessageEvent)>::new(move |ev: web_sys::MessageEvent| {
                         let data = ev.data();
@@ -317,6 +461,28 @@ impl HideStore {
                             .and_then(|v| v.as_string())
                             .unwrap_or_default();
                         if msg_type == "hidden_change" {
+                            let sender = js_sys::Reflect::get(&data, &JsValue::from_str("sender"))
+                                .ok()
+                                .and_then(|v| v.as_string());
+                            if sender.as_deref() == Some(my_sender_bc.as_str()) {
+                                return;
+                            }
+                            let nonce = js_sys::Reflect::get(&data, &JsValue::from_str("nonce"))
+                                .ok()
+                                .and_then(|v| v.as_string());
+                            if let Some(ref n) = nonce
+                                && !record_and_check_new_nonce(n)
+                            {
+                                return;
+                            }
+                            let ev_uid = js_sys::Reflect::get(&data, &JsValue::from_str("user_id"))
+                                .ok()
+                                .and_then(|v| v.as_string())
+                                .filter(|s| !s.trim().is_empty());
+                            if !store.matches_remote_principal(ev_uid.as_deref()) {
+                                return;
+                            }
+
                             let mut parsed = Vec::new();
                             if let Ok(arr_val) =
                                 js_sys::Reflect::get(&data, &JsValue::from_str("items"))
@@ -335,8 +501,7 @@ impl HideStore {
                                             &JsValue::from_str("target_id"),
                                         )
                                         .ok()
-                                        .and_then(|v| v.as_f64())
-                                        .map(|n| n as i64)
+                                        .and_then(|v| parse_js_target_id(&v))
                                         && let Some(h) = js_sys::Reflect::get(
                                             &entry,
                                             &JsValue::from_str("hidden"),
@@ -355,8 +520,7 @@ impl HideStore {
                                 && let Some(id) =
                                     js_sys::Reflect::get(&data, &JsValue::from_str("target_id"))
                                         .ok()
-                                        .and_then(|v| v.as_f64())
-                                        .map(|n| n as i64)
+                                        .and_then(|v| parse_js_target_id(&v))
                                 && let Some(h) =
                                     js_sys::Reflect::get(&data, &JsValue::from_str("hidden"))
                                         .ok()
@@ -373,11 +537,15 @@ impl HideStore {
                                     .ok()
                                     .and_then(|v| v.as_string())
                                     .unwrap_or_default();
-                            if matches!(reason.as_str(), "logout" | "account_change") {
+                            if reason == "logout" {
                                 store.sync_principal(None);
+                            } else if reason == "account_change" {
+                                store.revalidate_principal_from_me();
                             }
-                        } else if matches!(msg_type.as_str(), "logout" | "account_change") {
+                        } else if msg_type == "logout" {
                             store.sync_principal(None);
+                        } else if msg_type == "account_change" {
+                            store.revalidate_principal_from_me();
                         }
                     });
                 ch.set_onmessage(Some(cb.as_ref().unchecked_ref()));
@@ -391,25 +559,38 @@ impl HideStore {
             if let Some(win) = web_sys::window() {
                 let cb =
                     Closure::<dyn Fn(web_sys::StorageEvent)>::new(move |ev: web_sys::StorageEvent| {
-                        if ev.key().as_deref() == Some(HIDDEN_CHANGE_STORAGE_KEY)
+                        let key = ev.key();
+                        if key.as_deref() == Some(HIDDEN_CHANGE_STORAGE_KEY)
                             && let Some(raw) = ev.new_value()
                             && let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw)
-                            && let Some(arr) = val.get("items").and_then(|v| v.as_array())
                         {
-                            let mut parsed = Vec::new();
-                            for item in arr {
-                                if let Some(k) = item
-                                    .get("kind")
-                                    .and_then(|v| v.as_str())
-                                    .and_then(parse_kind_str)
-                                    && let Some(id) = item.get("target_id").and_then(|v| v.as_i64())
-                                    && let Some(h) = item.get("hidden").and_then(|v| v.as_bool())
-                                {
-                                    parsed.push((k, id, h));
-                                }
+                            let sender = val.get("sender").and_then(|v| v.as_str());
+                            if sender == Some(my_sender.as_str()) {
+                                return;
                             }
-                            if !parsed.is_empty() {
-                                store.apply_remote_changes(&parsed);
+                            let nonce = val.get("nonce").and_then(|v| v.as_str());
+                            if let Some(n) = nonce
+                                && !record_and_check_new_nonce(n)
+                            {
+                                return;
+                            }
+                            let ev_uid = val
+                                .get("user_id")
+                                .and_then(|v| v.as_str())
+                                .filter(|s| !s.trim().is_empty());
+                            if !store.matches_remote_principal(ev_uid) {
+                                return;
+                            }
+                            // Storage ping carries no raw hidden IDs: refresh loaded keys via API.
+                            store.refresh_loaded_keys();
+                        } else if key.as_deref() == Some(SAFETY_INVALIDATE_STORAGE_KEY)
+                            && let Some(raw) = ev.new_value()
+                        {
+                            let reason = raw.split(':').next().unwrap_or("");
+                            if reason == "logout" {
+                                store.sync_principal(None);
+                            } else if reason == "account_change" {
+                                store.revalidate_principal_from_me();
                             }
                         }
                     });
@@ -427,10 +608,77 @@ impl HideStore {
         }
     }
 
+    #[cfg(feature = "hydrate")]
+    fn matches_remote_principal(&self, ev_uid: Option<&str>) -> bool {
+        if self.signed_out.try_get_untracked().unwrap_or(true) {
+            return false;
+        }
+        let Some(cur_uid) = self.current_uid() else {
+            return false;
+        };
+        match ev_uid {
+            Some(uid) => uid == cur_uid,
+            None => true,
+        }
+    }
+
+    #[cfg(feature = "hydrate")]
+    fn revalidate_principal_from_me(&self) {
+        let seq = self
+            .revalidate_seq
+            .try_update_value(|s| {
+                *s = s.wrapping_add(1);
+                *s
+            })
+            .unwrap_or(0);
+        if seq == 0 {
+            return;
+        }
+        let store = *self;
+        spawn_local(async move {
+            match call_me_principal().await {
+                Ok(MePrincipal::SignedIn(uid)) => {
+                    if store.revalidate_seq.try_get_value() == Some(seq) {
+                        store.sync_principal(Some(uid));
+                    }
+                }
+                Ok(MePrincipal::SignedOut) => {
+                    if store.revalidate_seq.try_get_value() == Some(seq) {
+                        store.sync_principal(None);
+                    }
+                }
+                Err(e) => {
+                    leptos::logging::warn!("hidden store /me refresh failed: {e}");
+                }
+            }
+        });
+    }
+
+    #[cfg(feature = "hydrate")]
+    fn refresh_loaded_keys(&self) {
+        if self.signed_out.try_get_untracked().unwrap_or(true) {
+            return;
+        }
+        let keys: Vec<(&'static str, i64)> = self
+            .items
+            .try_with_untracked(|m| m.keys().copied().collect())
+            .unwrap_or_default();
+        if keys.is_empty() {
+            return;
+        }
+        let Some(epoch) = self.epoch_sig.try_get_untracked() else {
+            return;
+        };
+        self.run_batch(keys, epoch, true);
+    }
+
     /// Synchronize the store with the current authenticated user ID (`user_id` or fallback
     /// principal from `GET /user/api/me`). Resets cached hidden state and increments `epoch_sig`
     /// whenever the account switches principals, signs in after 401, or signs out.
     pub fn sync_principal(&self, next: Option<String>) {
+        // Invalidate any in-flight `/me` revalidation so stale responses cannot revert this update.
+        let _ = self.revalidate_seq.try_update_value(|s| *s = s.wrapping_add(1));
+
         let prev_opt: Option<Option<String>> = self.principal.with_value(Clone::clone);
         let prev_uid = prev_opt.as_ref().and_then(|p| p.clone());
         let changed = prev_opt.as_ref().is_some_and(|prev| prev != &next);
@@ -446,18 +694,19 @@ impl HideStore {
             let _ = self.failed.try_update(HashSet::clear);
             let _ = self.queued.try_update_value(Vec::clear);
             let _ = self.in_flight.try_update_value(HashSet::clear);
+            let _ = self.flush_scheduled.try_set_value(false);
             let _ = self.signed_out.try_set(next.is_none());
             #[cfg(feature = "hydrate")]
             {
-                clear_session_cache(prev_uid.as_deref());
                 if let Some(uid) = next.as_deref() {
+                    // Only purge previous user's cache if switching from another user, then load `uid`.
+                    if prev_uid.as_deref().is_some_and(|p| p != uid) {
+                        clear_session_cache(prev_uid.as_deref());
+                    }
                     let cached = read_session_cache(uid);
                     let _ = self.cached_hidden.try_set(cached);
-                    if let Some(storage) =
-                        web_sys::window().and_then(|w| w.session_storage().ok().flatten())
-                    {
-                        let _ = storage.set_item(HIDDEN_LAST_UID_KEY, uid);
-                    }
+                } else {
+                    clear_session_cache(prev_uid.as_deref());
                 }
             }
             let _ = prev_uid;
@@ -465,26 +714,15 @@ impl HideStore {
         } else if next.is_none() {
             let _ = self.signed_out.try_set(true);
             let _ = self.cached_hidden.try_update(HashSet::clear);
+            let _ = self.flush_scheduled.try_set_value(false);
             #[cfg(feature = "hydrate")]
             clear_session_cache(prev_uid.as_deref());
         } else if let Some(uid) = next.as_deref() {
             #[cfg(feature = "hydrate")]
             {
-                // First resolution with signed-in user: load user_id-scoped session cache
-                // (or discard stale cache if `last_uid` belonged to a different user).
-                let last_uid = web_sys::window()
-                    .and_then(|w| w.session_storage().ok().flatten())
-                    .and_then(|s| s.get_item(HIDDEN_LAST_UID_KEY).ok().flatten());
-                if last_uid.as_deref() != Some(uid) {
-                    clear_session_cache(last_uid.as_deref());
-                }
+                // Principal confirmed by `/me`: now safe to load this user's session cache.
                 let cached = read_session_cache(uid);
                 let _ = self.cached_hidden.try_set(cached);
-                if let Some(storage) =
-                    web_sys::window().and_then(|w| w.session_storage().ok().flatten())
-                {
-                    let _ = storage.set_item(HIDDEN_LAST_UID_KEY, uid);
-                }
             }
             let _ = uid;
         }
@@ -538,6 +776,20 @@ impl HideStore {
         self.cached_hidden.with(|s| s.contains(&key))
     }
 
+    /// Untracked check safe to invoke from async callbacks (never panics if disposed).
+    pub fn is_hidden_untracked(&self, kind: &'static str, target_id: i64) -> bool {
+        if self.signed_out.try_get_untracked().unwrap_or(true) {
+            return false;
+        }
+        let key = (kind, target_id);
+        if let Some(Some(val)) = self.items.try_with_untracked(|m| m.get(&key).copied()) {
+            return val;
+        }
+        self.cached_hidden
+            .try_with_untracked(|s| s.contains(&key))
+            .unwrap_or(false)
+    }
+
     /// Ensure `(kind, target_id)` is queued for batched status lookup.
     pub fn ensure_loaded(&self, kind: &'static str, target_id: i64) {
         #[cfg(feature = "hydrate")]
@@ -587,15 +839,15 @@ impl HideStore {
             let scheduled_epoch = store.epoch_sig.get_untracked();
             set_timeout(
                 move || {
-                    let _ = store.flush_scheduled.try_set_value(false);
                     if store.epoch_sig.try_get_untracked() != Some(scheduled_epoch) {
                         return;
                     }
+                    let _ = store.flush_scheduled.try_set_value(false);
                     let batch = store.queued.try_update_value(std::mem::take);
                     if let Some(keys) = batch
                         && !keys.is_empty()
                     {
-                        store.run_batch(keys, scheduled_epoch);
+                        store.run_batch(keys, scheduled_epoch, false);
                     }
                 },
                 std::time::Duration::from_millis(20),
@@ -609,7 +861,7 @@ impl HideStore {
     }
 
     #[cfg(feature = "hydrate")]
-    fn run_batch(self, keys: Vec<(&'static str, i64)>, epoch: u64) {
+    fn run_batch(self, keys: Vec<(&'static str, i64)>, epoch: u64, overwrite_non_pending: bool) {
         if !self.is_current_epoch(epoch) || self.signed_out.get_untracked() {
             let _ = self.in_flight.try_update_value(|s| {
                 for k in &keys {
@@ -627,14 +879,29 @@ impl HideStore {
                 }
                 match outcome {
                     Ok(BatchOutcome::Hidden(hidden_set)) => {
+                        let pending_snap: HashSet<(&'static str, i64)> = self
+                            .pending
+                            .try_with_untracked(Clone::clone)
+                            .unwrap_or_default();
+                        let mut accepted: Vec<((&'static str, i64), bool)> =
+                            Vec::with_capacity(chunk.len());
                         let _ = self.items.try_update(|map| {
                             for &k in &chunk {
-                                map.entry(k).or_insert_with(|| hidden_set.contains(&k));
+                                let server_val = hidden_set.contains(&k);
+                                let effective = if overwrite_non_pending && !pending_snap.contains(&k) {
+                                    map.insert(k, server_val);
+                                    server_val
+                                } else {
+                                    *map.entry(k).or_insert(server_val)
+                                };
+                                accepted.push((k, effective));
                             }
                         });
+                        // Derive `cached_hidden` strictly from accepted `items` so a slower
+                        // status batch never clobbers a newer optimistic hide/unhide.
                         let _ = self.cached_hidden.try_update(|set| {
-                            for &k in &chunk {
-                                if hidden_set.contains(&k) {
+                            for &(k, is_hidden) in &accepted {
+                                if is_hidden {
                                     set.insert(k);
                                 } else {
                                     set.remove(&k);
@@ -646,7 +913,7 @@ impl HideStore {
                     Ok(BatchOutcome::Unauthorized) => {
                         let _ = self.signed_out.try_set(true);
                         let _ = self.cached_hidden.try_update(HashSet::clear);
-                        clear_session_cache(None);
+                        clear_session_cache(self.current_uid().as_deref());
                     }
                     Err(e) => {
                         leptos::logging::error!("batch hidden status failed: {e}");
@@ -685,6 +952,7 @@ impl HideStore {
         });
         let method = if next_hidden { "POST" } else { "DELETE" };
         let req_epoch = self.epoch_sig.get_untracked();
+        let req_uid = self.current_uid();
 
         let _ = self.pending.try_update(|s| {
             s.insert(key);
@@ -705,7 +973,7 @@ impl HideStore {
             let store = *self;
             spawn_local(async move {
                 let outcome = call_hidden_mutate(method, kind, target_id).await;
-                if store.is_current_epoch(req_epoch) {
+                if store.is_current_epoch(req_epoch) && store.current_uid() == req_uid {
                     match outcome {
                         Ok(ApiResult::Hidden(confirmed)) => {
                             let _ = store.items.try_update(|m| {
@@ -719,10 +987,14 @@ impl HideStore {
                                 }
                             });
                             store.persist_cache_if_signed_in();
-                            broadcast_hidden_change(&[(kind, target_id, confirmed)]);
+                            broadcast_hidden_change(
+                                req_uid.as_deref(),
+                                &[(kind, target_id, confirmed)],
+                            );
                             if let Some(t) = toast {
                                 let title_kind = kind_title_case(kind);
                                 if confirmed {
+                                    let undo_uid = req_uid.clone();
                                     t.info_with_action(
                                         format!("{title_kind} hidden"),
                                         Some(
@@ -731,7 +1003,11 @@ impl HideStore {
                                         ),
                                         "Undo",
                                         Callback::new(move |()| {
-                                            store.set_hidden(kind, target_id, false, Some(t));
+                                            if store.is_current_epoch(req_epoch)
+                                                && store.current_uid() == undo_uid
+                                            {
+                                                store.set_hidden(kind, target_id, false, Some(t));
+                                            }
                                         }),
                                     );
                                 } else {
@@ -748,7 +1024,7 @@ impl HideStore {
                                 m.remove(&key);
                             });
                             let _ = store.cached_hidden.try_update(HashSet::clear);
-                            clear_session_cache(None);
+                            clear_session_cache(req_uid.as_deref());
                             if let Some(t) = toast {
                                 t.error(
                                     "Sign in required",
@@ -787,11 +1063,62 @@ impl HideStore {
         }
         #[cfg(not(feature = "hydrate"))]
         {
-            let _ = (method, req_epoch, prev_hidden, toast);
+            let _ = (method, req_epoch, req_uid, prev_hidden, toast);
             let _ = self.pending.try_update(|s| {
                 s.remove(&key);
             });
         }
+    }
+}
+
+#[cfg(feature = "hydrate")]
+enum MePrincipal {
+    SignedIn(String),
+    SignedOut,
+}
+
+#[cfg(feature = "hydrate")]
+async fn call_me_principal() -> Result<MePrincipal, String> {
+    use wasm_bindgen::JsCast;
+    use wasm_bindgen_futures::JsFuture;
+    use web_sys::{RequestInit, Response};
+
+    let window = web_sys::window().ok_or("no window")?;
+    let opts = RequestInit::new();
+    opts.set_method("GET");
+    let resp = JsFuture::from(window.fetch_with_str_and_init("/user/api/me", &opts))
+        .await
+        .map_err(|e| format!("{e:?}"))?;
+    let resp: Response = resp
+        .dyn_into()
+        .map_err(|_| "fetch result is not a Response".to_string())?;
+    if resp.status() == 401 {
+        return Ok(MePrincipal::SignedOut);
+    }
+    if !resp.ok() {
+        return Err(format!("unexpected status {}", resp.status()));
+    }
+    let text = JsFuture::from(resp.text().map_err(|e| format!("{e:?}"))?)
+        .await
+        .map_err(|e| format!("{e:?}"))?
+        .as_string()
+        .unwrap_or_default();
+    let json: serde_json::Value = serde_json::from_str(&text).map_err(|e| e.to_string())?;
+    let uid = json
+        .get("user_id")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            json.get("address")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        })
+        .map(ToOwned::to_owned);
+    match uid {
+        Some(id) => Ok(MePrincipal::SignedIn(id)),
+        None => Ok(MePrincipal::SignedOut),
     }
 }
 
@@ -947,6 +1274,7 @@ pub fn HideButton(
     #[prop(default = false)] hide_label_mobile: bool,
 ) -> impl IntoView {
     let store = use_context::<HideStore>().unwrap_or_default();
+    let safety = use_context::<crate::types::SafetyUiState>();
     let toast = use_toast_store();
     let key = (kind, target_id);
 
@@ -1081,31 +1409,43 @@ pub fn HideButton(
                         {show_label.then(|| view! { <span class=label_cls>{format!("Hide {kind_lbl}")}</span> })}
                     </button>
                 }.into_any(),
-                Some(HideUiState::SignedOut) => view! {
-                    <a
-                        href="/user/login"
-                        rel="external"
-                        class=cls
-                        aria-label=format!("Sign in to hide this {kind}")
-                        title=format!("Sign in to hide this {kind}")
-                        on:click=stop_only
-                    >
-                        <EyeOffIcon class="w-3.5 h-3.5 shrink-0" />
-                        {show_label.then(|| view! { <span class=label_cls>{format!("Hide {kind_lbl}")}</span> })}
-                    </a>
-                }.into_any(),
-                Some(HideUiState::Failed) => view! {
-                    <button
-                        type="button"
-                        class=cls
-                        aria-label=format!("Retry loading hidden status for this {kind}")
-                        title="Could not load hidden status — click to retry"
-                        on:click=retry
-                    >
-                        <span class="text-sm leading-none opacity-75">"\u{21BB}"</span>
-                        {show_label.then(|| view! { <span class=label_cls>"Retry"</span> })}
-                    </button>
-                }.into_any(),
+                Some(HideUiState::SignedOut) => {
+                    if safety.is_some_and(|s| !s.is_managed.get()) {
+                        ().into_any()
+                    } else {
+                        view! {
+                            <a
+                                href="/user/login"
+                                rel="external"
+                                class=cls
+                                aria-label=format!("Sign in to hide this {kind}")
+                                title=format!("Sign in to hide this {kind}")
+                                on:click=stop_only
+                            >
+                                <EyeOffIcon class="w-3.5 h-3.5 shrink-0" />
+                                {show_label.then(|| view! { <span class=label_cls>{format!("Hide {kind_lbl}")}</span> })}
+                            </a>
+                        }.into_any()
+                    }
+                }
+                Some(HideUiState::Failed) => {
+                    if safety.is_some_and(|s| !s.is_managed.get()) {
+                        ().into_any()
+                    } else {
+                        view! {
+                            <button
+                                type="button"
+                                class=cls
+                                aria-label=format!("Retry loading hidden status for this {kind}")
+                                title="Could not load hidden status — click to retry"
+                                on:click=retry
+                            >
+                                <span class="text-sm leading-none opacity-75">"\u{21BB}"</span>
+                                {show_label.then(|| view! { <span class=label_cls>"Retry"</span> })}
+                            </button>
+                        }.into_any()
+                    }
+                }
                 None => view! {
                     <span
                         class=cls
@@ -1134,6 +1474,7 @@ pub fn UserHiddenCover(
     target_id: i64,
     #[prop(default = None)] unhide_kind: Option<&'static str>,
     #[prop(default = None)] unhide_id: Option<i64>,
+    #[prop(default = false)] item_also_hidden: bool,
     #[prop(optional, into)] aspect_style: String,
     #[prop(optional, into)] img_src: Option<String>,
     #[prop(optional, into)] alt: String,
@@ -1145,11 +1486,22 @@ pub fn UserHiddenCover(
     let effective_kind = unhide_kind.unwrap_or(kind);
     let effective_id = unhide_id.unwrap_or(target_id);
     let is_post_cover = effective_kind == "post";
-    let badge_text = if is_post_cover { "Post hidden" } else { "Hidden" };
-    let button_text = if is_post_cover {
-        "Unhide post"
+    let show_dual = is_post_cover && kind != "post" && item_also_hidden;
+    let badge_text = if show_dual {
+        "Post & item hidden"
+    } else if is_post_cover {
+        "Post hidden"
     } else {
-        "Unhide"
+        "Hidden"
+    };
+    let button_text = match effective_kind {
+        "post" => "Unhide post",
+        "video" => "Unhide video",
+        _ => "Unhide image",
+    };
+    let item_button_text = match kind {
+        "video" => "Unhide video",
+        _ => "Unhide image",
     };
 
     let root_cls = if fill_parent {
@@ -1175,27 +1527,46 @@ pub fn UserHiddenCover(
                 />
             })}
             <div class="web-hidden-scrim absolute inset-0 pointer-events-none" aria-hidden="true" />
-            <div class="web-hidden-overlay absolute inset-0 z-10 flex flex-col items-center justify-center gap-2 px-3 py-2 text-center">
+            <div class="web-hidden-overlay absolute inset-0 z-[2] flex flex-col items-center justify-center gap-2 px-3 py-2 text-center">
                 <span class="web-hidden-badge inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full text-[11px] font-bold uppercase tracking-wide
                              bg-white/15 text-slate-100 ring-1 ring-white/25 backdrop-blur-xs">
                     <EyeOffIcon class="w-3 h-3 shrink-0" />
                     <span>{badge_text}</span>
                 </span>
-                <button
-                    type="button"
-                    title="Cancel blur and unhide this item"
-                    aria-label=format!("Cancel blur and unhide {effective_kind} #{effective_id}")
-                    class="web-hidden-unhide-btn inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-full text-xs font-semibold
-                           bg-white/95 hover:bg-white text-slate-900 shadow-md shadow-black/35
-                           active:scale-95 transition-all cursor-pointer"
-                    on:click=move |ev: ev::MouseEvent| {
-                        ev.stop_propagation();
-                        ev.prevent_default();
-                        store.set_hidden(effective_kind, effective_id, false, Some(toast));
-                    }
-                >
-                    {button_text}
-                </button>
+                <div class="flex flex-wrap items-center justify-center gap-1.5">
+                    <button
+                        type="button"
+                        title="Cancel blur and unhide this item"
+                        aria-label=format!("Cancel blur and unhide {effective_kind} #{effective_id}")
+                        class="web-hidden-unhide-btn inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-full text-xs font-semibold
+                               bg-white/95 hover:bg-white text-slate-900 shadow-md shadow-black/35
+                               active:scale-95 transition-all cursor-pointer"
+                        on:click=move |ev: ev::MouseEvent| {
+                            ev.stop_propagation();
+                            ev.prevent_default();
+                            store.set_hidden(effective_kind, effective_id, false, Some(toast));
+                        }
+                    >
+                        {button_text}
+                    </button>
+                    {show_dual.then(|| view! {
+                        <button
+                            type="button"
+                            title=format!("Cancel blur and unhide this {kind}")
+                            aria-label=format!("Cancel blur and unhide {kind} #{target_id}")
+                            class="web-hidden-unhide-btn inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-full text-xs font-semibold
+                                   bg-white/90 hover:bg-white text-slate-900 shadow-md shadow-black/35
+                                   active:scale-95 transition-all cursor-pointer"
+                            on:click=move |ev: ev::MouseEvent| {
+                                ev.stop_propagation();
+                                ev.prevent_default();
+                                store.set_hidden(kind, target_id, false, Some(toast));
+                            }
+                        >
+                            {item_button_text}
+                        </button>
+                    })}
+                </div>
             </div>
         </div>
     }
@@ -1341,10 +1712,29 @@ mod tests {
             // User_b hides video:7, then signs out -> epoch bumps, signed_out=true, cache cleared
             store.apply_remote_changes(&[("video", 7, true)]);
             assert!(store.is_hidden("video", 7));
+            assert!(store.is_hidden_untracked("video", 7));
+            // Simulate pending flush timer before principal switch: sync_principal must clear it
+            store.flush_scheduled.set_value(true);
             let ep_before_logout = store.epoch();
             store.sync_principal(None);
             assert_eq!(store.epoch(), ep_before_logout.wrapping_add(1));
+            assert!(!store.flush_scheduled.get_value());
             assert!(!store.is_hidden("video", 7));
+            assert!(!store.is_hidden_untracked("video", 7));
         });
+    }
+
+    #[test]
+    fn hidden_event_target_id_parses_full_i64_and_nonce_dedupes() {
+        // Values beyond JS f64 safe integer range (2^53) parse losslessly from string
+        let big_id = 9_007_199_254_740_995_i64;
+        assert_eq!(parse_target_id_value(&big_id.to_string()), Some(big_id));
+        assert_eq!(parse_target_id_value(&i64::MAX.to_string()), Some(i64::MAX));
+        assert_eq!(parse_target_id_value("0"), None);
+        assert_eq!(parse_target_id_value("-5"), None);
+
+        let n = next_event_nonce();
+        assert!(record_and_check_new_nonce(&n));
+        assert!(!record_and_check_new_nonce(&n));
     }
 }

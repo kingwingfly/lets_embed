@@ -20,6 +20,60 @@ use search_types::{MediaKind, PostMeta, ProjectedImage, ProjectedVideo};
 
 const PAGE: usize = 20;
 
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct LightboxImageKey {
+    variant: u8,
+    id: i64,
+    policy_rev: u64,
+    can_click_reveal: bool,
+    detail: String,
+}
+
+fn lightbox_image_key(im: &ProjectedImage) -> LightboxImageKey {
+    match im {
+        ProjectedImage::Clear { id, url, .. } => LightboxImageKey {
+            variant: 0,
+            id: *id,
+            policy_rev: 0,
+            can_click_reveal: true,
+            detail: url.clone(),
+        },
+        ProjectedImage::Blurred {
+            id,
+            policy_rev,
+            can_click_reveal,
+            preview_url,
+            label,
+            ..
+        } => LightboxImageKey {
+            variant: 1,
+            id: *id,
+            policy_rev: *policy_rev,
+            can_click_reveal: *can_click_reveal,
+            detail: format!("{}|{label}", preview_url.as_deref().unwrap_or("")),
+        },
+        ProjectedImage::Placeholder {
+            id,
+            policy_rev,
+            mask,
+            ..
+        } => LightboxImageKey {
+            variant: 2,
+            id: *id,
+            policy_rev: *policy_rev,
+            can_click_reveal: false,
+            detail: format!(
+                "{}:{}:{}:{}:{}",
+                mask.policy_id,
+                mask.label,
+                mask.requires_login,
+                mask.requires_age,
+                mask.requires_terms
+            ),
+        },
+    }
+}
+
 #[component]
 pub fn Lightbox(post: PostItem, lightbox: RwSignal<Option<PostItem>>) -> impl IntoView {
     let post_id = post.id;
@@ -205,6 +259,7 @@ pub fn Lightbox(post: PostItem, lightbox: RwSignal<Option<PostItem>>) -> impl In
                                                 target_id=vid_id
                                                 unhide_kind=if p_hidden { Some("post") } else { None }
                                                 unhide_id=if p_hidden { Some(post_id) } else { None }
+                                                item_also_hidden=v_hidden
                                                 aspect_style=aspect.clone()
                                                 alt=format!("Video #{vid_id}")
                                             />
@@ -556,7 +611,7 @@ pub fn Lightbox(post: PostItem, lightbox: RwSignal<Option<PostItem>>) -> impl In
                                         masonry_cols
                                             .with(|cols| cols.get(col_idx).cloned().unwrap_or_default())
                                     }
-                                    key=|(_, im)| im.id()
+                                    key=|(i, im)| (*i, lightbox_image_key(im))
                                     let((i, im))
                                 >
                                     {
@@ -589,6 +644,7 @@ pub fn Lightbox(post: PostItem, lightbox: RwSignal<Option<PostItem>>) -> impl In
                                                                     target_id=img_id
                                                                     unhide_kind=if p_hidden { Some("post") } else { None }
                                                                     unhide_id=if p_hidden { Some(post_id) } else { None }
+                                                                    item_also_hidden=i_hidden
                                                                     aspect_style=aspect_style.clone()
                                                                     img_src=url.clone()
                                                                     alt=alt.clone()

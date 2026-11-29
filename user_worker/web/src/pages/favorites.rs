@@ -17,7 +17,10 @@ use lets_embed_ui::{
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use crate::api::{self, HiddenStatusResp, HiddenToggleResp, LikeRow, LikesResp, RevealResponse};
+use crate::api::{
+    self, HiddenStatusResp, HiddenSyncEvent, HiddenToggleResp, LikeRow, LikesResp, MeResp,
+    RevealResponse,
+};
 
 const REVEAL_SENTINEL_PREFIX: &str = "__reveal__:";
 
@@ -514,35 +517,93 @@ async fn fetch_hidden_status(keys: &[String]) -> HashSet<String> {
     hidden
 }
 
+/// Project an ephemeral click-to-reveal URL onto a Policy v3 `GalleryMedia::Locked`
+/// asset WITHOUT mutating the underlying base projection.
+///
+/// Security invariant: if `item_hidden` is true (or `revealed` does not contain the
+/// asset), the item remains `GalleryMedia::Locked` — hiding and unhiding a revealed
+/// Policy Blurred item NEVER restores the revealed URL without explicit re-reveal.
+fn project_revealed_media(
+    media: &GalleryMedia,
+    alt_fallback: &str,
+    item_hidden: bool,
+    revealed: &HashMap<(GalleryMediaKind, i64), String>,
+) -> GalleryMedia {
+    if !item_hidden
+        && let GalleryMedia::Locked {
+            id,
+            kind,
+            width,
+            height,
+            mask,
+        } = media
+        && parse_reveal_rule_id(&mask.rule_id).is_some()
+        && let Some(clear_url) = revealed.get(&(*kind, *id))
+    {
+        return GalleryMedia::Clear {
+            id: *id,
+            kind: *kind,
+            width: *width,
+            height: *height,
+            url: clear_url.clone(),
+            alt: alt_fallback.to_string(),
+            duration_secs: None,
+        };
+    }
+    media.clone()
+}
+
 fn apply_hidden_to_signals(
     kind_str: &str,
     target_id: i64,
     is_hidden: bool,
     hidden_keys: RwSignal<HashSet<String>>,
-    cards: RwSignal<Vec<GalleryCard>>,
-    active_album: RwSignal<Option<LightboxAlbum>>,
-    viewer_items: RwSignal<Vec<ViewerItem>>,
+    base_cards: RwSignal<Vec<GalleryCard>>,
+    base_album: RwSignal<Option<LightboxAlbum>>,
+    base_viewer_items: RwSignal<Vec<ViewerItem>>,
+    revealed_urls: RwSignal<HashMap<(GalleryMediaKind, i64), String>>,
 ) {
     let key = format!("{kind_str}:{target_id}");
-    hidden_keys.update(|set| {
+    let _ = hidden_keys.try_update(|set| {
         if is_hidden {
             set.insert(key.clone());
         } else {
             set.remove(&key);
         }
     });
-    cards.update(|list| {
+
+    let mut evict_revealed: Vec<(GalleryMediaKind, i64)> = Vec::new();
+    if is_hidden {
+        match kind_str {
+            "image" => evict_revealed.push((GalleryMediaKind::Image, target_id)),
+            "video" => evict_revealed.push((GalleryMediaKind::Video, target_id)),
+            _ => {}
+        }
+    }
+
+    let _ = base_cards.try_update(|list| {
         for card in list.iter_mut() {
             if card.key == key {
                 card.hidden = is_hidden;
+                if is_hidden && kind_str == "post" {
+                    evict_revealed.push((card.media.kind(), card.media.id()));
+                }
             }
         }
     });
-    active_album.update(|alb_opt| {
+    let _ = base_album.try_update(|alb_opt| {
         if let Some(alb) = alb_opt {
             match kind_str {
                 "post" if alb.post_id == target_id => {
                     alb.hidden = is_hidden;
+                    if is_hidden {
+                        for img in &alb.images {
+                            evict_revealed.push((img.media.kind(), img.media.id()));
+                        }
+                        for vid in &alb.videos {
+                            evict_revealed.push((vid.kind(), vid.id()));
+                        }
+                    }
                 }
                 "image" => {
                     for img in &mut alb.images {
@@ -564,11 +625,11 @@ fn apply_hidden_to_signals(
             }
         }
     });
-    viewer_items.update(|list| {
+    let _ = base_viewer_items.try_update(|list| {
         for item in list.iter_mut() {
             let matches_kind = match kind_str {
-                "video" => item.media.kind() == GalleryMediaKind::Video,
-                "image" => item.media.kind() == GalleryMediaKind::Image,
+                "video" => item.kind == GalleryMediaKind::Video,
+                "image" => item.kind == GalleryMediaKind::Image,
                 _ => false,
             };
             if matches_kind && item.id == target_id {
@@ -576,21 +637,38 @@ fn apply_hidden_to_signals(
             }
         }
     });
+    if !evict_revealed.is_empty() {
+        let _ = revealed_urls.try_update(|map| {
+            for k in evict_revealed {
+                map.remove(&k);
+            }
+        });
+    }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn dispatch_hide_toggle(
     kind: LikeTargetKind,
     target_id: i64,
     next_hidden: bool,
     hidden_keys: RwSignal<HashSet<String>>,
-    cards: RwSignal<Vec<GalleryCard>>,
-    active_album: RwSignal<Option<LightboxAlbum>>,
-    viewer_items: RwSignal<Vec<ViewerItem>>,
+    base_cards: RwSignal<Vec<GalleryCard>>,
+    base_album: RwSignal<Option<LightboxAlbum>>,
+    base_viewer_items: RwSignal<Vec<ViewerItem>>,
+    revealed_urls: RwSignal<HashMap<(GalleryMediaKind, i64), String>>,
+    invalidation_epoch: RwSignal<u64>,
+    current_user_id: RwSignal<Option<String>>,
     toasts: ToastStore,
 ) {
     let kind_str = kind.as_str();
     let key = format!("{kind_str}:{target_id}");
-    let prev_hidden = hidden_keys.with_untracked(|s| s.contains(&key));
+    let prev_hidden = hidden_keys
+        .try_with_untracked(|s| s.contains(&key))
+        .unwrap_or(false);
+    let Some(req_epoch) = invalidation_epoch.try_get_untracked() else {
+        return;
+    };
+    let req_uid = current_user_id.try_get_untracked().flatten();
 
     // Optimistic update (strictly orthogonal to favorites — never deletes favorite!)
     apply_hidden_to_signals(
@@ -598,9 +676,10 @@ fn dispatch_hide_toggle(
         target_id,
         next_hidden,
         hidden_keys,
-        cards,
-        active_album,
-        viewer_items,
+        base_cards,
+        base_album,
+        base_viewer_items,
+        revealed_urls,
     );
 
     spawn_local(async move {
@@ -610,6 +689,11 @@ fn dispatch_hide_toggle(
         } else {
             api::delete_json::<_, HiddenToggleResp>("/user/api/hidden", &payload).await
         };
+        let same_ctx = invalidation_epoch.try_get_untracked() == Some(req_epoch)
+            && current_user_id.try_get_untracked().flatten() == req_uid;
+        if !same_ctx {
+            return;
+        }
         match res {
             Ok(resp) => {
                 apply_hidden_to_signals(
@@ -617,17 +701,22 @@ fn dispatch_hide_toggle(
                     target_id,
                     resp.hidden,
                     hidden_keys,
-                    cards,
-                    active_album,
-                    viewer_items,
+                    base_cards,
+                    base_album,
+                    base_viewer_items,
+                    revealed_urls,
                 );
-                api::broadcast_hidden_change(&[(kind_str, target_id, resp.hidden)]);
+                api::broadcast_hidden_change(
+                    req_uid.as_deref(),
+                    &[(kind_str, target_id, resp.hidden)],
+                );
                 let kind_lbl = match kind {
                     LikeTargetKind::Post => "Post",
                     LikeTargetKind::Video => "Video",
                     LikeTargetKind::Image => "Image",
                 };
                 if resp.hidden {
+                    let undo_uid = req_uid.clone();
                     toasts.info_with_action(
                         format!("{kind_lbl} hidden"),
                         Some(
@@ -636,16 +725,23 @@ fn dispatch_hide_toggle(
                         ),
                         "Undo",
                         Callback::new(move |()| {
-                            dispatch_hide_toggle(
-                                kind,
-                                target_id,
-                                false,
-                                hidden_keys,
-                                cards,
-                                active_album,
-                                viewer_items,
-                                toasts,
-                            );
+                            if invalidation_epoch.try_get_untracked() == Some(req_epoch)
+                                && current_user_id.try_get_untracked().flatten() == undo_uid
+                            {
+                                dispatch_hide_toggle(
+                                    kind,
+                                    target_id,
+                                    false,
+                                    hidden_keys,
+                                    base_cards,
+                                    base_album,
+                                    base_viewer_items,
+                                    revealed_urls,
+                                    invalidation_epoch,
+                                    current_user_id,
+                                    toasts,
+                                );
+                            }
                         }),
                     );
                 } else {
@@ -662,9 +758,10 @@ fn dispatch_hide_toggle(
                     target_id,
                     prev_hidden,
                     hidden_keys,
-                    cards,
-                    active_album,
-                    viewer_items,
+                    base_cards,
+                    base_album,
+                    base_viewer_items,
+                    revealed_urls,
                 );
                 toasts.error("Could not update hidden state", Some(e.display()));
             }
@@ -831,13 +928,31 @@ pub fn FavoritesPage() -> impl IntoView {
     let active_filter = Memo::new(move |_| load_state.with(|s| s.filter));
     let density = RwSignal::new(Density::Medium);
     let invalidation_epoch = RwSignal::new(0u64);
+    let current_user_id = RwSignal::new(None::<String>);
 
-    let cards = RwSignal::new(Vec::<GalleryCard>::new());
+    // Authoritative server-projected cards/album/viewer state (Policy v3 `Locked`
+    // entries NEVER get overwritten to `Clear`) + separate ephemeral click-to-reveal map.
+    let base_cards = RwSignal::new(Vec::<GalleryCard>::new());
     let hidden_keys = RwSignal::new(HashSet::<String>::new());
+    let revealed_urls = RwSignal::new(HashMap::<(GalleryMediaKind, i64), String>::new());
     let next_cursor = RwSignal::new(None::<i64>);
 
+    let cards: Signal<Vec<GalleryCard>> = Signal::derive(move || {
+        revealed_urls.with(|rev| {
+            base_cards.with(|list| {
+                list.iter()
+                    .map(|c| {
+                        let mut out = c.clone();
+                        out.media = project_revealed_media(&c.media, &c.title, c.hidden, rev);
+                        out
+                    })
+                    .collect()
+            })
+        })
+    });
+
     let view_state = Memo::new(move |_| {
-        let card_count = cards.with(Vec::len);
+        let card_count = base_cards.with(Vec::len);
         let has_next_cursor = next_cursor.with(Option::is_some);
         load_state.with(|st| st.view_state(card_count, has_next_cursor))
     });
@@ -846,10 +961,54 @@ pub fn FavoritesPage() -> impl IntoView {
     let undo_item = RwSignal::new(None::<(LikeTargetKind, i64)>);
 
     // Lightbox & Viewer state
-    let active_album = RwSignal::new(None::<LightboxAlbum>);
-    let viewer_items = RwSignal::new(Vec::<ViewerItem>::new());
+    let base_album = RwSignal::new(None::<LightboxAlbum>);
+    let album_open_seq = RwSignal::new(0u64);
+    let active_album: Signal<Option<LightboxAlbum>> = Signal::derive(move || {
+        revealed_urls.with(|rev| {
+            base_album.with(|alb_opt| {
+                alb_opt.as_ref().map(|alb| {
+                    let mut out = alb.clone();
+                    for img in &mut out.images {
+                        let effective_hidden = alb.hidden || img.hidden;
+                        img.media =
+                            project_revealed_media(&img.media, &img.title, effective_hidden, rev);
+                    }
+                    for vid in &mut out.videos {
+                        let effective_hidden =
+                            alb.hidden || alb.hidden_video_ids.contains(&vid.id());
+                        *vid = project_revealed_media(vid, "", effective_hidden, rev);
+                    }
+                    out
+                })
+            })
+        })
+    });
+    let base_viewer_items = RwSignal::new(Vec::<ViewerItem>::new());
     let viewer_index = RwSignal::new(None::<usize>);
     let viewer_post_id = RwSignal::new(None::<i64>);
+    let viewer_items: Signal<Vec<ViewerItem>> = Signal::derive(move || {
+        let parent_hidden = viewer_post_id
+            .get()
+            .is_some_and(|pid| hidden_keys.with(|s| s.contains(&format!("post:{pid}"))));
+        revealed_urls.with(|rev| {
+            base_viewer_items.with(|list| {
+                list.iter()
+                    .map(|it| {
+                        let mut out = it.clone();
+                        let effective_hidden = it.hidden || parent_hidden;
+                        out.media =
+                            project_revealed_media(&it.media, &it.title, effective_hidden, rev);
+                        if let GalleryMedia::Clear { url, .. } = &out.media {
+                            out.download_url = Some(url.clone());
+                        } else {
+                            out.download_url = None;
+                        }
+                        out
+                    })
+                    .collect()
+            })
+        })
+    });
 
     // ReportDialog state
     let report_open = RwSignal::new(false);
@@ -882,7 +1041,8 @@ pub fn FavoritesPage() -> impl IntoView {
             };
 
             if !append {
-                cards.set(Vec::new());
+                base_cards.set(Vec::new());
+                revealed_urls.update(HashMap::clear);
                 next_cursor.set(None);
             }
 
@@ -935,7 +1095,7 @@ pub fn FavoritesPage() -> impl IntoView {
                             st.finish_append_load_ok(seq);
                         });
                     } else {
-                        cards.set(Vec::new());
+                        base_cards.set(Vec::new());
                         load_state.update(|st| {
                             st.finish_full_load_ok(seq);
                         });
@@ -993,12 +1153,12 @@ pub fn FavoritesPage() -> impl IntoView {
                             build_cards_from_previews(&likes_resp.items, &previews, &hidden_batch);
                         next_cursor.set(likes_resp.next_cursor);
                         if append {
-                            cards.update(|list| list.extend(batch));
+                            base_cards.update(|list| list.extend(batch));
                             load_state.update(|st| {
                                 st.finish_append_load_ok(seq);
                             });
                         } else {
-                            cards.set(batch);
+                            base_cards.set(batch);
                             load_state.update(|st| {
                                 st.finish_full_load_ok(seq);
                             });
@@ -1029,42 +1189,110 @@ pub fn FavoritesPage() -> impl IntoView {
         },
     );
 
+    let refresh_me_uid = Callback::new(move |()| {
+        spawn_local(async move {
+            if let Ok(me_resp) = api::get_json::<MeResp>("/user/api/me").await {
+                let uid = (!me_resp.user_id.trim().is_empty()).then_some(me_resp.user_id);
+                let _ = current_user_id.try_set(uid);
+            }
+        });
+    });
+
     // Cross-tab BroadcastChannel / storage invalidation on logout, opt-out, account or policy change:
     // immediately evicts DOM media sources, closes open modals/viewers, and reloads projected previews!
     api::use_safety_invalidation_listener(move |reason| {
         wipe_media_elements_in(None);
         invalidation_epoch.update(|e| *e = e.wrapping_add(1));
-        active_album.set(None);
+        album_open_seq.update(|s| *s = s.wrapping_add(1));
+        base_album.set(None);
+        revealed_urls.update(HashMap::clear);
         viewer_index.set(None);
         if reason == "logout" {
+            api::purge_hidden_session_caches();
+            current_user_id.set(None);
             load_state.update(|st| st.begin_logout_redirect());
-            cards.set(Vec::new());
+            base_cards.set(Vec::new());
+            base_viewer_items.set(Vec::new());
             hidden_keys.update(HashSet::clear);
             next_cursor.set(None);
             api::navigate_hard("/user/login");
         } else {
+            refresh_me_uid.run(());
             load_page.run((None, false, None));
         }
     });
 
     // Cross-tab per-user hidden/blurred synchronization (`BroadcastChannel("lets_embed_safety")`
-    // `type: "hidden_change"` + `localStorage` fallback).
-    api::use_hidden_change_listener(move |changes| {
-        for (kind, target_id, is_hidden) in changes {
-            apply_hidden_to_signals(
-                &kind,
-                target_id,
-                is_hidden,
-                hidden_keys,
-                cards,
-                active_album,
-                viewer_items,
-            );
+    // `type: "hidden_change"` + `localStorage` minimal sync ping).
+    api::use_hidden_change_listener(move |ev| {
+        let cur_uid = current_user_id.try_get_untracked().flatten();
+        if let (Some(ev_uid), Some(cur)) = (ev.user_id(), cur_uid.as_deref())
+            && ev_uid != cur
+        {
+            return;
+        }
+        match ev {
+            HiddenSyncEvent::Items { items, .. } => {
+                for (kind, target_id, is_hidden) in items {
+                    apply_hidden_to_signals(
+                        &kind,
+                        target_id,
+                        is_hidden,
+                        hidden_keys,
+                        base_cards,
+                        base_album,
+                        base_viewer_items,
+                        revealed_urls,
+                    );
+                }
+            }
+            HiddenSyncEvent::Ping { .. } => {
+                // Storage fallback ping (no raw hidden IDs): re-fetch statuses for loaded keys.
+                let mut keys: Vec<String> = base_cards
+                    .try_with_untracked(|list| list.iter().map(|c| c.key.clone()).collect())
+                    .unwrap_or_default();
+                if let Some(alb) = base_album.try_get_untracked().flatten() {
+                    keys.push(format!("post:{}", alb.post_id));
+                    for im in &alb.images {
+                        keys.push(format!("image:{}", im.id));
+                    }
+                    for vid in &alb.videos {
+                        keys.push(format!("video:{}", vid.id()));
+                    }
+                }
+                if keys.is_empty() {
+                    return;
+                }
+                let req_epoch = invalidation_epoch.try_get_untracked().unwrap_or(0);
+                spawn_local(async move {
+                    let latest = fetch_hidden_status(&keys).await;
+                    if invalidation_epoch.try_get_untracked() != Some(req_epoch) {
+                        return;
+                    }
+                    for k in &keys {
+                        if let Some((kind_str, id_str)) = k.split_once(':')
+                            && let Ok(tid) = id_str.parse::<i64>()
+                        {
+                            apply_hidden_to_signals(
+                                kind_str,
+                                tid,
+                                latest.contains(k),
+                                hidden_keys,
+                                base_cards,
+                                base_album,
+                                base_viewer_items,
+                                revealed_urls,
+                            );
+                        }
+                    }
+                });
+            }
         }
     });
 
     Effect::new(move |_| {
         if load_state.with_untracked(|s| s.request_seq == 0) {
+            refresh_me_uid.run(());
             load_page.run((None, false, None));
         }
     });
@@ -1077,7 +1305,13 @@ pub fn FavoritesPage() -> impl IntoView {
         }
         if card.kind == GalleryCardKind::Post {
             let post_id = card.id;
-            active_album.set(Some(LightboxAlbum {
+            let open_seq = album_open_seq
+                .try_get_untracked()
+                .unwrap_or(0)
+                .wrapping_add(1);
+            album_open_seq.set(open_seq);
+            let open_inv_epoch = invalidation_epoch.get_untracked();
+            base_album.set(Some(LightboxAlbum {
                 post_id,
                 title: card.title.clone(),
                 authors: Vec::new(),
@@ -1093,7 +1327,15 @@ pub fn FavoritesPage() -> impl IntoView {
             }));
             spawn_local(async move {
                 let url = format!("/api/post_images?post_id={post_id}");
-                match api::get_json::<PostDetailResp>(&url).await {
+                let detail_res = api::get_json::<PostDetailResp>(&url).await;
+                let still_open = || {
+                    album_open_seq.try_get_untracked() == Some(open_seq)
+                        && invalidation_epoch.try_get_untracked() == Some(open_inv_epoch)
+                };
+                if !still_open() {
+                    return;
+                }
+                match detail_res {
                     Ok(detail) => {
                         let mut imgs: Vec<GalleryCard> = detail
                             .images
@@ -1142,7 +1384,10 @@ pub fn FavoritesPage() -> impl IntoView {
                             status_keys.push(format!("video:{}", vid.id()));
                         }
                         let hidden_album = fetch_hidden_status(&status_keys).await;
-                        hidden_keys.update(|set| {
+                        if !still_open() {
+                            return;
+                        }
+                        let _ = hidden_keys.try_update(|set| {
                             for k in &status_keys {
                                 if hidden_album.contains(k) {
                                     set.insert(k.clone());
@@ -1160,8 +1405,16 @@ pub fn FavoritesPage() -> impl IntoView {
                             .map(GalleryMedia::id)
                             .filter(|vid_id| hidden_album.contains(&format!("video:{vid_id}")))
                             .collect();
+                        let post_liked_cur = base_cards
+                            .try_with_untracked(|list| {
+                                list.iter()
+                                    .find(|c| c.kind == GalleryCardKind::Post && c.id == post_id)
+                                    .and_then(|c| c.liked)
+                            })
+                            .flatten()
+                            .or(Some(true));
 
-                        active_album.set(Some(LightboxAlbum {
+                        let _ = base_album.try_set(Some(LightboxAlbum {
                             post_id,
                             title: detail.title,
                             authors: detail
@@ -1173,7 +1426,7 @@ pub fn FavoritesPage() -> impl IntoView {
                             total_videos: vids.len(),
                             images: imgs,
                             videos: vids,
-                            liked: Some(true),
+                            liked: post_liked_cur,
                             hidden: post_is_hidden,
                             hidden_video_ids,
                             loading: false,
@@ -1183,7 +1436,7 @@ pub fn FavoritesPage() -> impl IntoView {
                     Err(e) => {
                         let msg = e.display();
                         toasts.error("Could not load post media", Some(msg.clone()));
-                        active_album.update(|a| {
+                        let _ = base_album.try_update(|a| {
                             if let Some(alb) = a {
                                 alb.loading = false;
                                 alb.error = Some(msg);
@@ -1193,15 +1446,25 @@ pub fn FavoritesPage() -> impl IntoView {
                 }
             });
         } else {
-            let list: Vec<ViewerItem> = cards
+            // Keep underlying base cards so Policy v3 `Locked` state is never lost in Viewer;
+            // match on BOTH `(kind, id)` to prevent image/video ID collisions.
+            let rev = revealed_urls.get_untracked();
+            let list: Vec<ViewerItem> = base_cards
                 .get_untracked()
                 .iter()
-                .filter(|c| c.kind != GalleryCardKind::Post && !c.media.is_locked())
+                .filter(|c| {
+                    c.kind != GalleryCardKind::Post
+                        && (!c.media.is_locked()
+                            || (!c.hidden && rev.contains_key(&(c.media.kind(), c.media.id()))))
+                })
                 .map(ViewerItem::from_card)
                 .collect();
-            if let Some(pos) = list.iter().position(|it| it.id == card.media.id()) {
+            if let Some(pos) = list
+                .iter()
+                .position(|it| it.kind == card.media.kind() && it.id == card.media.id())
+            {
                 viewer_post_id.set(None);
-                viewer_items.set(list);
+                base_viewer_items.set(list);
                 viewer_index.set(Some(pos));
             }
         }
@@ -1214,9 +1477,12 @@ pub fn FavoritesPage() -> impl IntoView {
                 target_id,
                 next_hidden,
                 hidden_keys,
-                cards,
-                active_album,
-                viewer_items,
+                base_cards,
+                base_album,
+                base_viewer_items,
+                revealed_urls,
+                invalidation_epoch,
+                current_user_id,
                 toasts,
             );
         });
@@ -1232,12 +1498,21 @@ pub fn FavoritesPage() -> impl IntoView {
                 };
                 match res {
                     Ok(()) => {
+                        if kind == LikeTargetKind::Post {
+                            let _ = base_album.try_update(|alb_opt| {
+                                if let Some(alb) = alb_opt
+                                    && alb.post_id == target_id
+                                {
+                                    alb.liked = Some(next_liked);
+                                }
+                            });
+                        }
                         if !next_liked {
                             let key = format!("{}:{target_id}", kind.as_str());
-                            cards.update(|list| list.retain(|c| c.key != key));
-                            undo_item.set(Some((kind, target_id)));
+                            let _ = base_cards.try_update(|list| list.retain(|c| c.key != key));
+                            let _ = undo_item.try_set(Some((kind, target_id)));
                         } else {
-                            undo_item.set(None);
+                            let _ = undo_item.try_set(None);
                             toasts.success("Restored to favorites", None);
                             load_page.run((None, false, None));
                         }
@@ -1250,8 +1525,12 @@ pub fn FavoritesPage() -> impl IntoView {
         });
 
     // Supports both Policy v3 click-to-reveal (`POST /api/safety/reveal`) and account unlock links.
+    // Ephemeral clear URLs live strictly in `revealed_urls` (never overwriting `GalleryMedia::Locked`),
+    // and async completions are guarded against invalidation or item-hidden transitions.
     let on_unlock_click = Callback::new(move |mask: GalleryMask| {
         if let Some((kind_str, asset_id, policy_rev)) = parse_reveal_rule_id(&mask.rule_id) {
+            let req_epoch = invalidation_epoch.get_untracked();
+            let item_key = format!("{kind_str}:{asset_id}");
             spawn_local(async move {
                 match api::post_json::<_, RevealResponse>(
                     "/api/safety/reveal",
@@ -1264,73 +1543,28 @@ pub fn FavoritesPage() -> impl IntoView {
                 .await
                 {
                     Ok(resp) => {
+                        if invalidation_epoch.try_get_untracked() != Some(req_epoch) {
+                            return;
+                        }
+                        if hidden_keys
+                            .try_with_untracked(|s| s.contains(&item_key))
+                            .unwrap_or(true)
+                        {
+                            return;
+                        }
                         let media_kind = if kind_str == "video" {
                             GalleryMediaKind::Video
                         } else {
                             GalleryMediaKind::Image
                         };
-                        let clear_url = resp.clear_url;
-                        cards.update(|list| {
-                            for card in list.iter_mut() {
-                                if card.media.id() == asset_id
-                                    && matches!(&card.media, GalleryMedia::Locked { kind, .. } if *kind == media_kind)
-                                {
-                                    let (w, h) = card.dimensions();
-                                    card.media = GalleryMedia::Clear {
-                                        id: asset_id,
-                                        kind: media_kind,
-                                        width: w,
-                                        height: h,
-                                        url: clear_url.clone(),
-                                        alt: card.title.clone(),
-                                        duration_secs: card.media.duration_secs(),
-                                    };
-                                }
-                            }
-                        });
-                        active_album.update(|alb_opt| {
-                            if let Some(alb) = alb_opt {
-                                if media_kind == GalleryMediaKind::Image {
-                                    for img in &mut alb.images {
-                                        if img.media.id() == asset_id {
-                                            let (w, h) = img.dimensions();
-                                            img.media = GalleryMedia::Clear {
-                                                id: asset_id,
-                                                kind: GalleryMediaKind::Image,
-                                                width: w,
-                                                height: h,
-                                                url: clear_url.clone(),
-                                                alt: img.title.clone(),
-                                                duration_secs: None,
-                                            };
-                                        }
-                                    }
-                                } else {
-                                    for vid in &mut alb.videos {
-                                        if vid.id() == asset_id {
-                                            let (w, h) = match vid {
-                                                GalleryMedia::Locked { width, height, .. } => {
-                                                    (*width, *height)
-                                                }
-                                                _ => (16, 9),
-                                            };
-                                            *vid = GalleryMedia::Clear {
-                                                id: asset_id,
-                                                kind: GalleryMediaKind::Video,
-                                                width: w,
-                                                height: h,
-                                                url: clear_url.clone(),
-                                                alt: String::new(),
-                                                duration_secs: vid.duration_secs(),
-                                            };
-                                        }
-                                    }
-                                }
-                            }
+                        let _ = revealed_urls.try_update(|map| {
+                            map.insert((media_kind, asset_id), resp.clear_url);
                         });
                     }
                     Err(e) => {
-                        toasts.error("Could not reveal media", Some(e.display()));
+                        if invalidation_epoch.try_get_untracked() == Some(req_epoch) {
+                            toasts.error("Could not reveal media", Some(e.display()));
+                        }
                     }
                 }
             });
@@ -1531,7 +1765,7 @@ pub fn FavoritesPage() -> impl IntoView {
                     }
                     FavoritesViewState::Ready => view! {
                         <>
-                            {move || cards.with(Vec::is_empty).then(|| view! {
+                            {move || base_cards.with(Vec::is_empty).then(|| view! {
                                 <section class="u-card u-fav-state">
                                     <p class="u-fav-state-body">
                                         "No items left on this page \u{2014} load the next page to see more favorites."
@@ -1540,7 +1774,7 @@ pub fn FavoritesPage() -> impl IntoView {
                             })}
 
                             <MasonryGallery
-                                cards=cards.into()
+                                cards=cards
                                 density=density.into()
                                 panic_epoch=invalidation_epoch.into()
                                 on_open=on_open_card
@@ -1581,13 +1815,28 @@ pub fn FavoritesPage() -> impl IntoView {
             </div>
 
             <Lightbox
-                album=active_album.into()
+                album=active_album
                 density=density
                 panic_epoch=invalidation_epoch.into()
-                on_close=Callback::new(move |()| active_album.set(None))
-                on_open_viewer=Callback::new(move |(idx, list)| {
-                    viewer_post_id.set(active_album.with_untracked(|a| a.as_ref().map(|alb| alb.post_id)));
-                    viewer_items.set(list);
+                on_close=Callback::new(move |()| {
+                    album_open_seq.update(|s| *s = s.wrapping_add(1));
+                    base_album.set(None);
+                })
+                on_open_viewer=Callback::new(move |(idx, _list)| {
+                    // Build ViewerItem list from authoritative base_album images so Policy v3
+                    // Locked items never lose their Locked state in Viewer.
+                    let (pid, base_list) = base_album.with_untracked(|a| {
+                        a.as_ref()
+                            .map(|alb| {
+                                (
+                                    Some(alb.post_id),
+                                    alb.images.iter().map(ViewerItem::from_card).collect(),
+                                )
+                            })
+                            .unwrap_or((None, Vec::new()))
+                    });
+                    viewer_post_id.set(pid);
+                    base_viewer_items.set(base_list);
                     viewer_index.set(Some(idx));
                 })
                 on_like_post=Callback::new(move |(pid, next)| {
@@ -1609,12 +1858,28 @@ pub fn FavoritesPage() -> impl IntoView {
                         let post_hidden = Signal::derive(move || {
                             hidden_keys.with(|s| s.contains(&format!("post:{post_id}")))
                         });
+                        let post_liked = Signal::derive(move || {
+                            if let Some(liked) = base_album.with(|a| {
+                                a.as_ref()
+                                    .filter(|alb| alb.post_id == post_id)
+                                    .and_then(|alb| alb.liked)
+                            }) {
+                                return liked;
+                            }
+                            base_cards.with(|list| {
+                                list.iter()
+                                    .find(|c| c.kind == GalleryCardKind::Post && c.id == post_id)
+                                    .and_then(|c| c.liked)
+                                    .unwrap_or(false)
+                            })
+                        });
                         view! {
                             <Viewer
-                                items=viewer_items.into()
+                                items=viewer_items
                                 index=viewer_index
                                 panic_epoch=invalidation_epoch.into()
                                 post_id=post_id
+                                post_liked=post_liked
                                 post_hidden=post_hidden
                                 on_like_toggle=on_like_toggle
                                 on_hide_toggle=on_hide_toggle
@@ -1626,7 +1891,7 @@ pub fn FavoritesPage() -> impl IntoView {
                     }
                     None => view! {
                         <Viewer
-                            items=viewer_items.into()
+                            items=viewer_items
                             index=viewer_index
                             panic_epoch=invalidation_epoch.into()
                             on_like_toggle=on_like_toggle
@@ -1887,5 +2152,43 @@ mod tests {
             assert!(!body.is_empty());
         }
         assert_eq!(loading_label(FavFilter::All), "Loading your favorites\u{2026}");
+    }
+
+    #[test]
+    fn policy_v3_revealed_url_stays_separate_and_evicts_on_hide() {
+        let locked_blurred = parse_media_value(
+            &json!({
+                "state": "blurred",
+                "id": 104,
+                "kind": "image",
+                "width": 800,
+                "height": 600,
+                "can_click_reveal": true,
+                "policy_rev": 3,
+                "label": "Sensitive",
+                "preset": "sensitive"
+            }),
+            104,
+            GalleryMediaKind::Image,
+        );
+        assert!(locked_blurred.is_locked());
+
+        // With ephemeral reveal URL present & not hidden -> projects Clear
+        let mut revealed = HashMap::new();
+        revealed.insert(
+            (GalleryMediaKind::Image, 104),
+            "/media/image/104?cap=temp".to_string(),
+        );
+        let shown = project_revealed_media(&locked_blurred, "Test", false, &revealed);
+        assert!(shown.is_clear());
+
+        // While hidden -> stays Locked even if revealed map still had entry
+        let while_hidden = project_revealed_media(&locked_blurred, "Test", true, &revealed);
+        assert!(while_hidden.is_locked());
+
+        // After hiding evicts entry, unhiding MUST remain Locked (never restores clear URL)
+        revealed.remove(&(GalleryMediaKind::Image, 104));
+        let after_unhide = project_revealed_media(&locked_blurred, "Test", false, &revealed);
+        assert!(after_unhide.is_locked());
     }
 }

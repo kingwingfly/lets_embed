@@ -1793,6 +1793,87 @@ mod ssr_render_tests {
         assert!(html.contains("le-toast-host"));
         assert_eq!(calls.load(Ordering::SeqCst), 1);
     }
+
+    #[test]
+    fn lightbox_distinguishes_inherited_post_hide_from_item_hide() {
+        let html = render_ssr(|| {
+            let album = Signal::derive(|| {
+                Some(LightboxAlbum {
+                    post_id: 77,
+                    title: "Hidden Album".into(),
+                    authors: vec![],
+                    images: vec![
+                        // Image NOT individually hidden, only inherited from hidden post
+                        GalleryCard {
+                            key: "image:701".into(),
+                            id: 701,
+                            kind: GalleryCardKind::Image,
+                            title: "Inherited".into(),
+                            subtitle: None,
+                            media: GalleryMedia::Clear {
+                                id: 701,
+                                kind: GalleryMediaKind::Image,
+                                width: 800,
+                                height: 600,
+                                url: "/media/image/701".into(),
+                                alt: "Inherited".into(),
+                                duration_secs: None,
+                            },
+                            image_count: 0,
+                            video_count: 0,
+                            details_href: None,
+                            liked: Some(false),
+                            hidden: false,
+                        },
+                        // Image individually hidden inside hidden post
+                        GalleryCard {
+                            key: "image:702".into(),
+                            id: 702,
+                            kind: GalleryCardKind::Image,
+                            title: "Both hidden".into(),
+                            subtitle: None,
+                            media: GalleryMedia::Clear {
+                                id: 702,
+                                kind: GalleryMediaKind::Image,
+                                width: 800,
+                                height: 600,
+                                url: "/media/image/702".into(),
+                                alt: "Both".into(),
+                                duration_secs: None,
+                            },
+                            image_count: 0,
+                            video_count: 0,
+                            details_href: None,
+                            liked: Some(false),
+                            hidden: true,
+                        },
+                    ],
+                    videos: vec![],
+                    total_images: 2,
+                    total_videos: 0,
+                    liked: Some(true),
+                    hidden: true,
+                    hidden_video_ids: vec![],
+                    loading: false,
+                    error: None,
+                })
+            });
+            let density = RwSignal::new(Density::Medium);
+            view! {
+                <Lightbox
+                    album=album
+                    density=density
+                    on_close=Callback::new(|()| {})
+                    on_hide_post=Callback::new(|_| {})
+                    on_hide_item=Callback::new(|_| {})
+                />
+            }
+        });
+        assert!(html.contains("Post hidden"));
+        assert!(html.contains("Post &amp; item hidden"));
+        assert!(html.contains("Unhide post"));
+        assert!(html.contains("Unhide image"));
+    }
 }
 
 #[test]

@@ -362,6 +362,43 @@ fn quota_exhausted_notice(data: &MeResp, deposit_open: Option<bool>) -> (&'stati
     )
 }
 
+fn format_merge_confirm_detail(resp: &ConfirmMergeResp) -> String {
+    let paid_total = resp.paid_balance_moved + resp.plan_refund_moved;
+    let airdrop_total = resp.airdrop_balance_moved + resp.plan_refund_airdrop_moved;
+    if resp.total_credits_added > 0 {
+        let credit_breakdown = match (paid_total > 0, airdrop_total > 0) {
+            (true, true) => format!(
+                "{} ({} paid + {} airdrop)",
+                api::format_points(resp.total_credits_added),
+                api::format_points(paid_total),
+                api::format_points(airdrop_total),
+            ),
+            (false, true) => format!(
+                "{} in airdrop credits",
+                api::format_points(resp.total_credits_added),
+            ),
+            (true, false) => format!(
+                "{} in paid credits",
+                api::format_points(resp.total_credits_added),
+            ),
+            (false, false) => api::format_points(resp.total_credits_added),
+        };
+        format!(
+            "Combined {} sign-in methods, {} favorites, and added {} (new balance: {}).",
+            resp.identities_count,
+            api::format_number(resp.favorites_count),
+            credit_breakdown,
+            api::format_points(resp.new_balance),
+        )
+    } else {
+        format!(
+            "Combined {} sign-in methods and {} favorites into one account.",
+            resp.identities_count,
+            api::format_number(resp.favorites_count),
+        )
+    }
+}
+
 #[component]
 pub fn AccountPage() -> impl IntoView {
     let toasts = use_toast_store();
@@ -375,6 +412,9 @@ pub fn AccountPage() -> impl IntoView {
     let active_tab = RwSignal::new(initial_account_tab(&api::current_hash()));
     let hidden_total = RwSignal::new(None::<i64>);
     let hidden_sync_epoch = RwSignal::new(0u64);
+    let account_epoch = RwSignal::new(0u64);
+    let current_user_id: Signal<Option<String>> =
+        Signal::derive(move || me.with(|m| m.as_ref().map(|d| d.user_id.clone())));
 
     let pref_version = RwSignal::new(1u64);
     let busy = RwSignal::new(false);
@@ -420,13 +460,24 @@ pub fn AccountPage() -> impl IntoView {
         spawn_local(async move {
             match api::get_json::<MeResp>("/user/api/me").await {
                 Ok(data) => {
-                    pref_version.set(data.pref_version.max(1));
-                    terms_version.set(data.policy.legal.terms_version);
-                    terms_digest.set(data.policy.legal.terms_digest.clone());
-                    terms_md.set(data.policy.legal.terms_md.clone());
-                    me.set(Some(data));
+                    let prev_uid = me
+                        .try_with_untracked(|m| m.as_ref().map(|d| d.user_id.clone()))
+                        .flatten();
+                    let switched_user =
+                        prev_uid.as_deref().is_some_and(|prev| prev != data.user_id);
+                    let _ = pref_version.try_set(data.pref_version.max(1));
+                    let _ = terms_version.try_set(data.policy.legal.terms_version);
+                    let _ = terms_digest.try_set(data.policy.legal.terms_digest.clone());
+                    let _ = terms_md.try_set(data.policy.legal.terms_md.clone());
+                    let _ = me.try_set(Some(data));
+                    if switched_user {
+                        let _ = account_epoch.try_update(|e| *e = e.wrapping_add(1));
+                        let _ = hidden_sync_epoch.try_update(|e| *e = e.wrapping_add(1));
+                    }
                 }
                 Err(e) if e.status == 401 => {
+                    let _ = account_epoch.try_update(|e| *e = e.wrapping_add(1));
+                    api::purge_hidden_session_caches();
                     api::navigate_hard("/user/login?next=/user/account&reason=session_expired");
                 }
                 Err(e) => {
@@ -434,7 +485,7 @@ pub fn AccountPage() -> impl IntoView {
                 }
             }
             if let Ok(rows) = api::get_json::<Vec<PaymentRow>>("/user/api/payments").await {
-                payments.set(rows);
+                let _ = payments.try_set(rows);
             }
         });
     });
@@ -458,10 +509,19 @@ pub fn AccountPage() -> impl IntoView {
         pending_switcher_label.set(None);
     });
 
+    let switch_to_hidden_tab = Callback::new(move |()| {
+        show_terms_modal.set(false);
+        active_tab.set(AccountTab::Hidden);
+        api::scroll_to_top();
+    });
+
     let refresh_hidden_count = Callback::new(move |()| {
+        let init_epoch = account_epoch.try_get_untracked();
         spawn_local(async move {
-            if let Ok(resp) = api::get_json::<HiddenListResp>("/user/api/hidden?limit=1").await {
-                hidden_total.set(Some(resp.total));
+            if let Ok(resp) = api::get_json::<HiddenListResp>("/user/api/hidden?limit=1").await
+                && account_epoch.try_get_untracked() == init_epoch
+            {
+                let _ = hidden_total.try_set(Some(resp.total));
             }
         });
     });
@@ -469,7 +529,7 @@ pub fn AccountPage() -> impl IntoView {
     let handle_hash_navigation = Callback::new(move |(raw_hash, data): (String, MeResp)| {
         let hash = raw_hash.trim().to_ascii_lowercase();
         if hash == "#hidden" {
-            active_tab.set(AccountTab::Hidden);
+            switch_to_hidden_tab.run(());
             return;
         }
         let age_verified = caller_satisfies_age_18(
@@ -538,7 +598,7 @@ pub fn AccountPage() -> impl IntoView {
     // Also handle in-page hash navigations while already on `/user/account`.
     api::use_hash_change_listener(move |new_hash| {
         if new_hash.trim().eq_ignore_ascii_case("#hidden") {
-            active_tab.set(AccountTab::Hidden);
+            switch_to_hidden_tab.run(());
             return;
         }
         if let Some(data) = me.get_untracked() {
@@ -566,17 +626,31 @@ pub fn AccountPage() -> impl IntoView {
     // account change, opt-out, and policy change!
     api::use_safety_invalidation_listener(move |reason| {
         if reason == "logout" {
+            let _ = account_epoch.try_update(|e| *e = e.wrapping_add(1));
+            api::purge_hidden_session_caches();
             api::navigate_hard("/user/login");
         } else {
+            if reason == "account_change" {
+                let _ = account_epoch.try_update(|e| *e = e.wrapping_add(1));
+            }
             reload_me.run(());
-            hidden_sync_epoch.update(|e| *e = e.wrapping_add(1));
+            let _ = hidden_sync_epoch.try_update(|e| *e = e.wrapping_add(1));
         }
     });
 
-    // Cross-tab per-user hidden/blurred sync: update count badge and refresh Hidden tab.
-    api::use_hidden_change_listener(move |_| {
-        if active_tab.get_untracked() == AccountTab::Hidden {
-            hidden_sync_epoch.update(|e| *e = e.wrapping_add(1));
+    // Cross-tab per-user hidden/blurred sync: ignore other users' events (self-originated
+    // and duplicate channel+storage events are already filtered by `api::use_hidden_change_listener`).
+    api::use_hidden_change_listener(move |ev| {
+        let cur_uid = me
+            .try_with_untracked(|m| m.as_ref().map(|d| d.user_id.clone()))
+            .flatten();
+        if let (Some(ev_uid), Some(my_uid)) = (ev.user_id(), cur_uid.as_deref())
+            && ev_uid != my_uid
+        {
+            return;
+        }
+        if active_tab.try_get_untracked() == Some(AccountTab::Hidden) {
+            let _ = hidden_sync_epoch.try_update(|e| *e = e.wrapping_add(1));
         } else {
             refresh_hidden_count.run(());
         }
@@ -1118,21 +1192,7 @@ pub fn AccountPage() -> impl IntoView {
                     merge_error.set(None);
                     busy.set(false);
                     api::broadcast_safety_invalidation("account_change");
-                    let detail = if resp.total_credits_added > 0 {
-                        format!(
-                            "Combined {} sign-in methods, {} favorites, and added {} in paid credits (new balance: {}).",
-                            resp.identities_count,
-                            api::format_number(resp.favorites_count),
-                            api::format_points(resp.total_credits_added),
-                            api::format_points(resp.new_balance),
-                        )
-                    } else {
-                        format!(
-                            "Combined {} sign-in methods and {} favorites into one account.",
-                            resp.identities_count,
-                            api::format_number(resp.favorites_count),
-                        )
-                    };
+                    let detail = format_merge_confirm_detail(&resp);
                     toasts.success("Accounts fused", Some(detail));
                     reload_me.run(());
                 }
@@ -1530,13 +1590,15 @@ pub fn AccountPage() -> impl IntoView {
         spawn_local(async move {
             match api::post_empty("/user/api/logout").await {
                 Ok(()) => {
+                    let _ = account_epoch.try_update(|e| *e = e.wrapping_add(1));
+                    api::purge_hidden_session_caches();
                     api::broadcast_safety_invalidation("logout");
                     toasts.info("Signed out", None);
                     api::navigate_hard("/user/login");
                 }
                 Err(e) => {
                     toasts.error("Sign out failed", Some(e.display()));
-                    busy.set(false);
+                    let _ = busy.try_set(false);
                 }
             }
         });
@@ -1547,13 +1609,15 @@ pub fn AccountPage() -> impl IntoView {
         spawn_local(async move {
             match api::post_empty("/user/api/sessions/revoke_all").await {
                 Ok(()) => {
+                    let _ = account_epoch.try_update(|e| *e = e.wrapping_add(1));
+                    api::purge_hidden_session_caches();
                     api::broadcast_safety_invalidation("logout");
                     toasts.info("Signed out of all devices", None);
                     api::navigate_hard("/user/login");
                 }
                 Err(e) => {
                     toasts.error("Could not revoke sessions", Some(e.display()));
-                    busy.set(false);
+                    let _ = busy.try_set(false);
                 }
             }
         });
@@ -1605,7 +1669,7 @@ pub fn AccountPage() -> impl IntoView {
                     aria-selected=move || if active_tab.get() == AccountTab::Hidden { "true" } else { "false" }
                     class=move || if active_tab.get() == AccountTab::Hidden { "u-account-tab is-active" } else { "u-account-tab" }
                     on:click=move |_| {
-                        active_tab.set(AccountTab::Hidden);
+                        switch_to_hidden_tab.run(());
                         api::set_hash("#hidden");
                     }
                 >
@@ -1621,6 +1685,8 @@ pub fn AccountPage() -> impl IntoView {
                     <HiddenItemsTab
                         total_out=hidden_total
                         sync_epoch=hidden_sync_epoch.into()
+                        current_user_id=current_user_id
+                        account_epoch=account_epoch.into()
                     />
                 }.into_any(),
                 AccountTab::Settings => view! {
@@ -2758,6 +2824,7 @@ pub fn AccountPage() -> impl IntoView {
                 let oth_has_plan = oth.plan.is_some();
                 let cur_plan_name = cur_plan_label.clone();
                 let oth_plan_name = oth_plan_label.clone();
+                let show_airdrop = cur.airdrop_balance > 0 || oth.airdrop_balance > 0;
 
                 view! {
                     <div
@@ -2814,6 +2881,9 @@ pub fn AccountPage() -> impl IntoView {
                                             <div class="u-merge-acct-stats">
                                                 <div><span>"Balance"</span><strong>{api::format_points(cur.balance)}</strong></div>
                                                 <div><span>"Paid portion"</span><strong>{api::format_points(cur.paid_balance)}</strong></div>
+                                                {show_airdrop.then(|| view! {
+                                                    <div><span>"Airdrop portion"</span><strong>{api::format_points(cur.airdrop_balance)}</strong></div>
+                                                })}
                                                 <div>
                                                     <span>"Plan"</span>
                                                     <strong>
@@ -2853,6 +2923,9 @@ pub fn AccountPage() -> impl IntoView {
                                             <div class="u-merge-acct-stats">
                                                 <div><span>"Balance"</span><strong>{api::format_points(oth.balance)}</strong></div>
                                                 <div><span>"Paid portion"</span><strong>{api::format_points(oth.paid_balance)}</strong></div>
+                                                {show_airdrop.then(|| view! {
+                                                    <div><span>"Airdrop portion"</span><strong>{api::format_points(oth.airdrop_balance)}</strong></div>
+                                                })}
                                                 <div>
                                                     <span>"Plan"</span>
                                                     <strong>
@@ -2926,10 +2999,22 @@ pub fn AccountPage() -> impl IntoView {
                                                     <span>"Paid credits moved from abandoned account"</span>
                                                     <strong class="u-merge-val--pos">{format!("+{}", api::format_points(tr.paid_balance_moved))}</strong>
                                                 </div>
+                                                {(tr.airdrop_balance_moved > 0).then(|| view! {
+                                                    <div class="u-merge-summary-row">
+                                                        <span>"Airdrop credits moved from abandoned account"</span>
+                                                        <strong class="u-merge-val--pos">{format!("+{}", api::format_points(tr.airdrop_balance_moved))}</strong>
+                                                    </div>
+                                                })}
                                                 {(abandoned_has_plan || tr.plan_refund_moved > 0).then(|| view! {
                                                     <div class="u-merge-summary-row">
                                                         <span>{format!("Abandoned {abandoned_plan_label} plan converted to credits (prorated paid remainder)")}</span>
                                                         <strong class="u-merge-val--pos">{format!("+{}", api::format_points(tr.plan_refund_moved))}</strong>
+                                                    </div>
+                                                })}
+                                                {(tr.plan_refund_airdrop_moved > 0).then(|| view! {
+                                                    <div class="u-merge-summary-row">
+                                                        <span>{format!("Abandoned {abandoned_plan_label} plan converted to credits (prorated airdrop remainder)")}</span>
+                                                        <strong class="u-merge-val--pos">{format!("+{}", api::format_points(tr.plan_refund_airdrop_moved))}</strong>
                                                     </div>
                                                 })}
                                                 {(tr.free_credits_forfeited > 0).then(|| view! {
@@ -3208,6 +3293,7 @@ struct HiddenEntry {
     authors: Vec<String>,
     filename: String,
     thumb_url: Option<String>,
+    peek_video_url: Option<String>,
     policy_state: HiddenPolicyState,
     details_href: Option<String>,
     image_count: usize,
@@ -3227,17 +3313,15 @@ fn hidden_basename(raw: &str) -> String {
 
 fn parse_hidden_media_state(val: &Value) -> (HiddenPolicyState, Option<String>) {
     match val.get("state").and_then(Value::as_str) {
-        Some("placeholder") | Some("locked") => {
-            let label = val
-                .get("mask")
-                .and_then(|m| m.get("label"))
-                .or_else(|| val.get("label"))
+        Some("clear") => {
+            let url = val
+                .get("url")
+                .or_else(|| val.get("media_url"))
                 .and_then(Value::as_str)
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
-                .unwrap_or("Restricted Content")
-                .to_string();
-            (HiddenPolicyState::Placeholder { label }, None)
+                .map(ToOwned::to_owned);
+            (HiddenPolicyState::Clear, url)
         }
         Some("blurred") => {
             let label = val
@@ -3255,16 +3339,26 @@ fn parse_hidden_media_state(val: &Value) -> (HiddenPolicyState, Option<String>) 
                 .map(ToOwned::to_owned);
             (HiddenPolicyState::Blurred { label }, preview_url)
         }
-        _ => {
-            let url = val
-                .get("url")
-                .or_else(|| val.get("media_url"))
+        Some("placeholder") | Some("locked") => {
+            let label = val
+                .get("mask")
+                .and_then(|m| m.get("label"))
+                .or_else(|| val.get("label"))
                 .and_then(Value::as_str)
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
-                .map(ToOwned::to_owned);
-            (HiddenPolicyState::Clear, url)
+                .unwrap_or("Restricted Content")
+                .to_string();
+            (HiddenPolicyState::Placeholder { label }, None)
         }
+        // Fail closed on missing or unknown preview state: never treat unknown
+        // states as Clear or expose any URL.
+        _ => (
+            HiddenPolicyState::Placeholder {
+                label: "Restricted Content".to_string(),
+            },
+            None,
+        ),
     }
 }
 
@@ -3348,11 +3442,12 @@ fn parse_hidden_entries(rows: &[HiddenRow], previews: &Value) -> Vec<HiddenEntry
                         .get("kind")
                         .and_then(Value::as_str)
                         .unwrap_or("image");
-                    let thumb_url = if cover_kind == "video" && policy_state.can_peek() {
-                        None
-                    } else {
-                        cover_url
-                    };
+                    let (thumb_url, peek_video_url) =
+                        if cover_kind == "video" && policy_state.can_peek() {
+                            (None, cover_url)
+                        } else {
+                            (cover_url, None)
+                        };
                     let details_href = if policy_state.can_peek() && cover_kind != "video" {
                         cover_val
                             .get("id")
@@ -3371,6 +3466,7 @@ fn parse_hidden_entries(rows: &[HiddenRow], previews: &Value) -> Vec<HiddenEntry
                         authors,
                         filename: String::new(),
                         thumb_url,
+                        peek_video_url,
                         policy_state,
                         details_href,
                         image_count,
@@ -3387,7 +3483,10 @@ fn parse_hidden_entries(rows: &[HiddenRow], previews: &Value) -> Vec<HiddenEntry
                         authors: Vec::new(),
                         filename: String::new(),
                         thumb_url: None,
-                        policy_state: HiddenPolicyState::Clear,
+                        peek_video_url: None,
+                        policy_state: HiddenPolicyState::Placeholder {
+                            label: "Unavailable / Restricted".to_string(),
+                        },
                         details_href: None,
                         image_count: 0,
                         video_count: 0,
@@ -3409,12 +3508,17 @@ fn parse_hidden_entries(rows: &[HiddenRow], previews: &Value) -> Vec<HiddenEntry
                     } else {
                         display_name
                     };
-                    // Never feed a Clear video media URL into an <img> tag; keep server-blurred image previews only.
-                    let thumb_url = if matches!(policy_state, HiddenPolicyState::Blurred { .. }) {
-                        preview_or_url
-                    } else {
-                        None
-                    };
+                    // Never feed a Clear video media URL into an <img> tag; keep server-blurred
+                    // image previews in `thumb_url` and preserve Clear video URLs in `peek_video_url`
+                    // so clicking Peek renders `<video controls muted playsinline>`.
+                    let (thumb_url, peek_video_url) =
+                        if matches!(policy_state, HiddenPolicyState::Blurred { .. }) {
+                            (preview_or_url, None)
+                        } else if policy_state.can_peek() {
+                            (None, preview_or_url)
+                        } else {
+                            (None, None)
+                        };
                     out.push(HiddenEntry {
                         key,
                         kind: row.kind.clone(),
@@ -3425,6 +3529,7 @@ fn parse_hidden_entries(rows: &[HiddenRow], previews: &Value) -> Vec<HiddenEntry
                         authors: Vec::new(),
                         filename: raw_name,
                         thumb_url,
+                        peek_video_url,
                         policy_state,
                         details_href: None,
                         image_count: 0,
@@ -3441,7 +3546,10 @@ fn parse_hidden_entries(rows: &[HiddenRow], previews: &Value) -> Vec<HiddenEntry
                         authors: Vec::new(),
                         filename: String::new(),
                         thumb_url: None,
-                        policy_state: HiddenPolicyState::Clear,
+                        peek_video_url: None,
+                        policy_state: HiddenPolicyState::Placeholder {
+                            label: "Unavailable / Restricted".to_string(),
+                        },
                         details_href: None,
                         image_count: 0,
                         video_count: 1,
@@ -3476,6 +3584,7 @@ fn parse_hidden_entries(rows: &[HiddenRow], previews: &Value) -> Vec<HiddenEntry
                         authors: Vec::new(),
                         filename: raw_name,
                         thumb_url,
+                        peek_video_url: None,
                         policy_state,
                         details_href,
                         image_count: 0,
@@ -3492,8 +3601,11 @@ fn parse_hidden_entries(rows: &[HiddenRow], previews: &Value) -> Vec<HiddenEntry
                         authors: Vec::new(),
                         filename: String::new(),
                         thumb_url: None,
-                        policy_state: HiddenPolicyState::Clear,
-                        details_href: Some(format!("/details/{}", row.target_id)),
+                        peek_video_url: None,
+                        policy_state: HiddenPolicyState::Placeholder {
+                            label: "Unavailable / Restricted".to_string(),
+                        },
+                        details_href: None,
                         image_count: 0,
                         video_count: 0,
                     });
@@ -3570,13 +3682,15 @@ fn kind_badge_label(kind: &str) -> &'static str {
 fn HiddenItemsTab(
     total_out: RwSignal<Option<i64>>,
     sync_epoch: Signal<u64>,
+    current_user_id: Signal<Option<String>>,
+    account_epoch: Signal<u64>,
 ) -> impl IntoView {
     let toasts = use_toast_store();
 
     let load_state = RwSignal::new(HiddenLoadState::initial());
     let active_filter = Memo::new(move |_| load_state.with(|s| s.filter));
     let entries = RwSignal::new(Vec::<HiddenEntry>::new());
-    let next_cursor = RwSignal::new(None::<i64>);
+    let next_cursor = RwSignal::new(None::<String>);
     let filtered_total = RwSignal::new(0i64);
 
     let search_query = RwSignal::new(String::new());
@@ -3612,11 +3726,11 @@ fn HiddenItemsTab(
     });
 
     let load_page = Callback::new(
-        move |(next_filter, append, cursor): (Option<HiddenKindFilter>, bool, Option<i64>)| {
+        move |(next_filter, append, cursor): (Option<HiddenKindFilter>, bool, Option<String>)| {
             let mut started_seq = None;
             let mut cur_filter = HiddenKindFilter::All;
 
-            load_state.update(|st| {
+            let _ = load_state.try_update(|st| {
                 if append {
                     if let Some(seq) = st.begin_append_load() {
                         started_seq = Some(seq);
@@ -3632,28 +3746,38 @@ fn HiddenItemsTab(
             let Some(seq) = started_seq else {
                 return;
             };
+            let init_epoch = account_epoch.try_get_untracked();
 
             if !append {
-                entries.set(Vec::new());
-                next_cursor.set(None);
-                selected_keys.update(HashSet::clear);
-                peeked_keys.update(HashSet::clear);
+                let _ = entries.try_set(Vec::new());
+                let _ = next_cursor.try_set(None);
+                let _ = selected_keys.try_update(HashSet::clear);
+                let _ = peeked_keys.try_update(HashSet::clear);
             }
 
             spawn_local(async move {
+                let is_still_current = || {
+                    account_epoch.try_get_untracked() == init_epoch
+                        && load_state
+                            .try_with_untracked(|s| s.is_current_request(seq))
+                            .unwrap_or(false)
+                };
+
                 let mut url = String::from("/user/api/hidden?limit=48");
                 if let Some(k) = cur_filter.as_query() {
                     url.push_str("&kind=");
                     url.push_str(k);
                 }
-                if let Some(c) = cursor {
-                    url.push_str(&format!("&cursor={c}"));
+                if let Some(c) = cursor.as_deref().filter(|s| !s.is_empty()) {
+                    url.push_str("&cursor=");
+                    url.push_str(&urlencoding::encode(c));
                 }
 
                 let list_resp = match api::get_json::<HiddenListResp>(&url).await {
                     Ok(r) => r,
                     Err(e) if e.status == 401 => {
-                        if load_state.with_untracked(|s| s.is_current_request(seq)) {
+                        if is_still_current() {
+                            api::purge_hidden_session_caches();
                             api::navigate_hard(
                                 "/user/login?next=/user/account%23hidden&reason=session_expired",
                             );
@@ -3661,12 +3785,12 @@ fn HiddenItemsTab(
                         return;
                     }
                     Err(e) => {
-                        if !load_state.with_untracked(|s| s.is_current_request(seq)) {
+                        if !is_still_current() {
                             return;
                         }
                         let msg = e.display();
                         let mut applied = false;
-                        load_state.update(|st| {
+                        let _ = load_state.try_update(|st| {
                             applied = st.finish_load_err(seq, append, msg.clone());
                         });
                         if applied {
@@ -3676,24 +3800,24 @@ fn HiddenItemsTab(
                     }
                 };
 
-                if !load_state.with_untracked(|s| s.is_current_request(seq)) {
+                if !is_still_current() {
                     return;
                 }
 
-                filtered_total.set(list_resp.total);
+                let _ = filtered_total.try_set(list_resp.total);
                 if cur_filter == HiddenKindFilter::All {
-                    total_out.set(Some(list_resp.total));
+                    let _ = total_out.try_set(Some(list_resp.total));
                 }
 
                 if list_resp.items.is_empty() {
-                    next_cursor.set(list_resp.next_cursor);
+                    let _ = next_cursor.try_set(list_resp.next_cursor);
                     if append {
-                        load_state.update(|st| {
+                        let _ = load_state.try_update(|st| {
                             st.finish_append_load_ok(seq);
                         });
                     } else {
-                        entries.set(Vec::new());
-                        load_state.update(|st| {
+                        let _ = entries.try_set(Vec::new());
+                        let _ = load_state.try_update(|st| {
                             st.finish_full_load_ok(seq);
                         });
                     }
@@ -3701,7 +3825,7 @@ fn HiddenItemsTab(
                 }
 
                 let mut marked = false;
-                load_state.update(|st| {
+                let _ = load_state.try_update(|st| {
                     marked = st.mark_previews_pending(seq, append);
                 });
                 if !marked {
@@ -3727,7 +3851,8 @@ fn HiddenItemsTab(
                 {
                     Ok(v) => v,
                     Err(e) if e.status == 401 => {
-                        if load_state.with_untracked(|s| s.is_current_request(seq)) {
+                        if is_still_current() {
+                            api::purge_hidden_session_caches();
                             api::navigate_hard(
                                 "/user/login?next=/user/account%23hidden&reason=session_expired",
                             );
@@ -3735,12 +3860,12 @@ fn HiddenItemsTab(
                         return;
                     }
                     Err(e) => {
-                        if !load_state.with_untracked(|s| s.is_current_request(seq)) {
+                        if !is_still_current() {
                             return;
                         }
                         let msg = e.display();
                         let mut applied = false;
-                        load_state.update(|st| {
+                        let _ = load_state.try_update(|st| {
                             applied = st.finish_load_err(seq, append, msg.clone());
                         });
                         if applied {
@@ -3750,14 +3875,14 @@ fn HiddenItemsTab(
                     }
                 };
 
-                if !load_state.with_untracked(|s| s.is_current_request(seq)) {
+                if !is_still_current() {
                     return;
                 }
 
                 let batch = parse_hidden_entries(&list_resp.items, &previews);
-                next_cursor.set(list_resp.next_cursor);
+                let _ = next_cursor.try_set(list_resp.next_cursor);
                 if append {
-                    entries.update(|list| {
+                    let _ = entries.try_update(|list| {
                         let existing: HashSet<String> =
                             list.iter().map(|e| e.key.clone()).collect();
                         for item in batch {
@@ -3766,12 +3891,12 @@ fn HiddenItemsTab(
                             }
                         }
                     });
-                    load_state.update(|st| {
+                    let _ = load_state.try_update(|st| {
                         st.finish_append_load_ok(seq);
                     });
                 } else {
-                    entries.set(batch);
-                    load_state.update(|st| {
+                    let _ = entries.try_set(batch);
+                    let _ = load_state.try_update(|st| {
                         st.finish_full_load_ok(seq);
                     });
                 }
@@ -3786,23 +3911,31 @@ fn HiddenItemsTab(
         }
     });
 
-    // Reload cleanly (and evict any peeked thumbnails) on cross-tab hidden/policy updates.
-    let last_sync = StoredValue::new(sync_epoch.get_untracked());
+    // Reload cleanly (and evict any peeked thumbnails) on cross-tab hidden/policy updates
+    // or account switches.
+    let last_sync = StoredValue::new((sync_epoch.get_untracked(), account_epoch.get_untracked()));
     Effect::new(move |_| {
-        let cur = sync_epoch.get();
+        let cur = (sync_epoch.get(), account_epoch.get());
         if cur != last_sync.get_value() {
             last_sync.set_value(cur);
             peeked_keys.update(HashSet::clear);
+            selected_keys.update(HashSet::clear);
             load_page.run((None, false, None));
         }
     });
 
     let on_unhide_one = Callback::new(move |(kind, target_id): (String, i64)| {
         let key = format!("{kind}:{target_id}");
-        if mutating_keys.with_untracked(|s| s.contains(&key)) || bulk_busy.get_untracked() {
+        if mutating_keys
+            .try_with_untracked(|s| s.contains(&key))
+            .unwrap_or(true)
+            || bulk_busy.try_get_untracked().unwrap_or(true)
+        {
             return;
         }
-        mutating_keys.update(|s| {
+        let init_uid = current_user_id.try_get_untracked().flatten();
+        let init_epoch = account_epoch.try_get_untracked();
+        let _ = mutating_keys.try_update(|s| {
             s.insert(key.clone());
         });
         spawn_local(async move {
@@ -3811,59 +3944,90 @@ fn HiddenItemsTab(
                 &json!({ "kind": kind, "target_id": target_id }),
             )
             .await;
+            let same_principal = account_epoch.try_get_untracked() == init_epoch
+                && current_user_id.try_get_untracked().flatten() == init_uid;
             match res {
-                Ok(_) => {
-                    entries.update(|list| list.retain(|e| e.key != key));
-                    selected_keys.update(|s| {
+                Ok(_) if same_principal => {
+                    let mut actually_removed = 0i64;
+                    let _ = entries.try_update(|list| {
+                        let before = list.len();
+                        list.retain(|e| e.key != key);
+                        actually_removed = before.saturating_sub(list.len()) as i64;
+                    });
+                    let _ = selected_keys.try_update(|s| {
                         s.remove(&key);
                     });
-                    peeked_keys.update(|s| {
+                    let _ = peeked_keys.try_update(|s| {
                         s.remove(&key);
                     });
-                    filtered_total.update(|n| *n = (*n - 1).max(0));
-                    total_out.update(|opt| {
-                        if let Some(n) = opt {
-                            *n = (*n - 1).max(0);
-                        }
-                    });
-                    api::broadcast_hidden_change(&[(kind.as_str(), target_id, false)]);
+                    if actually_removed > 0 {
+                        let _ = filtered_total.try_update(|n| *n = (*n - actually_removed).max(0));
+                        let _ = total_out.try_update(|opt| {
+                            if let Some(n) = opt {
+                                *n = (*n - actually_removed).max(0);
+                            }
+                        });
+                    }
+                    api::broadcast_hidden_change(
+                        init_uid.as_deref(),
+                        &[(kind.as_str(), target_id, false)],
+                    );
                     toasts.info(
                         format!("{} unhidden", kind_badge_label(&kind)),
                         Some("Blur removed \u{2014} visible again across your gallery.".into()),
                     );
                 }
-                Err(e) => {
+                Ok(_) => {}
+                Err(e) if same_principal => {
                     toasts.error("Could not unhide item", Some(e.display()));
                 }
+                Err(_) => {}
             }
-            mutating_keys.update(|s| {
+            let _ = mutating_keys.try_update(|s| {
                 s.remove(&key);
             });
         });
     });
 
     let on_bulk_unhide = Callback::new(move |()| {
-        if bulk_busy.get_untracked() {
+        if bulk_busy.try_get_untracked().unwrap_or(true)
+            || !mutating_keys
+                .try_with_untracked(HashSet::is_empty)
+                .unwrap_or(false)
+        {
             return;
         }
-        let targets: Vec<(String, i64, String)> = selected_keys.with_untracked(|sel| {
-            entries.with_untracked(|list| {
-                list.iter()
-                    .filter(|e| sel.contains(&e.key))
-                    .map(|e| (e.kind.clone(), e.target_id, e.key.clone()))
-                    .collect()
+        let targets: Vec<(String, i64, String)> = selected_keys
+            .try_with_untracked(|sel| {
+                entries
+                    .try_with_untracked(|list| {
+                        list.iter()
+                            .filter(|e| sel.contains(&e.key))
+                            .map(|e| (e.kind.clone(), e.target_id, e.key.clone()))
+                            .collect()
+                    })
+                    .unwrap_or_default()
             })
-        });
+            .unwrap_or_default();
         if targets.is_empty() {
             return;
         }
-        bulk_busy.set(true);
+        let init_uid = current_user_id.try_get_untracked().flatten();
+        let init_epoch = account_epoch.try_get_untracked();
+        let _ = bulk_busy.try_set(true);
         spawn_local(async move {
+            let is_same_principal = || {
+                account_epoch.try_get_untracked() == init_epoch
+                    && current_user_id.try_get_untracked().flatten() == init_uid
+            };
             let mut removed_keys = HashSet::<String>::new();
             let mut broadcast_items: Vec<(String, i64, bool)> = Vec::new();
             let mut first_err: Option<String> = None;
 
             for chunk in targets.chunks(100) {
+                if !is_same_principal() {
+                    break;
+                }
                 let items_json: Vec<Value> = chunk
                     .iter()
                     .map(|(k, id, _)| json!({ "kind": k, "target_id": id }))
@@ -3875,12 +4039,18 @@ fn HiddenItemsTab(
                 .await
                 {
                     Ok(_) => {
+                        if !is_same_principal() {
+                            break;
+                        }
                         for (k, id, key) in chunk {
                             removed_keys.insert(key.clone());
                             broadcast_items.push((k.clone(), *id, false));
                         }
                     }
                     Err(e) => {
+                        if !is_same_principal() {
+                            break;
+                        }
                         if first_err.is_none() {
                             first_err = Some(e.display());
                         }
@@ -3888,32 +4058,41 @@ fn HiddenItemsTab(
                 }
             }
 
-            let count = removed_keys.len() as i64;
-            if count > 0 {
-                entries.update(|list| list.retain(|e| !removed_keys.contains(&e.key)));
-                selected_keys.update(|s| s.retain(|k| !removed_keys.contains(k)));
-                peeked_keys.update(|s| s.retain(|k| !removed_keys.contains(k)));
-                filtered_total.update(|n| *n = (*n - count).max(0));
-                total_out.update(|opt| {
-                    if let Some(n) = opt {
-                        *n = (*n - count).max(0);
+            if is_same_principal() {
+                let count = removed_keys.len() as i64;
+                if count > 0 {
+                    let mut actually_removed = 0i64;
+                    let _ = entries.try_update(|list| {
+                        let before = list.len();
+                        list.retain(|e| !removed_keys.contains(&e.key));
+                        actually_removed = before.saturating_sub(list.len()) as i64;
+                    });
+                    let _ = selected_keys.try_update(|s| s.retain(|k| !removed_keys.contains(k)));
+                    let _ = peeked_keys.try_update(|s| s.retain(|k| !removed_keys.contains(k)));
+                    if actually_removed > 0 {
+                        let _ = filtered_total.try_update(|n| *n = (*n - actually_removed).max(0));
+                        let _ = total_out.try_update(|opt| {
+                            if let Some(n) = opt {
+                                *n = (*n - actually_removed).max(0);
+                            }
+                        });
                     }
-                });
-                let borrowed: Vec<(&str, i64, bool)> = broadcast_items
-                    .iter()
-                    .map(|(k, id, h)| (k.as_str(), *id, *h))
-                    .collect();
-                api::broadcast_hidden_change(&borrowed);
-                let noun = if count == 1 { "item" } else { "items" };
-                toasts.success(
-                    format!("Unhid {count} {noun}"),
-                    Some("Blur removed across your open tabs.".into()),
-                );
+                    let borrowed: Vec<(&str, i64, bool)> = broadcast_items
+                        .iter()
+                        .map(|(k, id, h)| (k.as_str(), *id, *h))
+                        .collect();
+                    api::broadcast_hidden_change(init_uid.as_deref(), &borrowed);
+                    let noun = if count == 1 { "item" } else { "items" };
+                    toasts.success(
+                        format!("Unhid {count} {noun}"),
+                        Some("Blur removed across your open tabs.".into()),
+                    );
+                }
+                if let Some(err) = first_err {
+                    toasts.error("Some items could not be unhidden", Some(err));
+                }
             }
-            if let Some(err) = first_err {
-                toasts.error("Some items could not be unhidden", Some(err));
-            }
-            bulk_busy.set(false);
+            let _ = bulk_busy.try_set(false);
         });
     });
 
@@ -4125,7 +4304,9 @@ fn HiddenItemsTab(
                                     <button
                                         type="button"
                                         class="u-btn u-btn--small"
-                                        disabled=move || bulk_busy.get()
+                                        disabled=move || {
+                                            bulk_busy.get() || !mutating_keys.with(HashSet::is_empty)
+                                        }
                                         on:click=move |_| on_bulk_unhide.run(())
                                     >
                                         {move || if bulk_busy.get() {
@@ -4184,7 +4365,9 @@ fn HiddenItemsTab(
                                         let key_busy = key.clone();
                                         let kind_unhide = entry.kind.clone();
                                         let target_id = entry.target_id;
-                                        let can_peek = entry.policy_state.can_peek() && entry.thumb_url.is_some();
+                                        let can_peek = entry.policy_state.can_peek()
+                                            && (entry.thumb_url.is_some()
+                                                || entry.peek_video_url.is_some());
                                         let policy_badge = entry.policy_state.policy_badge().map(ToOwned::to_owned);
                                         let policy_badge_thumb = policy_badge.clone();
                                         let title_attr = entry.title.clone();
@@ -4212,8 +4395,9 @@ fn HiddenItemsTab(
                                                 .join(", ")
                                         });
                                         let thumb_url = entry.thumb_url.clone();
+                                        let peek_video_url = entry.peek_video_url.clone();
                                         let alt_text = entry.title.clone();
-                                        let is_video = entry.kind == "video";
+                                        let is_video = entry.kind == "video" || peek_video_url.is_some();
 
                                         view! {
                                             <article
@@ -4247,7 +4431,18 @@ fn HiddenItemsTab(
 
                                                     {move || {
                                                         let peeking = can_peek && peeked_keys.with(|s| s.contains(&key_peek));
-                                                        if let Some(src) = thumb_url.clone() {
+                                                        if peeking && let Some(vsrc) = peek_video_url.clone() {
+                                                            view! {
+                                                                <video
+                                                                    class="u-hidden-thumb-video"
+                                                                    src=vsrc
+                                                                    controls=true
+                                                                    muted=true
+                                                                    playsinline=true
+                                                                    preload="metadata"
+                                                                />
+                                                            }.into_any()
+                                                        } else if let Some(src) = thumb_url.clone() {
                                                             let img_cls = if peeking {
                                                                 "u-hidden-thumb-img is-peeked"
                                                             } else {
@@ -4388,7 +4583,7 @@ fn HiddenItemsTab(
                                         type="button"
                                         class="u-btn u-btn--secondary"
                                         disabled=is_loading_more
-                                        on:click=move |_| load_page.run((None, true, Some(cur)))
+                                        on:click=move |_| load_page.run((None, true, Some(cur.clone())))
                                     >
                                         {move || if is_loading_more() {
                                             view! {
@@ -4537,5 +4732,122 @@ mod tests {
         assert_eq!(entries.iter().map(|e| e.target_id).collect::<Vec<_>>(), vec![102, 205, 101]);
         sort_hidden_entries(&mut entries, HiddenSort::Oldest);
         assert_eq!(entries.iter().map(|e| e.target_id).collect::<Vec<_>>(), vec![101, 205, 102]);
+    }
+
+    #[test]
+    fn parse_hidden_entries_fails_closed_on_unknown_or_missing_preview_and_preserves_clear_video_peek() {
+        let rows = vec![
+            HiddenRow {
+                kind: "image".into(),
+                target_id: 301,
+                reason: None,
+                created_at: 2000,
+            },
+            HiddenRow {
+                kind: "image".into(),
+                target_id: 302,
+                reason: None,
+                created_at: 2001,
+            },
+            HiddenRow {
+                kind: "video".into(),
+                target_id: 401,
+                reason: None,
+                created_at: 2002,
+            },
+            HiddenRow {
+                kind: "post".into(),
+                target_id: 501,
+                reason: None,
+                created_at: 2003,
+            },
+        ];
+        let previews = json!({
+            "posts": [
+                {
+                    "post_id": 501,
+                    "title": "Clip Post",
+                    "cover": { "state": "clear", "id": 88, "kind": "video", "url": "/media/clip_cover.mp4" }
+                }
+            ],
+            "images": [
+                {
+                    "id": 301,
+                    "state": "future_restricted_v4",
+                    "url": "/media/should-not-leak.png",
+                    "name": "secret.png"
+                }
+            ],
+            "videos": [
+                {
+                    "id": 401,
+                    "state": "clear",
+                    "url": "/media/401.mp4",
+                    "name": "folder/clip.mp4"
+                }
+            ]
+        });
+
+        let entries = parse_hidden_entries(&rows, &previews);
+        assert_eq!(entries.len(), 4);
+
+        // Unknown preview state fails closed: no peek, no thumb, no details link
+        assert!(!entries[0].policy_state.can_peek());
+        assert!(entries[0].thumb_url.is_none());
+        assert!(entries[0].peek_video_url.is_none());
+        assert!(entries[0].details_href.is_none());
+
+        // Missing preview entry fails closed: no peek, no thumb, no details link
+        assert!(!entries[1].policy_state.can_peek());
+        assert!(entries[1].thumb_url.is_none());
+        assert!(entries[1].peek_video_url.is_none());
+        assert!(entries[1].details_href.is_none());
+
+        // Clear video preserves peek_video_url while keeping thumb_url None (never fed to <img>)
+        assert!(entries[2].policy_state.can_peek());
+        assert!(entries[2].thumb_url.is_none());
+        assert_eq!(entries[2].peek_video_url.as_deref(), Some("/media/401.mp4"));
+
+        // Clear video post cover also preserves peek_video_url and keeps thumb_url None
+        assert!(entries[3].policy_state.can_peek());
+        assert!(entries[3].thumb_url.is_none());
+        assert_eq!(
+            entries[3].peek_video_url.as_deref(),
+            Some("/media/clip_cover.mp4")
+        );
+    }
+
+    #[test]
+    fn format_merge_confirm_detail_distinguishes_paid_and_airdrop_credits() {
+        let base = ConfirmMergeResp {
+            merge_id: "m1".into(),
+            preserved_user_id: "u1".into(),
+            abandoned_user_id: "u2".into(),
+            paid_balance_moved: 0,
+            airdrop_balance_moved: 0,
+            plan_refund_moved: 0,
+            plan_refund_airdrop_moved: 0,
+            total_credits_added: 0,
+            free_credits_forfeited: 0,
+            new_balance: 500,
+            favorites_count: 3,
+            identities_count: 2,
+        };
+
+        let mut airdrop_only = base.clone();
+        airdrop_only.airdrop_balance_moved = 200;
+        airdrop_only.total_credits_added = 200;
+        let msg_airdrop = format_merge_confirm_detail(&airdrop_only);
+        assert!(msg_airdrop.contains("200 points in airdrop credits"));
+        assert!(!msg_airdrop.contains("paid credits"));
+
+        let mut mixed = base;
+        mixed.paid_balance_moved = 100;
+        mixed.plan_refund_moved = 50;
+        mixed.airdrop_balance_moved = 25;
+        mixed.plan_refund_airdrop_moved = 15;
+        mixed.total_credits_added = 190;
+        let msg_mixed = format_merge_confirm_detail(&mixed);
+        assert!(msg_mixed.contains("190 points (150 points paid + 40 points airdrop)"));
     }
 }

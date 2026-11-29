@@ -440,13 +440,23 @@ fn ViewerOverlay(
                                 } else {
                                     "le-hide-btn le-hide-btn--overlay"
                                 };
-                                let lbl = if item_hidden { "Unhide" } else { "Hide" };
+                                let lbl = match (item_hidden, like_kind) {
+                                    (true, LikeTargetKind::Video) => "Unhide video",
+                                    (true, _) => "Unhide image",
+                                    (false, LikeTargetKind::Video) => "Hide video",
+                                    (false, _) => "Hide image",
+                                };
+                                let tip = if item_hidden {
+                                    "Cancel blur / unhide this item"
+                                } else {
+                                    "Hide / blur this item"
+                                };
                                 view! {
                                     <button
                                         type="button"
                                         class=cls
                                         aria-pressed=item_hidden.to_string()
-                                        title=if item_hidden { "Cancel blur / unhide" } else { "Hide / blur this item" }
+                                        title=tip
                                         on:click=move |_| cb.run((like_kind, item_id, next_hidden))
                                     >
                                         <span>{lbl}</span>
@@ -561,13 +571,19 @@ fn ViewerOverlay(
                                     (4, 3)
                                 };
                                 let aspect = format!("aspect-ratio: {w} / {h};");
-                                let badge = if parent_hidden { "Post hidden" } else { "Hidden" };
-                                let unhide_txt = if parent_hidden { "Unhide post" } else { "Unhide" };
-                                let target = if parent_hidden {
-                                    post_id.map(|pid| (LikeTargetKind::Post, pid))
-                                } else {
-                                    Some((item_kind, item_id))
+                                let item_unhide_txt = match item_kind {
+                                    LikeTargetKind::Video => "Unhide video",
+                                    _ => "Unhide image",
                                 };
+                                let badge = if parent_hidden && item.hidden {
+                                    "Post & item hidden"
+                                } else if parent_hidden {
+                                    "Post hidden"
+                                } else {
+                                    "Hidden"
+                                };
+                                let post_unhide_target = if parent_hidden { post_id } else { None };
+                                let show_item_unhide = item.hidden;
                                 view! {
                                     <div
                                         class="le-viewer-hidden-box"
@@ -589,18 +605,32 @@ fn ViewerOverlay(
                                             <div class="le-hidden-scrim" aria-hidden="true" />
                                             <div class="le-hidden-overlay">
                                                 <span class="le-hidden-badge">{badge}</span>
-                                                {on_hide_toggle.zip(target).map(|(cb, (tk, tid))| view! {
-                                                    <button
-                                                        type="button"
-                                                        class="le-hidden-unhide-btn"
-                                                        on:click=move |ev: ev::MouseEvent| {
-                                                            ev.stop_propagation();
-                                                            cb.run((tk, tid, false));
-                                                        }
-                                                    >
-                                                        {unhide_txt}
-                                                    </button>
-                                                })}
+                                                <div class="le-hidden-actions">
+                                                    {on_hide_toggle.zip(post_unhide_target).map(|(cb, pid)| view! {
+                                                        <button
+                                                            type="button"
+                                                            class="le-hidden-unhide-btn"
+                                                            on:click=move |ev: ev::MouseEvent| {
+                                                                ev.stop_propagation();
+                                                                cb.run((LikeTargetKind::Post, pid, false));
+                                                            }
+                                                        >
+                                                            "Unhide post"
+                                                        </button>
+                                                    })}
+                                                    {show_item_unhide.then(|| on_hide_toggle.map(|cb| view! {
+                                                        <button
+                                                            type="button"
+                                                            class="le-hidden-unhide-btn"
+                                                            on:click=move |ev: ev::MouseEvent| {
+                                                                ev.stop_propagation();
+                                                                cb.run((item_kind, item_id, false));
+                                                            }
+                                                        >
+                                                            {item_unhide_txt}
+                                                        </button>
+                                                    }))}
+                                                </div>
                                             </div>
                                         </div>
                                     </div>

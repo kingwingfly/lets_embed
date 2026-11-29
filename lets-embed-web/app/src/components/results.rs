@@ -1694,15 +1694,7 @@ pub fn Results(
                                 columns
                                     .with(|cs| cs.get(i).map(|c| c.items.clone()).unwrap_or_default())
                             }
-                            key=|placed| {
-                                (
-                                    placed.order,
-                                    match &placed.item {
-                                        Item::Post(p) => (0u8, p.id),
-                                        Item::Image(im) => (1u8, im.id()),
-                                    },
-                                )
-                            }
+                            key=|placed| (placed.order, placed_item_projection_key(&placed.item))
                             let(placed)
                         >
                             {render_item(placed)}
@@ -1720,6 +1712,133 @@ pub fn Results(
             {lightbox_view}
             {viewer_view}
         </div>
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct ProjectedMediaKey {
+    variant: u8,
+    id: i64,
+    policy_rev: u64,
+    can_click_reveal: bool,
+    detail: String,
+}
+
+fn projected_image_key(im: &ProjectedImage) -> ProjectedMediaKey {
+    match im {
+        ProjectedImage::Clear { id, url, .. } => ProjectedMediaKey {
+            variant: 0,
+            id: *id,
+            policy_rev: 0,
+            can_click_reveal: true,
+            detail: url.clone(),
+        },
+        ProjectedImage::Blurred {
+            id,
+            policy_rev,
+            can_click_reveal,
+            preview_url,
+            label,
+            ..
+        } => ProjectedMediaKey {
+            variant: 1,
+            id: *id,
+            policy_rev: *policy_rev,
+            can_click_reveal: *can_click_reveal,
+            detail: format!("{}|{label}", preview_url.as_deref().unwrap_or("")),
+        },
+        ProjectedImage::Placeholder {
+            id,
+            policy_rev,
+            mask,
+            ..
+        } => ProjectedMediaKey {
+            variant: 2,
+            id: *id,
+            policy_rev: *policy_rev,
+            can_click_reveal: false,
+            detail: format!(
+                "{}:{}:{}:{}:{}",
+                mask.policy_id,
+                mask.label,
+                mask.requires_login,
+                mask.requires_age,
+                mask.requires_terms
+            ),
+        },
+    }
+}
+
+fn projected_video_key(vid: &ProjectedVideo) -> ProjectedMediaKey {
+    match vid {
+        ProjectedVideo::Clear { id, url, .. } => ProjectedMediaKey {
+            variant: 0,
+            id: *id,
+            policy_rev: 0,
+            can_click_reveal: true,
+            detail: url.clone(),
+        },
+        ProjectedVideo::Blurred {
+            id,
+            policy_rev,
+            can_click_reveal,
+            preview_url,
+            label,
+            ..
+        } => ProjectedMediaKey {
+            variant: 1,
+            id: *id,
+            policy_rev: *policy_rev,
+            can_click_reveal: *can_click_reveal,
+            detail: format!("{}|{label}", preview_url.as_deref().unwrap_or("")),
+        },
+        ProjectedVideo::Placeholder {
+            id,
+            policy_rev,
+            mask,
+            ..
+        } => ProjectedMediaKey {
+            variant: 2,
+            id: *id,
+            policy_rev: *policy_rev,
+            can_click_reveal: false,
+            detail: format!(
+                "{}:{}:{}:{}:{}",
+                mask.policy_id,
+                mask.label,
+                mask.requires_login,
+                mask.requires_age,
+                mask.requires_terms
+            ),
+        },
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct PlacedItemKey {
+    kind: u8,
+    id: i64,
+    cover_img: Option<ProjectedMediaKey>,
+    cover_vid: Option<ProjectedMediaKey>,
+    title: String,
+}
+
+fn placed_item_projection_key(item: &Item) -> PlacedItemKey {
+    match item {
+        Item::Post(p) => PlacedItemKey {
+            kind: 0,
+            id: p.id,
+            cover_img: p.images.first().map(projected_image_key),
+            cover_vid: p.videos.first().map(projected_video_key),
+            title: p.title.clone(),
+        },
+        Item::Image(im) => PlacedItemKey {
+            kind: 1,
+            id: im.id(),
+            cover_img: Some(projected_image_key(im)),
+            cover_vid: None,
+            title: String::new(),
+        },
     }
 }
 

@@ -1,6 +1,8 @@
 //! Typed HTTP client & DTOs for `user_worker` APIs and `/api/like_previews`.
 #![allow(dead_code)]
 
+use std::collections::VecDeque;
+
 use leptos::prelude::*;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use site_access::{AssuranceLevel, AuthProviderPublicConfig, PolicyRef, PublicSitePolicy};
@@ -10,6 +12,8 @@ use web_sys::{Headers, Request, RequestCredentials, RequestInit, RequestMode, Re
 
 pub const SAFETY_INVALIDATE_STORAGE_KEY: &str = "lets-embed:safety-invalidate";
 pub const HIDDEN_CHANGE_STORAGE_KEY: &str = "lets-embed:hidden-change";
+const HIDDEN_CACHE_NAMESPACE: &str = "lets-embed:hidden:";
+const MAX_SEEN_EVENT_NONCES: usize = 64;
 
 #[derive(Clone, Debug)]
 pub struct ApiErr {
@@ -466,10 +470,14 @@ pub struct MergeAccountSummary {
     pub identities: Vec<IdentityView>,
     pub balance: i64,
     pub paid_balance: i64,
+    #[serde(default)]
+    pub airdrop_balance: i64,
     pub free_balance: i64,
     pub plan: Option<String>,
     pub period_end: u64,
     pub plan_refund_paid: i64,
+    #[serde(default)]
+    pub plan_refund_airdrop: i64,
     pub favorites_count: i64,
     pub payments_count: i64,
     pub total_views: i64,
@@ -478,7 +486,11 @@ pub struct MergeAccountSummary {
 #[derive(Clone, Debug, Deserialize)]
 pub struct MergeTransferPreview {
     pub paid_balance_moved: i64,
+    #[serde(default)]
+    pub airdrop_balance_moved: i64,
     pub plan_refund_moved: i64,
+    #[serde(default)]
+    pub plan_refund_airdrop_moved: i64,
     pub total_credits_added: i64,
     pub free_credits_forfeited: i64,
     pub resulting_balance: i64,
@@ -513,7 +525,11 @@ pub struct ConfirmMergeResp {
     pub preserved_user_id: String,
     pub abandoned_user_id: String,
     pub paid_balance_moved: i64,
+    #[serde(default)]
+    pub airdrop_balance_moved: i64,
     pub plan_refund_moved: i64,
+    #[serde(default)]
+    pub plan_refund_airdrop_moved: i64,
     pub total_credits_added: i64,
     pub free_credits_forfeited: i64,
     pub new_balance: i64,
@@ -579,7 +595,7 @@ pub struct HiddenRow {
 pub struct HiddenListResp {
     pub items: Vec<HiddenRow>,
     #[serde(default)]
-    pub next_cursor: Option<i64>,
+    pub next_cursor: Option<String>,
     #[serde(default)]
     pub total: i64,
 }
@@ -901,14 +917,162 @@ pub fn use_safety_invalidation_listener(on_invalidate: impl Fn(String) + Clone +
     }
 }
 
+/// Scroll the browser viewport smoothly/immediately back to top-left `(0, 0)`.
+pub fn scroll_to_top() {
+    if let Some(win) = web_sys::window() {
+        win.scroll_to_with_x_and_y(0.0, 0.0);
+    }
+}
+
+/// Purge ALL `lets-embed:hidden:*` caches from `sessionStorage` and clear the
+/// cross-tab sync ping key from `localStorage` (must run on logout / revoke-all).
+pub fn purge_hidden_session_caches() {
+    if let Some(storage) = web_sys::window().and_then(|w| w.session_storage().ok().flatten())
+        && let Ok(len) = storage.length()
+    {
+        let mut to_remove = Vec::new();
+        for i in 0..len {
+            if let Ok(Some(k)) = storage.key(i)
+                && k.starts_with(HIDDEN_CACHE_NAMESPACE)
+            {
+                to_remove.push(k);
+            }
+        }
+        for k in to_remove {
+            let _ = storage.remove_item(&k);
+        }
+    }
+    if let Some(storage) = web_sys::window().and_then(|w| w.local_storage().ok().flatten()) {
+        let _ = storage.remove_item(HIDDEN_CHANGE_STORAGE_KEY);
+    }
+}
+
+pub(crate) fn parse_target_id_str(raw: &str) -> Option<i64> {
+    raw.trim().parse::<i64>().ok().filter(|&id| id > 0)
+}
+
+fn parse_js_target_id(val: &JsValue) -> Option<i64> {
+    if let Some(s) = val.as_string() {
+        return parse_target_id_str(&s);
+    }
+    val.as_f64()
+        .filter(|n| n.is_finite() && *n > 0.0)
+        .map(|n| n as i64)
+}
+
+fn random_hex_token() -> String {
+    #[cfg(target_arch = "wasm32")]
+    {
+        let mut bytes = [0u8; 16];
+        let mut filled = false;
+        if let Some(win) = web_sys::window()
+            && let Ok(crypto) = js_sys::Reflect::get(win.as_ref(), &JsValue::from_str("crypto"))
+            && !crypto.is_undefined()
+            && !crypto.is_null()
+            && let Ok(fn_val) =
+                js_sys::Reflect::get(&crypto, &JsValue::from_str("getRandomValues"))
+            && let Ok(func) = fn_val.dyn_into::<js_sys::Function>()
+        {
+            let arr = js_sys::Uint8Array::new_with_length(16);
+            if func.call1(&crypto, &arr).is_ok() {
+                arr.copy_to(&mut bytes);
+                filled = true;
+            }
+        }
+        if !filled {
+            for b in &mut bytes {
+                *b = (js_sys::Math::random() * 256.0) as u8;
+            }
+        }
+        let mut out = String::with_capacity(32);
+        for b in bytes {
+            use std::fmt::Write;
+            let _ = write!(&mut out, "{b:02x}");
+        }
+        out
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static COUNTER: AtomicU64 = AtomicU64::new(1);
+        let n = COUNTER.fetch_add(1, Ordering::Relaxed);
+        format!("host-{n:016x}")
+    }
+}
+
+fn local_tab_sender_id() -> String {
+    thread_local! {
+        static SENDER_ID: std::cell::OnceCell<String> = const { std::cell::OnceCell::new() };
+    }
+    SENDER_ID.with(|cell| cell.get_or_init(random_hex_token).clone())
+}
+
+fn next_event_nonce() -> String {
+    thread_local! {
+        static NONCE_SEQ: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    }
+    let seq = NONCE_SEQ.with(|c| {
+        let next = c.get().wrapping_add(1);
+        c.set(next);
+        next
+    });
+    format!("{}:{seq}:{}", local_tab_sender_id(), random_hex_token())
+}
+
+fn record_and_check_new_nonce(nonce: &str) -> bool {
+    if nonce.trim().is_empty() {
+        return true;
+    }
+    thread_local! {
+        static SEEN: std::cell::RefCell<VecDeque<String>> = const { std::cell::RefCell::new(VecDeque::new()) };
+    }
+    SEEN.with(|cell| {
+        let mut q = cell.borrow_mut();
+        if q.iter().any(|existing| existing == nonce) {
+            return false;
+        }
+        if q.len() >= MAX_SEEN_EVENT_NONCES {
+            q.pop_front();
+        }
+        q.push_back(nonce.to_string());
+        true
+    })
+}
+
+/// Cross-tab hidden/blurred update delivered via `BroadcastChannel` (exact item deltas)
+/// or `localStorage` fallback ping (no raw hidden IDs stored on disk).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum HiddenSyncEvent {
+    Items {
+        user_id: Option<String>,
+        items: Vec<(String, i64, bool)>,
+    },
+    Ping {
+        user_id: Option<String>,
+    },
+}
+
+impl HiddenSyncEvent {
+    pub fn user_id(&self) -> Option<&str> {
+        match self {
+            Self::Items { user_id, .. } | Self::Ping { user_id } => user_id.as_deref(),
+        }
+    }
+}
+
 /// Broadcast per-user hidden/blurred item mutations across open tabs via
-/// `BroadcastChannel("lets_embed_safety")` (`type: "hidden_change"`) and
-/// `localStorage["lets-embed:hidden-change"]` fallback.
-pub fn broadcast_hidden_change(items: &[(&str, i64, bool)]) {
+/// `BroadcastChannel("lets_embed_safety")` (`type: "hidden_change"`, with string `target_id`s
+/// and per-tab `sender`/`nonce`/`user_id`) plus a minimal `localStorage` sync ping
+/// (`{ sender, nonce, ts, user_id }`, storing zero raw hidden IDs).
+pub fn broadcast_hidden_change(user_id: Option<&str>, items: &[(&str, i64, bool)]) {
     if items.is_empty() {
         return;
     }
     let ts = js_sys::Date::now();
+    let sender = local_tab_sender_id();
+    let nonce = next_event_nonce();
+    let _ = record_and_check_new_nonce(&nonce);
+
     if let Ok(ch) =
         web_sys::BroadcastChannel::new(lets_embed_ui::browser::SAFETY_CHANNEL_NAME)
     {
@@ -918,8 +1082,26 @@ pub fn broadcast_hidden_change(items: &[(&str, i64, bool)]) {
             &JsValue::from_str("type"),
             &JsValue::from_str("hidden_change"),
         );
+        let _ = js_sys::Reflect::set(
+            &payload,
+            &JsValue::from_str("sender"),
+            &JsValue::from_str(&sender),
+        );
+        let _ = js_sys::Reflect::set(
+            &payload,
+            &JsValue::from_str("nonce"),
+            &JsValue::from_str(&nonce),
+        );
+        if let Some(uid) = user_id {
+            let _ = js_sys::Reflect::set(
+                &payload,
+                &JsValue::from_str("user_id"),
+                &JsValue::from_str(uid),
+            );
+        }
         let arr = js_sys::Array::new();
         for &(kind, target_id, hidden) in items {
+            let id_str = target_id.to_string();
             let entry = js_sys::Object::new();
             let _ = js_sys::Reflect::set(
                 &entry,
@@ -929,7 +1111,7 @@ pub fn broadcast_hidden_change(items: &[(&str, i64, bool)]) {
             let _ = js_sys::Reflect::set(
                 &entry,
                 &JsValue::from_str("target_id"),
-                &JsValue::from_f64(target_id as f64),
+                &JsValue::from_str(&id_str),
             );
             let _ = js_sys::Reflect::set(
                 &entry,
@@ -941,6 +1123,7 @@ pub fn broadcast_hidden_change(items: &[(&str, i64, bool)]) {
         let _ = js_sys::Reflect::set(&payload, &JsValue::from_str("items"), &arr);
         if items.len() == 1 {
             let (kind, target_id, hidden) = items[0];
+            let id_str = target_id.to_string();
             let _ = js_sys::Reflect::set(
                 &payload,
                 &JsValue::from_str("kind"),
@@ -949,7 +1132,7 @@ pub fn broadcast_hidden_change(items: &[(&str, i64, bool)]) {
             let _ = js_sys::Reflect::set(
                 &payload,
                 &JsValue::from_str("target_id"),
-                &JsValue::from_f64(target_id as f64),
+                &JsValue::from_str(&id_str),
             );
             let _ = js_sys::Reflect::set(
                 &payload,
@@ -966,14 +1149,13 @@ pub fn broadcast_hidden_change(items: &[(&str, i64, bool)]) {
         ch.close();
     }
 
+    // Store ONLY a minimal sync ping (no raw hidden item IDs) in `localStorage`.
     if let Some(storage) = web_sys::window().and_then(|w| w.local_storage().ok().flatten()) {
         let encoded = serde_json::json!({
+            "sender": sender,
+            "nonce": nonce,
             "ts": ts,
-            "items": items.iter().map(|&(k, id, h)| serde_json::json!({
-                "kind": k,
-                "target_id": id,
-                "hidden": h,
-            })).collect::<Vec<_>>(),
+            "user_id": user_id,
         })
         .to_string();
         let _ = storage.set_item(HIDDEN_CHANGE_STORAGE_KEY, &encoded);
@@ -982,11 +1164,15 @@ pub fn broadcast_hidden_change(items: &[(&str, i64, bool)]) {
 
 /// Subscribe to cross-tab `"hidden_change"` events on
 /// `BroadcastChannel("lets_embed_safety")` + `localStorage["lets-embed:hidden-change"]`.
-pub fn use_hidden_change_listener(on_change: impl Fn(Vec<(String, i64, bool)>) + Clone + 'static) {
+/// Automatically ignores self-originated events and deduplicates channel+storage delivery.
+pub fn use_hidden_change_listener(on_change: impl Fn(HiddenSyncEvent) + Clone + 'static) {
+    let my_sender = local_tab_sender_id();
+
     if let Ok(ch) =
         web_sys::BroadcastChannel::new(lets_embed_ui::browser::SAFETY_CHANNEL_NAME)
     {
         let on_bc = on_change.clone();
+        let my_sender_bc = my_sender.clone();
         let cb = Closure::<dyn Fn(web_sys::MessageEvent)>::new(move |ev: web_sys::MessageEvent| {
             let data = ev.data();
             if !data.is_object() {
@@ -999,6 +1185,25 @@ pub fn use_hidden_change_listener(on_change: impl Fn(Vec<(String, i64, bool)>) +
             if msg_type != "hidden_change" {
                 return;
             }
+            let sender = js_sys::Reflect::get(&data, &JsValue::from_str("sender"))
+                .ok()
+                .and_then(|v| v.as_string());
+            if sender.as_deref() == Some(my_sender_bc.as_str()) {
+                return;
+            }
+            let nonce = js_sys::Reflect::get(&data, &JsValue::from_str("nonce"))
+                .ok()
+                .and_then(|v| v.as_string());
+            if let Some(ref n) = nonce
+                && !record_and_check_new_nonce(n)
+            {
+                return;
+            }
+            let user_id = js_sys::Reflect::get(&data, &JsValue::from_str("user_id"))
+                .ok()
+                .and_then(|v| v.as_string())
+                .filter(|s| !s.trim().is_empty());
+
             let mut parsed = Vec::new();
             if let Ok(arr_val) = js_sys::Reflect::get(&data, &JsValue::from_str("items"))
                 && js_sys::Array::is_array(&arr_val)
@@ -1013,8 +1218,7 @@ pub fn use_hidden_change_listener(on_change: impl Fn(Vec<(String, i64, bool)>) +
                         && let Some(id) =
                             js_sys::Reflect::get(&entry, &JsValue::from_str("target_id"))
                                 .ok()
-                                .and_then(|v| v.as_f64())
-                                .map(|n| n as i64)
+                                .and_then(|v| parse_js_target_id(&v))
                         && let Some(h) = js_sys::Reflect::get(&entry, &JsValue::from_str("hidden"))
                             .ok()
                             .and_then(|v| v.as_bool())
@@ -1028,8 +1232,7 @@ pub fn use_hidden_change_listener(on_change: impl Fn(Vec<(String, i64, bool)>) +
                 && matches!(k.as_str(), "post" | "image" | "video")
                 && let Some(id) = js_sys::Reflect::get(&data, &JsValue::from_str("target_id"))
                     .ok()
-                    .and_then(|v| v.as_f64())
-                    .map(|n| n as i64)
+                    .and_then(|v| parse_js_target_id(&v))
                 && let Some(h) = js_sys::Reflect::get(&data, &JsValue::from_str("hidden"))
                     .ok()
                     .and_then(|v| v.as_bool())
@@ -1037,7 +1240,10 @@ pub fn use_hidden_change_listener(on_change: impl Fn(Vec<(String, i64, bool)>) +
                 parsed.push((k, id, h));
             }
             if !parsed.is_empty() {
-                on_bc(parsed);
+                on_bc(HiddenSyncEvent::Items {
+                    user_id,
+                    items: parsed,
+                });
             }
         });
         ch.set_onmessage(Some(cb.as_ref().unchecked_ref()));
@@ -1054,21 +1260,23 @@ pub fn use_hidden_change_listener(on_change: impl Fn(Vec<(String, i64, bool)>) +
             if ev.key().as_deref() == Some(HIDDEN_CHANGE_STORAGE_KEY)
                 && let Some(raw) = ev.new_value()
                 && let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw)
-                && let Some(arr) = val.get("items").and_then(|v| v.as_array())
             {
-                let mut parsed = Vec::new();
-                for item in arr {
-                    if let Some(k) = item.get("kind").and_then(|v| v.as_str())
-                        && matches!(k, "post" | "image" | "video")
-                        && let Some(id) = item.get("target_id").and_then(|v| v.as_i64())
-                        && let Some(h) = item.get("hidden").and_then(|v| v.as_bool())
-                    {
-                        parsed.push((k.to_string(), id, h));
-                    }
+                let sender = val.get("sender").and_then(|v| v.as_str());
+                if sender == Some(my_sender.as_str()) {
+                    return;
                 }
-                if !parsed.is_empty() {
-                    on_st(parsed);
+                let nonce = val.get("nonce").and_then(|v| v.as_str());
+                if let Some(n) = nonce
+                    && !record_and_check_new_nonce(n)
+                {
+                    return;
                 }
+                let user_id = val
+                    .get("user_id")
+                    .and_then(|v| v.as_str())
+                    .filter(|s| !s.trim().is_empty())
+                    .map(ToOwned::to_owned);
+                on_st(HiddenSyncEvent::Ping { user_id });
             }
         });
         let _ = win.add_event_listener_with_callback("storage", cb.as_ref().unchecked_ref());
@@ -1078,5 +1286,46 @@ pub fn use_hidden_change_listener(on_change: impl Fn(Vec<(String, i64, bool)>) +
                 .remove_event_listener_with_callback("storage", cb.as_ref().unchecked_ref());
             drop(cb);
         }))));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn wire_contracts_deserialize_string_cursor_and_airdrop_merge_fields() {
+        let hidden: HiddenListResp = serde_json::from_str(
+            r#"{"items":[],"next_cursor":"1700000000:post:42","total":12}"#,
+        )
+        .expect("HiddenListResp parses string cursor");
+        assert_eq!(hidden.next_cursor.as_deref(), Some("1700000000:post:42"));
+        assert_eq!(hidden.total, 12);
+
+        let preview: MergeTransferPreview = serde_json::from_str(
+            r#"{"paid_balance_moved":1000,"airdrop_balance_moved":500,"plan_refund_moved":200,"plan_refund_airdrop_moved":50,"total_credits_added":1750,"free_credits_forfeited":100,"resulting_balance":2750}"#,
+        )
+        .expect("MergeTransferPreview parses airdrop fields");
+        assert_eq!(preview.airdrop_balance_moved, 500);
+        assert_eq!(preview.plan_refund_airdrop_moved, 50);
+
+        let confirmed: ConfirmMergeResp = serde_json::from_str(
+            r#"{"merge_id":"m1","preserved_user_id":"u1","abandoned_user_id":"u2","paid_balance_moved":1000,"airdrop_balance_moved":500,"plan_refund_moved":200,"plan_refund_airdrop_moved":50,"total_credits_added":1750,"free_credits_forfeited":100,"new_balance":2750,"favorites_count":5,"identities_count":2}"#,
+        )
+        .expect("ConfirmMergeResp parses airdrop fields");
+        assert_eq!(confirmed.airdrop_balance_moved, 500);
+        assert_eq!(confirmed.plan_refund_airdrop_moved, 50);
+    }
+
+    #[test]
+    fn target_id_string_parsing_and_nonce_dedupe_work_for_large_i64() {
+        let large_id = 9_007_199_254_740_997_i64;
+        assert_eq!(parse_target_id_str(&large_id.to_string()), Some(large_id));
+        assert_eq!(parse_target_id_str(&i64::MAX.to_string()), Some(i64::MAX));
+        assert_eq!(parse_target_id_str("0"), None);
+
+        let nonce = next_event_nonce();
+        assert!(record_and_check_new_nonce(&nonce));
+        assert!(!record_and_check_new_nonce(&nonce));
     }
 }

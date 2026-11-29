@@ -314,6 +314,12 @@ body {
   word-break: break-all;
 }
 
+.adm-num {
+  white-space: nowrap;
+  word-break: normal;
+  font-variant-numeric: tabular-nums;
+}
+
 .adm-pill {
   display: inline-flex;
   align-items: center;

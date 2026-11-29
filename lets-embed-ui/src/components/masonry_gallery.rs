@@ -21,16 +21,19 @@ pub fn MediaTile(
     #[prop(optional)] panic_epoch: Option<Signal<u64>>,
     #[prop(default = false)] is_selected: bool,
     #[prop(default = false)] compact: bool,
+    #[prop(default = false)] parent_post_hidden: bool,
     #[prop(optional)] intrinsic_size: Option<Signal<(u32, u32)>>,
     #[prop(optional)] on_open: Option<Callback<GalleryCard>>,
     #[prop(optional)] on_unlock_click: Option<Callback<GalleryMask>>,
     #[prop(optional)] on_like_toggle: Option<Callback<(LikeTargetKind, i64, bool)>>,
     #[prop(optional)] on_hide_toggle: Option<Callback<(LikeTargetKind, i64, bool)>>,
+    #[prop(optional)] on_unhide_post: Option<Callback<()>>,
     #[prop(optional)] on_details_click: Option<Callback<(GalleryCard, String)>>,
     #[prop(optional)] on_report_click: Option<Callback<(ReportTargetKind, i64)>>,
 ) -> impl IntoView {
     let is_post = card.kind == GalleryCardKind::Post;
-    let visibility = resolve_effective_visibility(&card.media, card.hidden);
+    let inherited_post_hidden = parent_post_hidden && !is_post;
+    let visibility = resolve_effective_visibility(&card.media, card.hidden || inherited_post_hidden);
     let is_locked = visibility == EffectiveMediaVisibility::PolicyLocked;
     let is_user_hidden = visibility == EffectiveMediaVisibility::UserHidden;
     let is_clear = card.media.is_clear();
@@ -136,8 +139,22 @@ pub fn MediaTile(
                 alt
             };
             if is_user_hidden {
-                let unhide_label = if is_post { "Unhide post" } else { "Unhide" };
-                let hidden_badge = if is_post { "Post hidden" } else { "Hidden" };
+                let item_unhide_label = match like_kind {
+                    LikeTargetKind::Post => "Unhide post",
+                    LikeTargetKind::Video => "Unhide video",
+                    LikeTargetKind::Image => "Unhide image",
+                };
+                let hidden_badge = if is_post {
+                    "Post hidden"
+                } else if inherited_post_hidden && card.hidden {
+                    "Post & item hidden"
+                } else if inherited_post_hidden {
+                    "Post hidden"
+                } else {
+                    "Hidden"
+                };
+                let show_post_unhide = inherited_post_hidden && on_unhide_post.is_some();
+                let show_item_unhide = (is_post || card.hidden) && on_hide_toggle.is_some();
                 view! {
                     <div
                         class="le-hidden-cover"
@@ -164,21 +181,38 @@ pub fn MediaTile(
                         <div class="le-hidden-scrim" aria-hidden="true" />
                         <div class="le-hidden-overlay">
                             <span class="le-hidden-badge">{hidden_badge}</span>
-                            {on_hide_toggle.map(|cb| view! {
-                                <button
-                                    type="button"
-                                    class="le-hidden-unhide-btn"
-                                    title="Cancel blur and unhide this item"
-                                    aria-label=format!("Cancel blur and unhide {} #{target_id}", like_kind.as_str())
-                                    on:click=move |ev: ev::MouseEvent| {
-                                        ev.stop_propagation();
-                                        ev.prevent_default();
-                                        cb.run((like_kind, target_id, false));
-                                    }
-                                >
-                                    {unhide_label}
-                                </button>
-                            })}
+                            <div class="le-hidden-actions">
+                                {show_post_unhide.then(|| on_unhide_post.map(|cb| view! {
+                                    <button
+                                        type="button"
+                                        class="le-hidden-unhide-btn"
+                                        title="Unhide the parent post"
+                                        aria-label="Unhide post"
+                                        on:click=move |ev: ev::MouseEvent| {
+                                            ev.stop_propagation();
+                                            ev.prevent_default();
+                                            cb.run(());
+                                        }
+                                    >
+                                        "Unhide post"
+                                    </button>
+                                }))}
+                                {show_item_unhide.then(|| on_hide_toggle.map(|cb| view! {
+                                    <button
+                                        type="button"
+                                        class="le-hidden-unhide-btn"
+                                        title="Cancel blur and unhide this item"
+                                        aria-label=format!("Cancel blur and unhide {} #{target_id}", like_kind.as_str())
+                                        on:click=move |ev: ev::MouseEvent| {
+                                            ev.stop_propagation();
+                                            ev.prevent_default();
+                                            cb.run((like_kind, target_id, false));
+                                        }
+                                    >
+                                        {item_unhide_label}
+                                    </button>
+                                }))}
+                            </div>
                         </div>
                     </div>
                 }
@@ -348,10 +382,13 @@ pub fn MediaTile(
                             } else {
                                 "le-hide-btn le-hide-btn--card"
                             };
-                            let tip = if card.hidden {
-                                "Cancel blur / unhide this item"
-                            } else {
-                                "Hide / blur this item"
+                            let tip = match (card.hidden, like_kind) {
+                                (true, LikeTargetKind::Post) => "Unhide this post",
+                                (true, LikeTargetKind::Video) => "Unhide this video",
+                                (true, LikeTargetKind::Image) => "Unhide this image",
+                                (false, LikeTargetKind::Post) => "Hide / blur this post",
+                                (false, LikeTargetKind::Video) => "Hide / blur this video",
+                                (false, LikeTargetKind::Image) => "Hide / blur this image",
                             };
                             view! {
                                 <button
@@ -457,10 +494,12 @@ pub fn MasonryGallery(
     #[prop(default = false)] embedded: bool,
     #[prop(optional)] selected_id: Option<Signal<Option<i64>>>,
     #[prop(optional, into)] empty_message: Option<String>,
+    #[prop(optional)] parent_post_hidden: Option<Signal<bool>>,
     #[prop(optional)] on_open: Option<Callback<GalleryCard>>,
     #[prop(optional)] on_unlock_click: Option<Callback<GalleryMask>>,
     #[prop(optional)] on_like_toggle: Option<Callback<(LikeTargetKind, i64, bool)>>,
     #[prop(optional)] on_hide_toggle: Option<Callback<(LikeTargetKind, i64, bool)>>,
+    #[prop(optional)] on_unhide_post: Option<Callback<()>>,
     #[prop(optional)] on_details_click: Option<Callback<(GalleryCard, String)>>,
     #[prop(optional)] on_report_click: Option<Callback<(ReportTargetKind, i64)>>,
 ) -> impl IntoView {
@@ -502,7 +541,7 @@ pub fn MasonryGallery(
         "gallery-wrap le-gallery-wrap"
     };
 
-    let render_tile_with_opts = move |card: GalleryCard, is_compact: bool| {
+    let render_tile_with_opts = move |card: GalleryCard, is_compact: bool, ph: bool| {
         let (w, h) = card.dimensions();
         let card_id = card.id;
         let is_sel = selected_id.is_some_and(|s| s.get_untracked() == Some(card_id));
@@ -522,11 +561,13 @@ pub fn MasonryGallery(
             panic_epoch,
             is_selected: is_sel,
             compact: is_compact,
+            parent_post_hidden: ph,
             intrinsic_size: Some(intrinsic),
             on_open,
             on_unlock_click,
             on_like_toggle,
             on_hide_toggle,
+            on_unhide_post,
             on_details_click,
             on_report_click,
         })
@@ -565,12 +606,13 @@ pub fn MasonryGallery(
                             <For
                                 each=move || {
                                     let ep = render_epoch.get();
-                                    cards.get().into_iter().map(move |c| (c, ep))
+                                    let ph = parent_post_hidden.is_some_and(|s| s.get());
+                                    cards.get().into_iter().map(move |c| (c, ep, ph))
                                 }
-                                key=|(c, ep)| (c.clone(), *ep)
-                                let((card, _))
+                                key=|(c, ep, ph)| (c.clone(), *ep, *ph)
+                                let((card, _, ph))
                             >
-                                {render_tile_with_opts(card, is_compact)}
+                                {render_tile_with_opts(card, is_compact, ph)}
                             </For>
                         </div>
                     }
@@ -591,19 +633,20 @@ pub fn MasonryGallery(
                                     <For
                                         each=move || {
                                             let ep = render_epoch.get();
+                                            let ph = parent_post_hidden.is_some_and(|s| s.get());
                                             balanced_cols.with(|all| {
                                                 all.get(col_idx)
                                                     .cloned()
                                                     .unwrap_or_default()
                                                     .into_iter()
-                                                    .map(move |placed| (placed, ep))
+                                                    .map(move |placed| (placed, ep, ph))
                                                     .collect::<Vec<_>>()
                                             })
                                         }
-                                        key=|(placed, ep)| (placed.item.clone(), *ep)
-                                        let((placed, _))
+                                        key=|(placed, ep, ph)| (placed.item.clone(), *ep, *ph)
+                                        let((placed, _, ph))
                                     >
-                                        {render_tile_with_opts(placed.item, is_compact)}
+                                        {render_tile_with_opts(placed.item, is_compact, ph)}
                                     </For>
                                 </div>
                             </For>

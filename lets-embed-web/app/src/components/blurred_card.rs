@@ -128,6 +128,11 @@ pub fn BlurredMediaCard(
 
     let revealed_url: RwSignal<Option<String>> = RwSignal::new(None);
     let revealing = RwSignal::new(false);
+    let reveal_gen = RwSignal::new(0u64);
+    let kind_str = match kind {
+        MediaKind::Image => "image",
+        MediaKind::Video => "video",
+    };
 
     if let Some(s) = safety {
         let last_epoch = StoredValue::new(s.invalidation_epoch.get_untracked());
@@ -135,22 +140,22 @@ pub fn BlurredMediaCard(
             let cur = s.invalidation_epoch.get();
             if cur != last_epoch.get_value() {
                 last_epoch.set_value(cur);
-                revealed_url.set(None);
-                revealing.set(false);
+                let _ = reveal_gen.try_update(|g| *g = g.wrapping_add(1));
+                let _ = revealed_url.try_set(None);
+                let _ = revealing.try_set(false);
             }
         });
     }
 
-    // If a user marks an already click-revealed Policy v3 Blurred item as hidden,
-    // immediately collapse back to the Policy v3 blurred state. Unhiding NEVER reveals it.
+    // If a user marks an already click-revealed (or currently revealing) Policy v3 Blurred
+    // item as hidden, immediately invalidate & collapse back to the Policy v3 blurred state.
+    // Unhiding NEVER reveals it.
     if let Some(hs) = hide_store {
-        let kind_str = match kind {
-            MediaKind::Image => "image",
-            MediaKind::Video => "video",
-        };
         Effect::new(move |_| {
             if hs.is_hidden(kind_str, asset_id) {
-                revealed_url.set(None);
+                let _ = reveal_gen.try_update(|g| *g = g.wrapping_add(1));
+                let _ = revealed_url.try_set(None);
+                let _ = revealing.try_set(false);
             }
         });
     }
@@ -182,19 +187,32 @@ pub fn BlurredMediaCard(
 
     let on_reveal_click = move |ev: ev::MouseEvent| {
         ev.stop_propagation();
-        if !can_click_reveal || revealing.get_untracked() {
+        if !can_click_reveal || revealing.try_get_untracked().unwrap_or(true) {
             return;
         }
-        revealing.set(true);
+        let my_gen = reveal_gen
+            .try_get_untracked()
+            .unwrap_or(0)
+            .wrapping_add(1);
+        let _ = reveal_gen.try_set(my_gen);
+        let init_safety_epoch = safety.and_then(|s| s.invalidation_epoch.try_get_untracked());
+        let _ = revealing.try_set(true);
         let req = RevealRequest {
             kind,
             asset_id,
             policy_rev,
         };
         spawn_local(async move {
-            match request_click_reveal(&req).await {
+            let res = request_click_reveal(&req).await;
+            let still_valid = reveal_gen.try_get_untracked() == Some(my_gen)
+                && safety.and_then(|s| s.invalidation_epoch.try_get_untracked())
+                    == init_safety_epoch
+                && !hide_store.is_some_and(|hs| hs.is_hidden_untracked(kind_str, asset_id));
+            match res {
                 Ok(resp) => {
-                    let _ = revealed_url.try_set(Some(resp.clear_url));
+                    if still_valid {
+                        let _ = revealed_url.try_set(Some(resp.clear_url));
+                    }
                 }
                 Err(RevealFetchError::PolicyStale(msg)) => {
                     toast.warning("Safety policy updated", Some(msg));
@@ -203,10 +221,14 @@ pub fn BlurredMediaCard(
                     }
                 }
                 Err(RevealFetchError::Message(msg)) => {
-                    toast.error("Unable to reveal media", Some(msg));
+                    if still_valid {
+                        toast.error("Unable to reveal media", Some(msg));
+                    }
                 }
             }
-            let _ = revealing.try_set(false);
+            if reveal_gen.try_get_untracked() == Some(my_gen) {
+                let _ = revealing.try_set(false);
+            }
         });
     };
 
@@ -274,7 +296,8 @@ pub fn BlurredMediaCard(
                                                transition-colors cursor-pointer"
                                         on:click=move |ev: ev::MouseEvent| {
                                             ev.stop_propagation();
-                                            revealed_url.set(None);
+                                            let _ = reveal_gen.try_update(|g| *g = g.wrapping_add(1));
+                                            let _ = revealed_url.try_set(None);
                                         }
                                     >
                                         "Hide"
@@ -303,7 +326,8 @@ pub fn BlurredMediaCard(
                                            transition-colors cursor-pointer"
                                     on:click=move |ev: ev::MouseEvent| {
                                         ev.stop_propagation();
-                                        revealed_url.set(None);
+                                        let _ = reveal_gen.try_update(|g| *g = g.wrapping_add(1));
+                                        let _ = revealed_url.try_set(None);
                                     }
                                 >
                                     "Hide"
