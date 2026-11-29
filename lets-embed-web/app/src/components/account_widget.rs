@@ -1,4 +1,4 @@
-use crate::components::LikeStore;
+use crate::components::{HideStore, LikeStore};
 use crate::types::SafetyUiState;
 #[cfg(feature = "hydrate")]
 use leptos::ev;
@@ -13,6 +13,8 @@ use site_access::AgeVerificationPolicy;
 /// Only the fields the header widget and account menu render are kept.
 #[derive(Clone, Debug, PartialEq)]
 struct Account {
+    /// Canonical `users_v2.id` (used to scope `HideStore` sessionStorage cache per user).
+    user_id: Option<String>,
     /// Authenticated wallet principal or fallback account identifier.
     address: Option<String>,
     /// Optional human-friendly display name (OAuth / Telegram / profile).
@@ -137,6 +139,7 @@ fn json_non_empty_str(json: &serde_json::Value, key: &str) -> Option<String> {
 #[cfg_attr(not(any(feature = "hydrate", test)), allow(dead_code))]
 fn parse_account_json(text: &str) -> Result<Account, String> {
     let json: serde_json::Value = serde_json::from_str(text).map_err(|e| e.to_string())?;
+    let user_id = json_non_empty_str(&json, "user_id");
     let address = json_non_empty_str(&json, "address");
     let display_name = json_non_empty_str(&json, "display_name");
     let email = json_non_empty_str(&json, "email");
@@ -157,6 +160,7 @@ fn parse_account_json(text: &str) -> Result<Account, String> {
     let searches_remaining = json.get("searches_remaining").and_then(|v| v.as_i64());
 
     Ok(Account {
+        user_id,
         address,
         display_name,
         email,
@@ -442,6 +446,7 @@ pub fn AccountWidget() -> impl IntoView {
     let root_ref: NodeRef<html::Div> = NodeRef::new();
     let trigger_ref: NodeRef<html::Button> = NodeRef::new();
     let like_store = use_context::<LikeStore>();
+    let hide_store = use_context::<HideStore>();
     let safety = use_context::<SafetyUiState>();
     let toast = use_toast_store();
     let last_refresh: StoredValue<f64> = StoredValue::new(0.0);
@@ -463,6 +468,14 @@ pub fn AccountWidget() -> impl IntoView {
             if let Some(store) = like_store {
                 match &next {
                     AccountState::Loaded(acc) => store.sync_principal(acc.address.clone()),
+                    AccountState::SignedOut => store.sync_principal(None),
+                }
+            }
+            if let Some(store) = hide_store {
+                match &next {
+                    AccountState::Loaded(acc) => {
+                        store.sync_principal(acc.user_id.clone().or_else(|| acc.address.clone()));
+                    }
                     AccountState::SignedOut => store.sync_principal(None),
                 }
             }
@@ -523,6 +536,9 @@ pub fn AccountWidget() -> impl IntoView {
             match call_logout_api().await {
                 Ok(()) => {
                     if let Some(store) = like_store {
+                        store.sync_principal(None);
+                    }
+                    if let Some(store) = hide_store {
                         store.sync_principal(None);
                     }
                     #[cfg(feature = "hydrate")]
@@ -864,6 +880,25 @@ pub fn AccountWidget() -> impl IntoView {
                                 </a>
 
                                 <a
+                                    href="/user/account#hidden"
+                                    rel="external"
+                                    on:click=move |_| open.set(false)
+                                    class="web-account-action web-account-action--hidden group flex items-center gap-2.5 px-2.5 py-2 rounded-xl
+                                        text-[13px] font-medium text-slate-700 hover:bg-sky-50/90 hover:text-sky-900 transition-colors"
+                                >
+                                    <span class="w-7 h-7 rounded-lg bg-slate-100 text-slate-600 group-hover:bg-amber-100/90 group-hover:text-amber-700
+                                        flex items-center justify-center shrink-0 transition-colors">
+                                        <svg class="w-4 h-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" aria-hidden="true">
+                                            <path stroke-linecap="round" stroke-linejoin="round" d="M17.94 17.94A10.07 10.07 0 0112 20c-7 0-11-8-11-8a18.45 18.45 0 015.06-5.94M9.9 4.24A9.12 9.12 0 0112 4c7 0 11 8 11 8a18.5 18.5 0 01-2.16 3.19m-6.72-1.07a3 3 0 11-4.24-4.24M1 1l22 22" />
+                                        </svg>
+                                    </span>
+                                    <span class="flex-1 truncate">"Hidden / Blurred items"</span>
+                                    <svg class="w-3.5 h-3.5 text-slate-300 group-hover:text-sky-500 group-hover:translate-x-0.5 transition-all shrink-0" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" aria-hidden="true">
+                                        <path stroke-linecap="round" stroke-linejoin="round" d="M9 5l7 7-7 7" />
+                                    </svg>
+                                </a>
+
+                                <a
                                     href="/user/account#device-login"
                                     rel="external"
                                     on:click=move |_| open.set(false)
@@ -1143,6 +1178,7 @@ mod tests {
     #[test]
     fn resolves_friendly_identity_and_compacts_wallets() {
         let eth_only = Account {
+            user_id: None,
             address: Some("0x71C7656EC7ab88b098defB751B7401B5f6d8976F".into()),
             display_name: None,
             email: None,
@@ -1160,6 +1196,7 @@ mod tests {
         assert!(id.is_mono_primary);
 
         let named = Account {
+            user_id: Some("usr_1".into()),
             address: Some("0x71C7656EC7ab88b098defB751B7401B5f6d8976F".into()),
             display_name: Some("kira".into()),
             email: Some("kira@example.com".into()),

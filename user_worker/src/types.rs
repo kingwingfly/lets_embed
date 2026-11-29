@@ -280,6 +280,61 @@ pub struct LikesResp {
     pub next_cursor: Option<i64>,
 }
 
+#[derive(Debug, Deserialize)]
+pub struct HideReq {
+    /// "post" | "image" | "video"
+    pub kind: String,
+    pub target_id: i64,
+    #[serde(default)]
+    pub reason: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct UnhideReq {
+    /// "post" | "image" | "video"
+    pub kind: String,
+    pub target_id: i64,
+}
+
+#[derive(Debug, Serialize)]
+pub struct HiddenResp {
+    pub hidden: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HiddenRow {
+    pub kind: String,
+    pub target_id: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    pub created_at: i64,
+}
+
+#[derive(Debug, Serialize)]
+pub struct HiddenListResp {
+    pub items: Vec<HiddenRow>,
+    /// Pass back as `cursor` to fetch the next page (keyset on `created_at`).
+    pub next_cursor: Option<i64>,
+    pub total: i64,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct BulkUnhideItem {
+    pub kind: String,
+    pub target_id: i64,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct BulkUnhideReq {
+    #[serde(default)]
+    pub items: Vec<BulkUnhideItem>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct BulkUnhideResp {
+    pub removed: usize,
+}
+
 #[derive(Debug, Serialize)]
 pub struct ApiError {
     pub error: String,

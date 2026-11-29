@@ -1,5 +1,8 @@
 use crate::{
-    components::{BlurredMediaCard, Lightbox, LikeButton, LikeVariant, Results, Viewer},
+    components::{
+        BlurredMediaCard, HideButton, HideStore, HideVariant, Lightbox, LikeButton, LikeVariant,
+        Results, UserHiddenCover, Viewer,
+    },
     types::{
         ImageQuery, ImageQueryPayload, PostItem, ProjectedImageDetails, SafetyUiState,
         handle_mask_unlock, image_display_name, image_full_name, mask_to_ui,
@@ -187,6 +190,7 @@ pub fn ImageDetails() -> impl IntoView {
 fn PostAlbumMasonry(
     images: Vec<ProjectedImage>,
     current_image_id: i64,
+    post_id: Option<i64>,
     on_zoom: Callback<usize>,
 ) -> impl IntoView {
     let images_store = StoredValue::new(images);
@@ -210,8 +214,22 @@ fn PostAlbumMasonry(
     });
 
     let safety = use_context::<SafetyUiState>();
+    let hide_store = use_context::<HideStore>().unwrap_or_default();
     let on_unlock = Callback::new(move |mask: GalleryMask| {
         handle_mask_unlock(&mask, safety);
+    });
+
+    #[cfg(feature = "hydrate")]
+    Effect::new(move |_| {
+        let _ = hide_store.epoch();
+        if let Some(pid) = post_id {
+            hide_store.ensure_loaded("post", pid);
+        }
+        images_store.with_value(|imgs| {
+            for im in imgs {
+                hide_store.ensure_loaded("image", im.id());
+            }
+        });
     });
 
     view! {
@@ -256,24 +274,51 @@ fn PostAlbumMasonry(
                                              cursor-zoom-in hover:opacity-85 hover:scale-[1.02] transition-all \
                                              focus-visible:outline-2 focus-visible:outline-sky-500 {ring_cls}"
                                         );
+                                        let hidden_wrap_cls =
+                                            format!("relative rounded-lg overflow-hidden {ring_cls}");
                                         view! {
-                                            <button
-                                                type="button"
-                                                aria-label=format!("Zoom album image {}", i + 1)
-                                                class=cls
-                                                style=aspect_style
-                                                on:click=move |_| on_zoom.run(i)
-                                            >
-                                                <img
-                                                    loading="lazy"
-                                                    decoding="async"
-                                                    width=w
-                                                    height=h
-                                                    class="block w-full h-full object-cover select-none"
-                                                    src=url
-                                                    alt=alt
-                                                />
-                                            </button>
+                                            {move || {
+                                                let p_hidden = post_id
+                                                    .is_some_and(|pid| hide_store.is_hidden("post", pid));
+                                                let i_hidden = hide_store.is_hidden("image", img_id);
+                                                if p_hidden || i_hidden {
+                                                    view! {
+                                                        <div class=hidden_wrap_cls.clone()>
+                                                            <UserHiddenCover
+                                                                kind="image"
+                                                                target_id=img_id
+                                                                unhide_kind=if p_hidden { Some("post") } else { None }
+                                                                unhide_id=if p_hidden { post_id } else { None }
+                                                                aspect_style=aspect_style.clone()
+                                                                img_src=url.clone()
+                                                                alt=alt.clone()
+                                                            />
+                                                        </div>
+                                                    }
+                                                    .into_any()
+                                                } else {
+                                                    view! {
+                                                        <button
+                                                            type="button"
+                                                            aria-label=format!("Zoom album image {}", i + 1)
+                                                            class=cls.clone()
+                                                            style=aspect_style.clone()
+                                                            on:click=move |_| on_zoom.run(i)
+                                                        >
+                                                            <img
+                                                                loading="lazy"
+                                                                decoding="async"
+                                                                width=w
+                                                                height=h
+                                                                class="block w-full h-full object-cover select-none"
+                                                                src=url.clone()
+                                                                alt=alt.clone()
+                                                            />
+                                                        </button>
+                                                    }
+                                                    .into_any()
+                                                }
+                                            }}
                                         }
                                         .into_any()
                                     }
@@ -921,6 +966,8 @@ fn ImageDetailPage(id: String) -> impl IntoView {
             None
         };
 
+        let hide_store = use_context::<HideStore>().unwrap_or_default();
+
         let hero_stage = match image {
             ProjectedImage::Clear { url, .. } => {
                 let alt = image_name
@@ -928,64 +975,90 @@ fn ImageDetailPage(id: String) -> impl IntoView {
                     .unwrap_or_else(|| format!("Image #{image_id}"));
                 let open_zoom_hero = open_zoom_btn.clone();
                 view! {
-                    <img
-                        node_ref=img_ref
-                        loading="lazy"
-                        decoding="async"
-                        class="max-w-full max-h-full object-contain select-none"
-                        src=url
-                        alt=alt
-                    />
-                    <div
-                        node_ref=overlay_ref
-                        class="absolute inset-0 cursor-crosshair touch-none select-none"
-                        on:pointerdown=on_down
-                        on:pointermove=on_move
-                        on:pointerup=on_up
-                        on:pointercancel=move |_| {
-                            drag_origin.set(None);
-                            sel_box.set(None);
+                    {move || {
+                        let p_hidden =
+                            post_like_id.is_some_and(|pid| hide_store.is_hidden("post", pid));
+                        let i_hidden = hide_store.is_hidden("image", image_id);
+                        if p_hidden || i_hidden {
+                            view! {
+                                <UserHiddenCover
+                                    kind="image"
+                                    target_id=image_id
+                                    unhide_kind=if p_hidden { Some("post") } else { None }
+                                    unhide_id=if p_hidden { post_like_id } else { None }
+                                    img_src=url.clone()
+                                    alt=alt.clone()
+                                    fill_parent=true
+                                />
+                            }
+                            .into_any()
+                        } else {
+                            let on_up = on_up.clone();
+                            let on_clear = on_clear.clone();
+                            let open_zoom_hero = open_zoom_hero.clone();
+                            view! {
+                                <img
+                                    node_ref=img_ref
+                                    loading="lazy"
+                                    decoding="async"
+                                    class="max-w-full max-h-full object-contain select-none"
+                                    src=url.clone()
+                                    alt=alt.clone()
+                                />
+                                <div
+                                    node_ref=overlay_ref
+                                    class="absolute inset-0 cursor-crosshair touch-none select-none"
+                                    on:pointerdown=on_down
+                                    on:pointermove=on_move
+                                    on:pointerup=on_up
+                                    on:pointercancel=move |_| {
+                                        drag_origin.set(None);
+                                        sel_box.set(None);
+                                    }
+                                />
+                                {move || sel_box.get().map(|(l, t, w, h)| view! {
+                                    <div
+                                        class="absolute border-2 border-sky-400 bg-sky-400/20
+                                                pointer-events-none rounded-sm"
+                                        style=format!("left:{l}px;top:{t}px;width:{w}px;height:{h}px;")
+                                    />
+                                })}
+                                {move || (sel_box.get().is_none() && drag_origin.get().is_none()).then(|| view! {
+                                    <div class="hidden sm:block absolute bottom-2 left-2 pointer-events-none px-2.5 py-1 rounded-full
+                                                bg-slate-900/55 text-white/90 text-[11px] font-medium backdrop-blur-xs">
+                                        "Click to zoom · Drag to crop-search"
+                                    </div>
+                                })}
+                                <button
+                                    type="button"
+                                    title="View full screen"
+                                    class="absolute bottom-2 right-2 z-10 px-2.5 py-1 rounded-full
+                                           bg-slate-900/65 hover:bg-sky-500 text-white text-xs font-semibold
+                                           backdrop-blur-xs transition-colors cursor-pointer"
+                                    on:click=move |ev| {
+                                        ev.stop_propagation();
+                                        open_zoom_hero(None);
+                                    }
+                                >
+                                    "Zoom \u{2922}"
+                                </button>
+                                {move || sel_box.get().map(|_| view! {
+                                    <button
+                                        type="button"
+                                        aria-label="Clear crop selection"
+                                        title="Clear crop selection"
+                                        class="absolute top-2 left-2 z-10 w-7 h-7 flex items-center justify-center
+                                                rounded-full bg-black/60 text-white text-sm
+                                                hover:bg-black/80 transition-colors cursor-pointer"
+                                        on:click=on_clear.clone()
+                                    >
+                                        "✕"
+                                    </button>
+                                })}
+                            }
+                            .into_any()
                         }
-                    />
-                    {move || sel_box.get().map(|(l, t, w, h)| view! {
-                        <div
-                            class="absolute border-2 border-sky-400 bg-sky-400/20
-                                    pointer-events-none rounded-sm"
-                            style=format!("left:{l}px;top:{t}px;width:{w}px;height:{h}px;")
-                        />
-                    })}
-                    {move || (sel_box.get().is_none() && drag_origin.get().is_none()).then(|| view! {
-                        <div class="hidden sm:block absolute bottom-2 left-2 pointer-events-none px-2.5 py-1 rounded-full
-                                    bg-slate-900/55 text-white/90 text-[11px] font-medium backdrop-blur-xs">
-                            "Click to zoom · Drag to crop-search"
-                        </div>
-                    })}
-                    <button
-                        type="button"
-                        title="View full screen"
-                        class="absolute bottom-2 right-2 z-10 px-2.5 py-1 rounded-full
-                               bg-slate-900/65 hover:bg-sky-500 text-white text-xs font-semibold
-                               backdrop-blur-xs transition-colors cursor-pointer"
-                        on:click=move |ev| {
-                            ev.stop_propagation();
-                            open_zoom_hero(None);
-                        }
-                    >
-                        "Zoom \u{2922}"
-                    </button>
-                    {move || sel_box.get().map(|_| view! {
-                        <button
-                            type="button"
-                            aria-label="Clear crop selection"
-                            title="Clear crop selection"
-                            class="absolute top-2 left-2 z-10 w-7 h-7 flex items-center justify-center
-                                    rounded-full bg-black/60 text-white text-sm
-                                    hover:bg-black/80 transition-colors cursor-pointer"
-                            on:click=on_clear.clone()
-                        >
-                            "✕"
-                        </button>
-                    })}
+                    }}
                 }
                 .into_any()
             }
@@ -1093,9 +1166,11 @@ fn ImageDetailPage(id: String) -> impl IntoView {
                                 bg-white/75 ring-1 ring-sky-100 rounded-2xl">
                         <div class="web-details-action-row flex items-center justify-center flex-wrap gap-2">
                             <LikeButton kind="image" target_id=image_id show_label=true />
+                            <HideButton kind="image" target_id=image_id show_label=true />
                             {
                                 post_like_id.map(|post_id| view! {
                                     <LikeButton kind="post" target_id=post_id show_label=true />
+                                    <HideButton kind="post" target_id=post_id show_label=true />
                                 })
                             }
                             <a
@@ -1159,15 +1234,22 @@ fn ImageDetailPage(id: String) -> impl IntoView {
                                 </span>
                             })}
                             {clear_url.filter(|_| !is_not_clear).map(|orig_href| view! {
-                                <a
-                                    href=orig_href
-                                    target="_blank"
-                                    rel="noopener noreferrer"
-                                    class="web-details-original-link px-2 py-0.5 rounded-full bg-slate-100 hover:bg-sky-100 hover:text-sky-700
-                                           text-slate-600 font-medium transition-colors"
-                                >
-                                    "Original \u{2197}"
-                                </a>
+                                {move || {
+                                    let user_hidden = post_like_id
+                                        .is_some_and(|pid| hide_store.is_hidden("post", pid))
+                                        || hide_store.is_hidden("image", image_id);
+                                    (!user_hidden).then(|| view! {
+                                        <a
+                                            href=orig_href.clone()
+                                            target="_blank"
+                                            rel="noopener noreferrer"
+                                            class="web-details-original-link px-2 py-0.5 rounded-full bg-slate-100 hover:bg-sky-100 hover:text-sky-700
+                                                   text-slate-600 font-medium transition-colors"
+                                        >
+                                            "Original \u{2197}"
+                                        </a>
+                                    })
+                                }}
                             })}
                         </div>
                     </div>
@@ -1254,6 +1336,7 @@ fn ImageDetailPage(id: String) -> impl IntoView {
                                             <PostAlbumMasonry
                                                 images=images
                                                 current_image_id=image_id
+                                                post_id=post_like_id
                                                 on_zoom=Callback::new(move |i| open_thumb(Some(i)))
                                             />
                                         }.into_any()),
@@ -1289,15 +1372,42 @@ fn ImageDetailPage(id: String) -> impl IntoView {
                                                                 let dur = (duration > 0).then(|| format_duration(duration));
                                                                 view! {
                                                                     <div class="relative group rounded-lg overflow-hidden bg-black">
-                                                                        <video
-                                                                            class="w-full block bg-black object-contain select-none"
-                                                                            style=aspect
-                                                                            controls
-                                                                            playsinline
-                                                                            preload="metadata"
-                                                                            src=url
-                                                                        />
-                                                                        <div class="absolute top-1.5 right-1.5 z-10">
+                                                                        {move || {
+                                                                            let p_hidden = post_like_id
+                                                                                .is_some_and(|pid| hide_store.is_hidden("post", pid));
+                                                                            let v_hidden = hide_store.is_hidden("video", vid_id);
+                                                                            if p_hidden || v_hidden {
+                                                                                view! {
+                                                                                    <UserHiddenCover
+                                                                                        kind="video"
+                                                                                        target_id=vid_id
+                                                                                        unhide_kind=if p_hidden { Some("post") } else { None }
+                                                                                        unhide_id=if p_hidden { post_like_id } else { None }
+                                                                                        aspect_style=aspect.clone()
+                                                                                        alt=format!("Video #{vid_id}")
+                                                                                    />
+                                                                                }
+                                                                                .into_any()
+                                                                            } else {
+                                                                                view! {
+                                                                                    <video
+                                                                                        class="w-full block bg-black object-contain select-none"
+                                                                                        style=aspect.clone()
+                                                                                        controls
+                                                                                        playsinline
+                                                                                        preload="metadata"
+                                                                                        src=url.clone()
+                                                                                    />
+                                                                                }
+                                                                                .into_any()
+                                                                            }
+                                                                        }}
+                                                                        <div class="absolute top-1.5 right-1.5 z-10 flex items-center gap-1">
+                                                                            <HideButton
+                                                                                kind="video"
+                                                                                target_id=vid_id
+                                                                                variant=HideVariant::Card
+                                                                            />
                                                                             <LikeButton
                                                                                 kind="video"
                                                                                 target_id=vid_id
@@ -1341,7 +1451,12 @@ fn ImageDetailPage(id: String) -> impl IntoView {
                                                                             alt=format!("Video #{vid_id}")
                                                                             compact=true
                                                                         />
-                                                                        <div class="absolute top-1.5 right-1.5 z-10">
+                                                                        <div class="absolute top-1.5 right-1.5 z-10 flex items-center gap-1">
+                                                                            <HideButton
+                                                                                kind="video"
+                                                                                target_id=vid_id
+                                                                                variant=HideVariant::Card
+                                                                            />
                                                                             <LikeButton
                                                                                 kind="video"
                                                                                 target_id=vid_id
@@ -1375,7 +1490,12 @@ fn ImageDetailPage(id: String) -> impl IntoView {
                                                                             compact=true
                                                                             on_unlock_click=on_unlock
                                                                         />
-                                                                        <div class="absolute top-1.5 right-1.5 z-10">
+                                                                        <div class="absolute top-1.5 right-1.5 z-10 flex items-center gap-1">
+                                                                            <HideButton
+                                                                                kind="video"
+                                                                                target_id=vid_id
+                                                                                variant=HideVariant::Card
+                                                                            />
                                                                             <LikeButton
                                                                                 kind="video"
                                                                                 target_id=vid_id

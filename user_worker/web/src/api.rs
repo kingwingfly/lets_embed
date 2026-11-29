@@ -9,6 +9,7 @@ use wasm_bindgen_futures::JsFuture;
 use web_sys::{Headers, Request, RequestCredentials, RequestInit, RequestMode, Response};
 
 pub const SAFETY_INVALIDATE_STORAGE_KEY: &str = "lets-embed:safety-invalidate";
+pub const HIDDEN_CHANGE_STORAGE_KEY: &str = "lets-embed:hidden-change";
 
 #[derive(Clone, Debug)]
 pub struct ApiErr {
@@ -55,6 +56,7 @@ async fn send_request(
     })?;
     let _ = headers.set("Accept", "application/json");
     let _ = headers.set("X-Requested-With", "fetch");
+    let _ = headers.set(site_access::USER_CSRF_HEADER, "1");
     if let Some(body) = json_body {
         let _ = headers.set("Content-Type", "application/json");
         init.set_body(&wasm_bindgen::JsValue::from_str(&body));
@@ -564,6 +566,41 @@ pub struct LikesResp {
     pub next_cursor: Option<i64>,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+pub struct HiddenRow {
+    pub kind: String,
+    pub target_id: i64,
+    #[serde(default)]
+    pub reason: Option<String>,
+    pub created_at: i64,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+pub struct HiddenListResp {
+    pub items: Vec<HiddenRow>,
+    #[serde(default)]
+    pub next_cursor: Option<i64>,
+    #[serde(default)]
+    pub total: i64,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+pub struct HiddenStatusResp {
+    #[serde(default)]
+    pub hidden: Vec<String>,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+pub struct HiddenToggleResp {
+    pub hidden: bool,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+pub struct BulkUnhideResp {
+    #[serde(default)]
+    pub removed: usize,
+}
+
 // ---------------------------------------------------------------------------
 // Browser Navigation & Query Helpers
 // ---------------------------------------------------------------------------
@@ -608,6 +645,25 @@ pub fn clear_hash_if_matches(expected_hash: &str) {
     let clean_url = format!("{path}{search}");
     if let Ok(hist) = win.history() {
         let _ = hist.replace_state_with_url(&JsValue::NULL, "", Some(&clean_url));
+    }
+}
+
+pub fn set_hash(hash: &str) {
+    let Some(win) = web_sys::window() else {
+        return;
+    };
+    let path = win.location().pathname().unwrap_or_default();
+    let search = win.location().search().unwrap_or_default();
+    let trimmed = hash.trim();
+    let next_url = if trimmed.is_empty() {
+        format!("{path}{search}")
+    } else if trimmed.starts_with('#') {
+        format!("{path}{search}{trimmed}")
+    } else {
+        format!("{path}{search}#{trimmed}")
+    };
+    if let Ok(hist) = win.history() {
+        let _ = hist.replace_state_with_url(&JsValue::NULL, "", Some(&next_url));
     }
 }
 
@@ -833,6 +889,186 @@ pub fn use_safety_invalidation_listener(on_invalidate: impl Fn(String) + Clone +
             {
                 let reason = raw.split(':').next().unwrap_or("invalidate").to_string();
                 on_st(reason);
+            }
+        });
+        let _ = win.add_event_listener_with_callback("storage", cb.as_ref().unchecked_ref());
+        let win_clean = win.clone();
+        let _ = StoredValue::new_local(LocalCleanup(Some(Box::new(move || {
+            let _ = win_clean
+                .remove_event_listener_with_callback("storage", cb.as_ref().unchecked_ref());
+            drop(cb);
+        }))));
+    }
+}
+
+/// Broadcast per-user hidden/blurred item mutations across open tabs via
+/// `BroadcastChannel("lets_embed_safety")` (`type: "hidden_change"`) and
+/// `localStorage["lets-embed:hidden-change"]` fallback.
+pub fn broadcast_hidden_change(items: &[(&str, i64, bool)]) {
+    if items.is_empty() {
+        return;
+    }
+    let ts = js_sys::Date::now();
+    if let Ok(ch) =
+        web_sys::BroadcastChannel::new(lets_embed_ui::browser::SAFETY_CHANNEL_NAME)
+    {
+        let payload = js_sys::Object::new();
+        let _ = js_sys::Reflect::set(
+            &payload,
+            &JsValue::from_str("type"),
+            &JsValue::from_str("hidden_change"),
+        );
+        let arr = js_sys::Array::new();
+        for &(kind, target_id, hidden) in items {
+            let entry = js_sys::Object::new();
+            let _ = js_sys::Reflect::set(
+                &entry,
+                &JsValue::from_str("kind"),
+                &JsValue::from_str(kind),
+            );
+            let _ = js_sys::Reflect::set(
+                &entry,
+                &JsValue::from_str("target_id"),
+                &JsValue::from_f64(target_id as f64),
+            );
+            let _ = js_sys::Reflect::set(
+                &entry,
+                &JsValue::from_str("hidden"),
+                &JsValue::from_bool(hidden),
+            );
+            arr.push(&entry);
+        }
+        let _ = js_sys::Reflect::set(&payload, &JsValue::from_str("items"), &arr);
+        if items.len() == 1 {
+            let (kind, target_id, hidden) = items[0];
+            let _ = js_sys::Reflect::set(
+                &payload,
+                &JsValue::from_str("kind"),
+                &JsValue::from_str(kind),
+            );
+            let _ = js_sys::Reflect::set(
+                &payload,
+                &JsValue::from_str("target_id"),
+                &JsValue::from_f64(target_id as f64),
+            );
+            let _ = js_sys::Reflect::set(
+                &payload,
+                &JsValue::from_str("hidden"),
+                &JsValue::from_bool(hidden),
+            );
+        }
+        let _ = js_sys::Reflect::set(
+            &payload,
+            &JsValue::from_str("ts"),
+            &JsValue::from_f64(ts),
+        );
+        let _ = ch.post_message(&payload);
+        ch.close();
+    }
+
+    if let Some(storage) = web_sys::window().and_then(|w| w.local_storage().ok().flatten()) {
+        let encoded = serde_json::json!({
+            "ts": ts,
+            "items": items.iter().map(|&(k, id, h)| serde_json::json!({
+                "kind": k,
+                "target_id": id,
+                "hidden": h,
+            })).collect::<Vec<_>>(),
+        })
+        .to_string();
+        let _ = storage.set_item(HIDDEN_CHANGE_STORAGE_KEY, &encoded);
+    }
+}
+
+/// Subscribe to cross-tab `"hidden_change"` events on
+/// `BroadcastChannel("lets_embed_safety")` + `localStorage["lets-embed:hidden-change"]`.
+pub fn use_hidden_change_listener(on_change: impl Fn(Vec<(String, i64, bool)>) + Clone + 'static) {
+    if let Ok(ch) =
+        web_sys::BroadcastChannel::new(lets_embed_ui::browser::SAFETY_CHANNEL_NAME)
+    {
+        let on_bc = on_change.clone();
+        let cb = Closure::<dyn Fn(web_sys::MessageEvent)>::new(move |ev: web_sys::MessageEvent| {
+            let data = ev.data();
+            if !data.is_object() {
+                return;
+            }
+            let msg_type = js_sys::Reflect::get(&data, &JsValue::from_str("type"))
+                .ok()
+                .and_then(|v| v.as_string())
+                .unwrap_or_default();
+            if msg_type != "hidden_change" {
+                return;
+            }
+            let mut parsed = Vec::new();
+            if let Ok(arr_val) = js_sys::Reflect::get(&data, &JsValue::from_str("items"))
+                && js_sys::Array::is_array(&arr_val)
+            {
+                let arr = js_sys::Array::from(&arr_val);
+                for idx in 0..arr.length() {
+                    let entry = arr.get(idx);
+                    if let Some(k) = js_sys::Reflect::get(&entry, &JsValue::from_str("kind"))
+                        .ok()
+                        .and_then(|v| v.as_string())
+                        && matches!(k.as_str(), "post" | "image" | "video")
+                        && let Some(id) =
+                            js_sys::Reflect::get(&entry, &JsValue::from_str("target_id"))
+                                .ok()
+                                .and_then(|v| v.as_f64())
+                                .map(|n| n as i64)
+                        && let Some(h) = js_sys::Reflect::get(&entry, &JsValue::from_str("hidden"))
+                            .ok()
+                            .and_then(|v| v.as_bool())
+                    {
+                        parsed.push((k, id, h));
+                    }
+                }
+            } else if let Some(k) = js_sys::Reflect::get(&data, &JsValue::from_str("kind"))
+                .ok()
+                .and_then(|v| v.as_string())
+                && matches!(k.as_str(), "post" | "image" | "video")
+                && let Some(id) = js_sys::Reflect::get(&data, &JsValue::from_str("target_id"))
+                    .ok()
+                    .and_then(|v| v.as_f64())
+                    .map(|n| n as i64)
+                && let Some(h) = js_sys::Reflect::get(&data, &JsValue::from_str("hidden"))
+                    .ok()
+                    .and_then(|v| v.as_bool())
+            {
+                parsed.push((k, id, h));
+            }
+            if !parsed.is_empty() {
+                on_bc(parsed);
+            }
+        });
+        ch.set_onmessage(Some(cb.as_ref().unchecked_ref()));
+        let _ = StoredValue::new_local(LocalCleanup(Some(Box::new(move || {
+            ch.set_onmessage(None);
+            ch.close();
+            drop(cb);
+        }))));
+    }
+
+    if let Some(win) = web_sys::window() {
+        let on_st = on_change;
+        let cb = Closure::<dyn Fn(web_sys::StorageEvent)>::new(move |ev: web_sys::StorageEvent| {
+            if ev.key().as_deref() == Some(HIDDEN_CHANGE_STORAGE_KEY)
+                && let Some(raw) = ev.new_value()
+                && let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw)
+                && let Some(arr) = val.get("items").and_then(|v| v.as_array())
+            {
+                let mut parsed = Vec::new();
+                for item in arr {
+                    if let Some(k) = item.get("kind").and_then(|v| v.as_str())
+                        && matches!(k, "post" | "image" | "video")
+                        && let Some(id) = item.get("target_id").and_then(|v| v.as_i64())
+                        && let Some(h) = item.get("hidden").and_then(|v| v.as_bool())
+                    {
+                        parsed.push((k.to_string(), id, h));
+                    }
+                }
+                if !parsed.is_empty() {
+                    on_st(parsed);
+                }
             }
         });
         let _ = win.add_event_listener_with_callback("storage", cb.as_ref().unchecked_ref());

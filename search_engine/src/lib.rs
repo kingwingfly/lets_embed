@@ -2313,6 +2313,37 @@ impl Engine {
         Ok(PostMeta { authors })
     }
 
+    /// Batch-fetch author names for `ids` (`post_id -> sorted author names`).
+    /// Callers MUST only expose authors for posts whose Policy v3 projection
+    /// permits displayable metadata (`title_displayable == true`).
+    pub async fn post_authors_by_ids(
+        &self,
+        ids: &[i64],
+    ) -> anyhow::Result<HashMap<i64, Vec<String>>> {
+        if ids.is_empty() {
+            return Ok(HashMap::new());
+        }
+        let rows = sqlx::query(
+            r#"
+            SELECT ap.post_id, a.name::TEXT AS name
+            FROM author_posts ap
+            JOIN authors a ON a.id = ap.author_id
+            WHERE ap.post_id = ANY($1::BIGINT[])
+            ORDER BY ap.post_id ASC, a.name ASC
+            "#,
+        )
+        .bind(ids)
+        .fetch_all(&self.pool)
+        .await?;
+        let mut out: HashMap<i64, Vec<String>> = HashMap::new();
+        for r in rows {
+            let post_id: i64 = r.try_get("post_id")?;
+            let name: String = r.try_get("name")?;
+            out.entry(post_id).or_default().push(name);
+        }
+        Ok(out)
+    }
+
     /// Suggest WD tags matching either their English name or any translation/alias,
     /// ranked by exact > prefix > substring match, with aliases attached.
     /// Uses prefix-only matching when `< 3` characters so `pg_trgm` GIN indexes stay active.

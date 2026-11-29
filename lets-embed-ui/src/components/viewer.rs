@@ -6,15 +6,15 @@ use crate::browser::{
 };
 use crate::components::{ContentMaskCard, LikeButton, SpoilerOverlay};
 use crate::models::{
-    GalleryMask, GalleryMedia, GalleryMediaKind, LikeTargetKind, LikeVariant, ReportTargetKind,
-    ViewerItem,
+    EffectiveMediaVisibility, GalleryMask, GalleryMedia, GalleryMediaKind, LikeTargetKind,
+    LikeVariant, ReportTargetKind, ViewerItem, resolve_effective_visibility,
 };
 
 const SWIPE_THRESHOLD_PX: f64 = 44.0;
 const ZOOM_STEPS: [f32; 4] = [1.0, 1.5, 2.0, 3.0];
 
 /// Fullscreen image & video viewer with keyboard navigation (`Esc` / `←` / `→` / `+` / `-` / `0`),
-/// touch swipe navigation, zoom controls, download/like/report hooks, and immediate
+/// touch swipe navigation, zoom controls, download/like/hide/report hooks, and immediate
 /// close + media-source eviction on `panic_epoch` change (security finding L1).
 #[component]
 pub fn Viewer(
@@ -23,8 +23,10 @@ pub fn Viewer(
     #[prop(optional)] panic_epoch: Option<Signal<u64>>,
     #[prop(optional)] post_id: Option<i64>,
     #[prop(optional)] post_liked: Option<Signal<bool>>,
+    #[prop(optional)] post_hidden: Option<Signal<bool>>,
     #[prop(optional)] on_close: Option<Callback<()>>,
     #[prop(optional)] on_like_toggle: Option<Callback<(LikeTargetKind, i64, bool)>>,
+    #[prop(optional)] on_hide_toggle: Option<Callback<(LikeTargetKind, i64, bool)>>,
     #[prop(optional)] on_report: Option<Callback<(ReportTargetKind, i64)>>,
     #[prop(optional)] on_unlock_click: Option<Callback<GalleryMask>>,
     #[prop(optional)] on_details_click: Option<Callback<(ViewerItem, String)>>,
@@ -41,8 +43,10 @@ pub fn Viewer(
                     panic_epoch=panic_epoch
                     post_id=post_id
                     post_liked=post_liked
+                    post_hidden=post_hidden
                     on_close=on_close
                     on_like_toggle=on_like_toggle
+                    on_hide_toggle=on_hide_toggle
                     on_report=on_report
                     on_unlock_click=on_unlock_click
                     on_details_click=on_details_click
@@ -60,8 +64,10 @@ fn ViewerOverlay(
     panic_epoch: Option<Signal<u64>>,
     post_id: Option<i64>,
     post_liked: Option<Signal<bool>>,
+    post_hidden: Option<Signal<bool>>,
     on_close: Option<Callback<()>>,
     on_like_toggle: Option<Callback<(LikeTargetKind, i64, bool)>>,
+    on_hide_toggle: Option<Callback<(LikeTargetKind, i64, bool)>>,
     on_report: Option<Callback<(ReportTargetKind, i64)>>,
     on_unlock_click: Option<Callback<GalleryMask>>,
     on_details_click: Option<Callback<(ViewerItem, String)>>,
@@ -144,31 +150,45 @@ fn ViewerOverlay(
     };
 
     let can_zoom_current = move || {
-        current.get().is_some_and(|it| match it.media {
-            GalleryMedia::Clear {
-                kind: GalleryMediaKind::Image,
-                ..
-            } => true,
-            GalleryMedia::Spoiler {
-                id,
-                kind: GalleryMediaKind::Image,
-                ..
-            } => revealed_spoiler_id.get() == Some(id),
-            _ => false,
+        let parent_hidden = post_hidden.is_some_and(|s| s.get());
+        current.get().is_some_and(|it| match resolve_effective_visibility(&it.media, it.hidden || parent_hidden) {
+            EffectiveMediaVisibility::Clear => matches!(
+                it.media,
+                GalleryMedia::Clear {
+                    kind: GalleryMediaKind::Image,
+                    ..
+                }
+            ),
+            EffectiveMediaVisibility::PolicyBlurred => matches!(
+                it.media,
+                GalleryMedia::Spoiler {
+                    id,
+                    kind: GalleryMediaKind::Image,
+                    ..
+                } if revealed_spoiler_id.get() == Some(id)
+            ),
+            EffectiveMediaVisibility::UserHidden | EffectiveMediaVisibility::PolicyLocked => false,
         })
     };
     let can_zoom_current_untracked = move || {
-        current.get_untracked().is_some_and(|it| match it.media {
-            GalleryMedia::Clear {
-                kind: GalleryMediaKind::Image,
-                ..
-            } => true,
-            GalleryMedia::Spoiler {
-                id,
-                kind: GalleryMediaKind::Image,
-                ..
-            } => revealed_spoiler_id.get_untracked() == Some(id),
-            _ => false,
+        let parent_hidden = post_hidden.is_some_and(|s| s.get_untracked());
+        current.get_untracked().is_some_and(|it| match resolve_effective_visibility(&it.media, it.hidden || parent_hidden) {
+            EffectiveMediaVisibility::Clear => matches!(
+                it.media,
+                GalleryMedia::Clear {
+                    kind: GalleryMediaKind::Image,
+                    ..
+                }
+            ),
+            EffectiveMediaVisibility::PolicyBlurred => matches!(
+                it.media,
+                GalleryMedia::Spoiler {
+                    id,
+                    kind: GalleryMediaKind::Image,
+                    ..
+                } if revealed_spoiler_id.get_untracked() == Some(id)
+            ),
+            EffectiveMediaVisibility::UserHidden | EffectiveMediaVisibility::PolicyLocked => false,
         })
     };
 
@@ -364,10 +384,16 @@ fn ViewerOverlay(
                             GalleryMediaKind::Video => ReportTargetKind::Video,
                         };
                         let item_liked = item.liked;
+                        let item_hidden = item.hidden;
+                        let parent_hidden = post_hidden.is_some_and(|s| s.get());
                         let show_like = item_liked.is_some() || on_like_toggle.is_some();
                         let liked_sig = Signal::derive(move || item_liked.unwrap_or(false));
                         let is_revealed = revealed_spoiler_id.get() == Some(item_id);
-                        let dl_url = item.effective_download_url(is_revealed).map(str::to_string);
+                        let dl_url = if parent_hidden {
+                            None
+                        } else {
+                            item.effective_download_url(is_revealed).map(str::to_string)
+                        };
                         let dl_name = item.download_filename.clone();
                         let dl_item = item.clone();
                         let details_href = if item.media.is_locked() {
@@ -404,6 +430,27 @@ fn ViewerOverlay(
                                         />
                                     }
                                     .into_any()
+                                }
+                            })}
+
+                            {on_hide_toggle.map(|cb| {
+                                let next_hidden = !item_hidden;
+                                let cls = if item_hidden {
+                                    "le-hide-btn le-hide-btn--overlay is-hidden"
+                                } else {
+                                    "le-hide-btn le-hide-btn--overlay"
+                                };
+                                let lbl = if item_hidden { "Unhide" } else { "Hide" };
+                                view! {
+                                    <button
+                                        type="button"
+                                        class=cls
+                                        aria-pressed=item_hidden.to_string()
+                                        title=if item_hidden { "Cancel blur / unhide" } else { "Hide / blur this item" }
+                                        on:click=move |_| cb.run((like_kind, item_id, next_hidden))
+                                    >
+                                        <span>{lbl}</span>
+                                    </button>
                                 }
                             })}
 
@@ -488,6 +535,13 @@ fn ViewerOverlay(
 
             <div class="le-viewer-stage">
                 {move || current.get().map(|item| {
+                    let parent_hidden = post_hidden.is_some_and(|s| s.get());
+                    let vis = resolve_effective_visibility(&item.media, item.hidden || parent_hidden);
+                    let item_id = item.id;
+                    let item_kind = match item.kind {
+                        GalleryMediaKind::Image => LikeTargetKind::Image,
+                        GalleryMediaKind::Video => LikeTargetKind::Video,
+                    };
                     match item.media {
                         GalleryMedia::Clear {
                             kind,
@@ -498,63 +552,119 @@ fn ViewerOverlay(
                             ..
                         } => {
                             let alt_text = if alt.is_empty() { item.title } else { alt };
-                            match kind {
-                                GalleryMediaKind::Image => view! {
+                            if vis == EffectiveMediaVisibility::UserHidden {
+                                let (w, h) = if width > 0 && height > 0 {
+                                    (width, height)
+                                } else if kind == GalleryMediaKind::Video {
+                                    (16, 9)
+                                } else {
+                                    (4, 3)
+                                };
+                                let aspect = format!("aspect-ratio: {w} / {h};");
+                                let badge = if parent_hidden { "Post hidden" } else { "Hidden" };
+                                let unhide_txt = if parent_hidden { "Unhide post" } else { "Unhide" };
+                                let target = if parent_hidden {
+                                    post_id.map(|pid| (LikeTargetKind::Post, pid))
+                                } else {
+                                    Some((item_kind, item_id))
+                                };
+                                view! {
                                     <div
-                                        class="le-viewer-media-wrap"
-                                        on:click=move |ev: ev::MouseEvent| {
-                                            ev.stop_propagation();
-                                            if zoom_idx.get_untracked() == 0 {
-                                                zoom_idx.set(1);
-                                            } else {
-                                                zoom_idx.set(0);
-                                            }
-                                        }
+                                        class="le-viewer-hidden-box"
+                                        on:click=|ev: ev::MouseEvent| ev.stop_propagation()
                                     >
-                                        <img
-                                            class=move || {
-                                                if zoom_idx.get() > 0 {
-                                                    "le-viewer-img is-zoomed"
-                                                } else {
-                                                    "le-viewer-img"
+                                        <div class="le-hidden-cover" style=aspect>
+                                            {if kind == GalleryMediaKind::Image && !url.is_empty() {
+                                                view! {
+                                                    <img
+                                                        class="gallery-img le-tile-img le-hidden-blur-img"
+                                                        src=url
+                                                        alt=alt_text
+                                                    />
                                                 }
-                                            }
-                                            src=url
-                                            alt=alt_text
-                                            style=move || {
-                                                let z = zoom_factor();
-                                                if (z - 1.0).abs() > 0.01 {
-                                                    format!("transform: scale({z}); transform-origin: center center;")
-                                                } else {
-                                                    String::new()
-                                                }
-                                            }
-                                        />
+                                                .into_any()
+                                            } else {
+                                                view! { <div class="le-hidden-video-bg" aria-hidden="true" /> }.into_any()
+                                            }}
+                                            <div class="le-hidden-scrim" aria-hidden="true" />
+                                            <div class="le-hidden-overlay">
+                                                <span class="le-hidden-badge">{badge}</span>
+                                                {on_hide_toggle.zip(target).map(|(cb, (tk, tid))| view! {
+                                                    <button
+                                                        type="button"
+                                                        class="le-hidden-unhide-btn"
+                                                        on:click=move |ev: ev::MouseEvent| {
+                                                            ev.stop_propagation();
+                                                            cb.run((tk, tid, false));
+                                                        }
+                                                    >
+                                                        {unhide_txt}
+                                                    </button>
+                                                })}
+                                            </div>
+                                        </div>
                                     </div>
                                 }
-                                .into_any(),
-                                GalleryMediaKind::Video => {
-                                    let aspect = if width > 0 && height > 0 {
-                                        format!("aspect-ratio: {width} / {height};")
-                                    } else {
-                                        "aspect-ratio: 16 / 9;".to_string()
-                                    };
-                                    view! {
+                                .into_any()
+                            } else {
+                                match kind {
+                                    GalleryMediaKind::Image => view! {
                                         <div
                                             class="le-viewer-media-wrap"
-                                            on:click=|ev: ev::MouseEvent| ev.stop_propagation()
+                                            on:click=move |ev: ev::MouseEvent| {
+                                                ev.stop_propagation();
+                                                if zoom_idx.get_untracked() == 0 {
+                                                    zoom_idx.set(1);
+                                                } else {
+                                                    zoom_idx.set(0);
+                                                }
+                                            }
                                         >
-                                            <video
-                                                class="le-viewer-video"
+                                            <img
+                                                class=move || {
+                                                    if zoom_idx.get() > 0 {
+                                                        "le-viewer-img is-zoomed"
+                                                    } else {
+                                                        "le-viewer-img"
+                                                    }
+                                                }
                                                 src=url
-                                                controls
-                                                playsinline
-                                                preload="metadata"
-                                                style=aspect
+                                                alt=alt_text
+                                                style=move || {
+                                                    let z = zoom_factor();
+                                                    if (z - 1.0).abs() > 0.01 {
+                                                        format!("transform: scale({z}); transform-origin: center center;")
+                                                    } else {
+                                                        String::new()
+                                                    }
+                                                }
                                             />
                                         </div>
                                     }
-                                    .into_any()
+                                    .into_any(),
+                                    GalleryMediaKind::Video => {
+                                        let aspect = if width > 0 && height > 0 {
+                                            format!("aspect-ratio: {width} / {height};")
+                                        } else {
+                                            "aspect-ratio: 16 / 9;".to_string()
+                                        };
+                                        view! {
+                                            <div
+                                                class="le-viewer-media-wrap"
+                                                on:click=|ev: ev::MouseEvent| ev.stop_propagation()
+                                            >
+                                                <video
+                                                    class="le-viewer-video"
+                                                    src=url
+                                                    controls
+                                                    playsinline
+                                                    preload="metadata"
+                                                    style=aspect
+                                                />
+                                            </div>
+                                        }
+                                        .into_any()
+                                    }
                                 }
                             }
                         }

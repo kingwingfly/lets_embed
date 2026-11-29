@@ -4,19 +4,20 @@
 //! mask support, object-bound click-to-reveal (`POST /api/safety/reveal`), and
 //! cross-tab `BroadcastChannel` media eviction on logout/opt-out/policy changes.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use leptos::{prelude::*, task::spawn_local};
 use lets_embed_ui::{
     AuthorChip, Density, DensityPicker, FloatingHeader, GalleryBlurMode, GalleryCard,
     GalleryCardKind, GalleryMask, GalleryMaskPreset, GalleryMedia, GalleryMediaKind, HeaderVariant,
     Lightbox, LightboxAlbum, LikeTargetKind, MasonryGallery, ReportDialog, ReportSubmission,
-    ReportTargetKind, Viewer, ViewerItem, browser::wipe_media_elements_in, use_toast_store,
+    ReportTargetKind, ToastStore, Viewer, ViewerItem, browser::wipe_media_elements_in,
+    use_toast_store,
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use crate::api::{self, LikeRow, LikesResp, RevealResponse};
+use crate::api::{self, HiddenStatusResp, HiddenToggleResp, LikeRow, LikesResp, RevealResponse};
 
 const REVEAL_SENTINEL_PREFIX: &str = "__reveal__:";
 
@@ -492,7 +493,190 @@ fn parse_media_value(val: &Value, fallback_id: i64, fallback_kind: GalleryMediaK
     }
 }
 
-fn build_cards_from_previews(likes: &[LikeRow], previews: &Value) -> Vec<GalleryCard> {
+async fn fetch_hidden_status(keys: &[String]) -> HashSet<String> {
+    let mut unique = Vec::new();
+    let mut seen = HashSet::new();
+    for k in keys {
+        if seen.insert(k.clone()) {
+            unique.push(k.clone());
+        }
+    }
+    let mut hidden = HashSet::new();
+    for chunk in unique.chunks(90) {
+        let joined = chunk.join(",");
+        let url = format!("/user/api/hidden/status?items={joined}");
+        if let Ok(resp) = api::get_json::<HiddenStatusResp>(&url).await {
+            for item in resp.hidden {
+                hidden.insert(item);
+            }
+        }
+    }
+    hidden
+}
+
+fn apply_hidden_to_signals(
+    kind_str: &str,
+    target_id: i64,
+    is_hidden: bool,
+    hidden_keys: RwSignal<HashSet<String>>,
+    cards: RwSignal<Vec<GalleryCard>>,
+    active_album: RwSignal<Option<LightboxAlbum>>,
+    viewer_items: RwSignal<Vec<ViewerItem>>,
+) {
+    let key = format!("{kind_str}:{target_id}");
+    hidden_keys.update(|set| {
+        if is_hidden {
+            set.insert(key.clone());
+        } else {
+            set.remove(&key);
+        }
+    });
+    cards.update(|list| {
+        for card in list.iter_mut() {
+            if card.key == key {
+                card.hidden = is_hidden;
+            }
+        }
+    });
+    active_album.update(|alb_opt| {
+        if let Some(alb) = alb_opt {
+            match kind_str {
+                "post" if alb.post_id == target_id => {
+                    alb.hidden = is_hidden;
+                }
+                "image" => {
+                    for img in &mut alb.images {
+                        if img.id == target_id {
+                            img.hidden = is_hidden;
+                        }
+                    }
+                }
+                "video" => {
+                    if is_hidden {
+                        if !alb.hidden_video_ids.contains(&target_id) {
+                            alb.hidden_video_ids.push(target_id);
+                        }
+                    } else {
+                        alb.hidden_video_ids.retain(|&id| id != target_id);
+                    }
+                }
+                _ => {}
+            }
+        }
+    });
+    viewer_items.update(|list| {
+        for item in list.iter_mut() {
+            let matches_kind = match kind_str {
+                "video" => item.media.kind() == GalleryMediaKind::Video,
+                "image" => item.media.kind() == GalleryMediaKind::Image,
+                _ => false,
+            };
+            if matches_kind && item.id == target_id {
+                item.hidden = is_hidden;
+            }
+        }
+    });
+}
+
+fn dispatch_hide_toggle(
+    kind: LikeTargetKind,
+    target_id: i64,
+    next_hidden: bool,
+    hidden_keys: RwSignal<HashSet<String>>,
+    cards: RwSignal<Vec<GalleryCard>>,
+    active_album: RwSignal<Option<LightboxAlbum>>,
+    viewer_items: RwSignal<Vec<ViewerItem>>,
+    toasts: ToastStore,
+) {
+    let kind_str = kind.as_str();
+    let key = format!("{kind_str}:{target_id}");
+    let prev_hidden = hidden_keys.with_untracked(|s| s.contains(&key));
+
+    // Optimistic update (strictly orthogonal to favorites — never deletes favorite!)
+    apply_hidden_to_signals(
+        kind_str,
+        target_id,
+        next_hidden,
+        hidden_keys,
+        cards,
+        active_album,
+        viewer_items,
+    );
+
+    spawn_local(async move {
+        let payload = json!({ "kind": kind_str, "target_id": target_id });
+        let res = if next_hidden {
+            api::post_json::<_, HiddenToggleResp>("/user/api/hidden", &payload).await
+        } else {
+            api::delete_json::<_, HiddenToggleResp>("/user/api/hidden", &payload).await
+        };
+        match res {
+            Ok(resp) => {
+                apply_hidden_to_signals(
+                    kind_str,
+                    target_id,
+                    resp.hidden,
+                    hidden_keys,
+                    cards,
+                    active_album,
+                    viewer_items,
+                );
+                api::broadcast_hidden_change(&[(kind_str, target_id, resp.hidden)]);
+                let kind_lbl = match kind {
+                    LikeTargetKind::Post => "Post",
+                    LikeTargetKind::Video => "Video",
+                    LikeTargetKind::Image => "Image",
+                };
+                if resp.hidden {
+                    toasts.info_with_action(
+                        format!("{kind_lbl} hidden"),
+                        Some(
+                            "Blurred across your gallery. Manage in Account \u{2192} Hidden Items."
+                                .to_string(),
+                        ),
+                        "Undo",
+                        Callback::new(move |()| {
+                            dispatch_hide_toggle(
+                                kind,
+                                target_id,
+                                false,
+                                hidden_keys,
+                                cards,
+                                active_album,
+                                viewer_items,
+                                toasts,
+                            );
+                        }),
+                    );
+                } else {
+                    toasts.info(
+                        format!("{kind_lbl} unhidden"),
+                        Some("Blur removed \u{2014} visible again.".to_string()),
+                    );
+                }
+            }
+            Err(e) => {
+                // Rollback optimistic change on failure
+                apply_hidden_to_signals(
+                    kind_str,
+                    target_id,
+                    prev_hidden,
+                    hidden_keys,
+                    cards,
+                    active_album,
+                    viewer_items,
+                );
+                toasts.error("Could not update hidden state", Some(e.display()));
+            }
+        }
+    });
+}
+
+fn build_cards_from_previews(
+    likes: &[LikeRow],
+    previews: &Value,
+    hidden_set: &HashSet<String>,
+) -> Vec<GalleryCard> {
     let mut post_map: HashMap<i64, Value> = HashMap::new();
     let mut image_map: HashMap<i64, Value> = HashMap::new();
     let mut video_map: HashMap<i64, Value> = HashMap::new();
@@ -558,8 +742,10 @@ fn build_cards_from_previews(likes: &[LikeRow], previews: &Value) -> Vec<Gallery
                 } else {
                     Some(format!("/details/{}?mode=similar&q={}", media.id(), media.id()))
                 };
+                let key = format!("post:{}", row.target_id);
+                let hidden = hidden_set.contains(&key);
                 cards.push(GalleryCard {
-                    key: format!("post:{}", row.target_id),
+                    key,
                     id: row.target_id,
                     kind: GalleryCardKind::Post,
                     title,
@@ -569,6 +755,7 @@ fn build_cards_from_previews(likes: &[LikeRow], previews: &Value) -> Vec<Gallery
                     video_count,
                     details_href,
                     liked: Some(true),
+                    hidden,
                 });
             }
             "video" => {
@@ -577,8 +764,10 @@ fn build_cards_from_previews(likes: &[LikeRow], previews: &Value) -> Vec<Gallery
                 };
                 let media = parse_media_value(vv, row.target_id, GalleryMediaKind::Video);
                 let title = extract_media_title(vv);
+                let key = format!("video:{}", row.target_id);
+                let hidden = hidden_set.contains(&key);
                 cards.push(GalleryCard {
-                    key: format!("video:{}", row.target_id),
+                    key,
                     id: row.target_id,
                     kind: GalleryCardKind::Video,
                     title,
@@ -588,6 +777,7 @@ fn build_cards_from_previews(likes: &[LikeRow], previews: &Value) -> Vec<Gallery
                     video_count: 1,
                     details_href: None,
                     liked: Some(true),
+                    hidden,
                 });
             }
             _ => {
@@ -600,8 +790,10 @@ fn build_cards_from_previews(likes: &[LikeRow], previews: &Value) -> Vec<Gallery
                 } else {
                     Some(format!("/details/{}?mode=similar&q={}", row.target_id, row.target_id))
                 };
+                let key = format!("image:{}", row.target_id);
+                let hidden = hidden_set.contains(&key);
                 cards.push(GalleryCard {
-                    key: format!("image:{}", row.target_id),
+                    key,
                     id: row.target_id,
                     kind: GalleryCardKind::Image,
                     title: extract_media_title(iv),
@@ -611,6 +803,7 @@ fn build_cards_from_previews(likes: &[LikeRow], previews: &Value) -> Vec<Gallery
                     video_count: 0,
                     details_href,
                     liked: Some(true),
+                    hidden,
                 });
             }
         }
@@ -640,6 +833,7 @@ pub fn FavoritesPage() -> impl IntoView {
     let invalidation_epoch = RwSignal::new(0u64);
 
     let cards = RwSignal::new(Vec::<GalleryCard>::new());
+    let hidden_keys = RwSignal::new(HashSet::<String>::new());
     let next_cursor = RwSignal::new(None::<i64>);
 
     let view_state = Memo::new(move |_| {
@@ -655,6 +849,7 @@ pub fn FavoritesPage() -> impl IntoView {
     let active_album = RwSignal::new(None::<LightboxAlbum>);
     let viewer_items = RwSignal::new(Vec::<ViewerItem>::new());
     let viewer_index = RwSignal::new(None::<usize>);
+    let viewer_post_id = RwSignal::new(None::<i64>);
 
     // ReportDialog state
     let report_open = RwSignal::new(false);
@@ -776,7 +971,26 @@ pub fn FavoritesPage() -> impl IntoView {
                         if !load_state.with_untracked(|s| s.is_current_request(seq)) {
                             return;
                         }
-                        let batch = build_cards_from_previews(&likes_resp.items, &previews);
+                        let status_keys: Vec<String> = likes_resp
+                            .items
+                            .iter()
+                            .map(|row| format!("{}:{}", row.kind, row.target_id))
+                            .collect();
+                        let hidden_batch = fetch_hidden_status(&status_keys).await;
+                        if !load_state.with_untracked(|s| s.is_current_request(seq)) {
+                            return;
+                        }
+                        hidden_keys.update(|set| {
+                            for k in &status_keys {
+                                if hidden_batch.contains(k) {
+                                    set.insert(k.clone());
+                                } else {
+                                    set.remove(k);
+                                }
+                            }
+                        });
+                        let batch =
+                            build_cards_from_previews(&likes_resp.items, &previews, &hidden_batch);
                         next_cursor.set(likes_resp.next_cursor);
                         if append {
                             cards.update(|list| list.extend(batch));
@@ -825,10 +1039,27 @@ pub fn FavoritesPage() -> impl IntoView {
         if reason == "logout" {
             load_state.update(|st| st.begin_logout_redirect());
             cards.set(Vec::new());
+            hidden_keys.update(HashSet::clear);
             next_cursor.set(None);
             api::navigate_hard("/user/login");
         } else {
             load_page.run((None, false, None));
+        }
+    });
+
+    // Cross-tab per-user hidden/blurred synchronization (`BroadcastChannel("lets_embed_safety")`
+    // `type: "hidden_change"` + `localStorage` fallback).
+    api::use_hidden_change_listener(move |changes| {
+        for (kind, target_id, is_hidden) in changes {
+            apply_hidden_to_signals(
+                &kind,
+                target_id,
+                is_hidden,
+                hidden_keys,
+                cards,
+                active_album,
+                viewer_items,
+            );
         }
     });
 
@@ -855,6 +1086,8 @@ pub fn FavoritesPage() -> impl IntoView {
                 total_images: card.image_count,
                 total_videos: card.video_count,
                 liked: card.liked,
+                hidden: card.hidden,
+                hidden_video_ids: Vec::new(),
                 loading: true,
                 error: None,
             }));
@@ -862,7 +1095,7 @@ pub fn FavoritesPage() -> impl IntoView {
                 let url = format!("/api/post_images?post_id={post_id}");
                 match api::get_json::<PostDetailResp>(&url).await {
                     Ok(detail) => {
-                        let imgs: Vec<GalleryCard> = detail
+                        let mut imgs: Vec<GalleryCard> = detail
                             .images
                             .iter()
                             .enumerate()
@@ -876,7 +1109,7 @@ pub fn FavoritesPage() -> impl IntoView {
                                     Some(format!("/details/{id}?mode=similar&q={id}"))
                                 };
                                 GalleryCard {
-                                    key: format!("img:{id}"),
+                                    key: format!("image:{id}"),
                                     id,
                                     kind: GalleryCardKind::Image,
                                     title: extract_media_title(val),
@@ -886,6 +1119,7 @@ pub fn FavoritesPage() -> impl IntoView {
                                     video_count: 0,
                                     details_href,
                                     liked: None,
+                                    hidden: false,
                                 }
                             })
                             .collect();
@@ -897,6 +1131,36 @@ pub fn FavoritesPage() -> impl IntoView {
                                 parse_media_value(val, idx as i64, GalleryMediaKind::Video)
                             })
                             .collect();
+
+                        let mut status_keys = Vec::with_capacity(1 + imgs.len() + vids.len());
+                        let post_key = format!("post:{post_id}");
+                        status_keys.push(post_key.clone());
+                        for im in &imgs {
+                            status_keys.push(format!("image:{}", im.id));
+                        }
+                        for vid in &vids {
+                            status_keys.push(format!("video:{}", vid.id()));
+                        }
+                        let hidden_album = fetch_hidden_status(&status_keys).await;
+                        hidden_keys.update(|set| {
+                            for k in &status_keys {
+                                if hidden_album.contains(k) {
+                                    set.insert(k.clone());
+                                } else {
+                                    set.remove(k);
+                                }
+                            }
+                        });
+                        let post_is_hidden = hidden_album.contains(&post_key);
+                        for im in &mut imgs {
+                            im.hidden = hidden_album.contains(&format!("image:{}", im.id));
+                        }
+                        let hidden_video_ids: Vec<i64> = vids
+                            .iter()
+                            .map(GalleryMedia::id)
+                            .filter(|vid_id| hidden_album.contains(&format!("video:{vid_id}")))
+                            .collect();
+
                         active_album.set(Some(LightboxAlbum {
                             post_id,
                             title: detail.title,
@@ -910,6 +1174,8 @@ pub fn FavoritesPage() -> impl IntoView {
                             images: imgs,
                             videos: vids,
                             liked: Some(true),
+                            hidden: post_is_hidden,
+                            hidden_video_ids,
                             loading: false,
                             error: None,
                         }));
@@ -934,11 +1200,26 @@ pub fn FavoritesPage() -> impl IntoView {
                 .map(ViewerItem::from_card)
                 .collect();
             if let Some(pos) = list.iter().position(|it| it.id == card.media.id()) {
+                viewer_post_id.set(None);
                 viewer_items.set(list);
                 viewer_index.set(Some(pos));
             }
         }
     });
+
+    let on_hide_toggle =
+        Callback::new(move |(kind, target_id, next_hidden): (LikeTargetKind, i64, bool)| {
+            dispatch_hide_toggle(
+                kind,
+                target_id,
+                next_hidden,
+                hidden_keys,
+                cards,
+                active_album,
+                viewer_items,
+                toasts,
+            );
+        });
 
     let on_like_toggle =
         Callback::new(move |(kind, target_id, next_liked): (LikeTargetKind, i64, bool)| {
@@ -1265,6 +1546,7 @@ pub fn FavoritesPage() -> impl IntoView {
                                 on_open=on_open_card
                                 on_unlock_click=on_unlock_click
                                 on_like_toggle=on_like_toggle
+                                on_hide_toggle=on_hide_toggle
                                 on_report_click=on_report_click
                             />
 
@@ -1304,6 +1586,7 @@ pub fn FavoritesPage() -> impl IntoView {
                 panic_epoch=invalidation_epoch.into()
                 on_close=Callback::new(move |()| active_album.set(None))
                 on_open_viewer=Callback::new(move |(idx, list)| {
+                    viewer_post_id.set(active_album.with_untracked(|a| a.as_ref().map(|alb| alb.post_id)));
                     viewer_items.set(list);
                     viewer_index.set(Some(idx));
                 })
@@ -1311,18 +1594,50 @@ pub fn FavoritesPage() -> impl IntoView {
                     on_like_toggle.run((LikeTargetKind::Post, pid, next));
                 })
                 on_like_item=on_like_toggle
+                on_hide_post=Callback::new(move |(pid, next)| {
+                    on_hide_toggle.run((LikeTargetKind::Post, pid, next));
+                })
+                on_hide_item=on_hide_toggle
                 on_report=on_report_click
                 on_unlock_click=on_unlock_click
             />
 
-            <Viewer
-                items=viewer_items.into()
-                index=viewer_index
-                panic_epoch=invalidation_epoch.into()
-                on_like_toggle=on_like_toggle
-                on_report=on_report_click
-                on_unlock_click=on_unlock_click
-            />
+            {move || {
+                let pid = viewer_post_id.get();
+                match pid {
+                    Some(post_id) => {
+                        let post_hidden = Signal::derive(move || {
+                            hidden_keys.with(|s| s.contains(&format!("post:{post_id}")))
+                        });
+                        view! {
+                            <Viewer
+                                items=viewer_items.into()
+                                index=viewer_index
+                                panic_epoch=invalidation_epoch.into()
+                                post_id=post_id
+                                post_hidden=post_hidden
+                                on_like_toggle=on_like_toggle
+                                on_hide_toggle=on_hide_toggle
+                                on_report=on_report_click
+                                on_unlock_click=on_unlock_click
+                            />
+                        }
+                        .into_any()
+                    }
+                    None => view! {
+                        <Viewer
+                            items=viewer_items.into()
+                            index=viewer_index
+                            panic_epoch=invalidation_epoch.into()
+                            on_like_toggle=on_like_toggle
+                            on_hide_toggle=on_hide_toggle
+                            on_report=on_report_click
+                            on_unlock_click=on_unlock_click
+                        />
+                    }
+                    .into_any(),
+                }
+            }}
 
             <ReportDialog
                 open=report_open.into()

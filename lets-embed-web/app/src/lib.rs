@@ -11,7 +11,7 @@ pub mod policy_sync;
 #[cfg(feature = "ssr")]
 pub mod state;
 
-use crate::components::{ImageDetails, LikeStore, Results, SearchBar};
+use crate::components::{HideStore, ImageDetails, LikeStore, Results, SearchBar};
 use crate::types::{SafetyUiState, SiteUiConfig, navigate_external};
 use leptos::{prelude::*, task::spawn_local};
 use leptos_meta::{HashedStylesheet, Link, Meta, MetaTags, provide_meta_context};
@@ -438,6 +438,9 @@ pub fn App() -> impl IntoView {
     provide_context(density);
     provide_context(crate::types::SearchStatusState::new());
     provide_context(LikeStore::new());
+    let hide_store = HideStore::new();
+    hide_store.install_browser_sync();
+    provide_context(hide_store);
 
     let safety_ui = SafetyUiState::new();
     provide_context(safety_ui);

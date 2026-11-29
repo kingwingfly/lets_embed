@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use leptos::{ev, html, prelude::*};
@@ -63,12 +64,15 @@ pub struct ToastItem {
     pub title: String,
     #[serde(default)]
     pub detail: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub action_label: Option<String>,
 }
 
 /// Cloneable, `Copy`, context-providable store managing floating top-right toasts.
 #[derive(Clone, Copy, Debug)]
 pub struct ToastStore {
     items: RwSignal<Vec<ToastItem>>,
+    actions: StoredValue<HashMap<u64, Callback<()>>>,
 }
 
 impl Default for ToastStore {
@@ -81,6 +85,7 @@ impl ToastStore {
     pub fn new() -> Self {
         Self {
             items: RwSignal::new(Vec::new()),
+            actions: StoredValue::new(HashMap::new()),
         }
     }
 
@@ -96,28 +101,81 @@ impl ToastStore {
 
     /// Push a toast of any [`ToastKind`] and return its unique ID.
     pub fn push(self, kind: ToastKind, title: impl Into<String>, detail: Option<String>) -> u64 {
+        self.push_internal(kind, title.into(), detail, None, None)
+    }
+
+    /// Push a toast with an inline action button (e.g. `"Undo"`). Clicking the button
+    /// runs `on_action` and immediately dismisses the toast.
+    pub fn push_with_action(
+        self,
+        kind: ToastKind,
+        title: impl Into<String>,
+        detail: Option<String>,
+        action_label: impl Into<String>,
+        on_action: Callback<()>,
+    ) -> u64 {
+        let lbl = action_label.into();
+        let trimmed = lbl.trim().to_string();
+        if trimmed.is_empty() {
+            return self.push_internal(kind, title.into(), detail, None, None);
+        }
+        self.push_internal(kind, title.into(), detail, Some(trimmed), Some(on_action))
+    }
+
+    fn push_internal(
+        self,
+        kind: ToastKind,
+        title: String,
+        detail: Option<String>,
+        action_label: Option<String>,
+        on_action: Option<Callback<()>>,
+    ) -> u64 {
         let id = NEXT_TOAST_ID.fetch_add(1, Ordering::Relaxed);
         let detail = detail
             .map(|d| d.trim().to_string())
             .filter(|d| !d.is_empty());
+        if let Some(cb) = on_action {
+            let _ = self.actions.try_update_value(|map| {
+                map.insert(id, cb);
+            });
+        }
         let item = ToastItem {
             id,
             kind,
-            title: title.into(),
+            title,
             detail,
+            action_label,
         };
+        let mut dropped_ids: Vec<u64> = Vec::new();
         let _ = self.items.try_update(|list| {
             list.push(item);
             if list.len() > MAX_VISIBLE_TOASTS {
                 let drop_count = list.len() - MAX_VISIBLE_TOASTS;
-                list.drain(0..drop_count);
+                dropped_ids.extend(list.drain(0..drop_count).map(|t| t.id));
             }
         });
+        if !dropped_ids.is_empty() {
+            let _ = self.actions.try_update_value(|map| {
+                for did in dropped_ids {
+                    map.remove(&did);
+                }
+            });
+        }
         id
     }
 
     pub fn success(self, title: impl Into<String>, detail: Option<String>) -> u64 {
         self.push(ToastKind::Success, title, detail)
+    }
+
+    pub fn success_with_action(
+        self,
+        title: impl Into<String>,
+        detail: Option<String>,
+        action_label: impl Into<String>,
+        on_action: Callback<()>,
+    ) -> u64 {
+        self.push_with_action(ToastKind::Success, title, detail, action_label, on_action)
     }
 
     pub fn error(self, title: impl Into<String>, detail: Option<String>) -> u64 {
@@ -132,16 +190,41 @@ impl ToastStore {
         self.push(ToastKind::Info, title, detail)
     }
 
+    pub fn info_with_action(
+        self,
+        title: impl Into<String>,
+        detail: Option<String>,
+        action_label: impl Into<String>,
+        on_action: Callback<()>,
+    ) -> u64 {
+        self.push_with_action(ToastKind::Info, title, detail, action_label, on_action)
+    }
+
+    pub(crate) fn trigger_action(self, id: u64) {
+        let cb = self
+            .actions
+            .try_update_value(|map| map.remove(&id))
+            .flatten();
+        self.dismiss(id);
+        if let Some(cb) = cb {
+            cb.run(());
+        }
+    }
+
     /// Dismiss a single toast by ID.
     pub fn dismiss(self, id: u64) {
         let _ = self.items.try_update(|list| {
             list.retain(|item| item.id != id);
+        });
+        let _ = self.actions.try_update_value(|map| {
+            map.remove(&id);
         });
     }
 
     /// Dismiss all active toasts.
     pub fn clear(self) {
         let _ = self.items.try_update(Vec::clear);
+        let _ = self.actions.try_update_value(HashMap::clear);
     }
 }
 
@@ -305,6 +388,20 @@ fn ToastCard(item: ToastItem, store: ToastStore) -> impl IntoView {
                 <div class="le-toast-title">{item.title}</div>
                 {item.detail.map(|detail| view! {
                     <div class="le-toast-detail">{detail}</div>
+                })}
+                {item.action_label.map(|label| view! {
+                    <div class="le-toast-actions">
+                        <button
+                            type="button"
+                            class="le-toast-action"
+                            on:click=move |ev: ev::MouseEvent| {
+                                ev.stop_propagation();
+                                store.trigger_action(id);
+                            }
+                        >
+                            {label}
+                        </button>
+                    </div>
                 })}
             </div>
             <button

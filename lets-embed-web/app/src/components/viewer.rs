@@ -7,7 +7,10 @@ use wasm_bindgen::JsCast;
 use web_sys::TouchEvent;
 
 use crate::{
-    components::{BlurredMediaCard, LikeButton, LikeVariant},
+    components::{
+        BlurredMediaCard, HideButton, HideStore, HideVariant, LikeButton, LikeVariant,
+        UserHiddenCover,
+    },
     types::{
         SafetyUiState, handle_mask_unlock, image_card_label, image_card_tooltip,
         image_display_name, mask_to_ui,
@@ -56,6 +59,7 @@ pub fn Viewer(
     let navigate = use_navigate();
     let dialog_ref: NodeRef<html::Div> = NodeRef::new();
     let safety = use_context::<SafetyUiState>();
+    let hide_store = use_context::<HideStore>().unwrap_or_default();
 
     lock_body_scroll();
     let modal_layer = lets_embed_ui::browser::push_modal_layer();
@@ -239,46 +243,89 @@ pub fn Viewer(
             .enumerate()
             .map(|(slide_idx, im)| {
                 let content = match im {
-                    ProjectedImage::Clear { id, url, .. } => {
-                        let href = details_href(*id);
+                    ProjectedImage::Clear {
+                        id,
+                        url,
+                        width,
+                        height,
+                        ..
+                    } => {
+                        let img_id = *id;
+                        let href = details_href(img_id);
                         let click_href = href.clone();
                         let nav = nav_slide.clone();
                         let src = url.clone();
                         let alt = image_display_name(im)
                             .map(ToOwned::to_owned)
-                            .unwrap_or_else(|| format!("Image #{id}"));
+                            .unwrap_or_else(|| format!("Image #{img_id}"));
+                        let (w, h) = if *width > 0 && *height > 0 {
+                            (*width, *height)
+                        } else {
+                            (4, 3)
+                        };
+                        let aspect_style = format!("aspect-ratio:{w}/{h};");
                         view! {
-                            <a
-                                href=href
-                                title="Open image details & similar"
-                                class="max-h-full max-w-full flex items-center justify-center"
-                                on:click=move |ev: ev::MouseEvent| {
-                                    ev.stop_propagation();
-                                    if !(ev.ctrl_key() || ev.meta_key() || ev.shift_key() || ev.alt_key() || ev.button() != 0) {
-                                        ev.prevent_default();
-                                        let nav = nav.clone();
-                                        navigate_from_modal(
-                                            click_href.clone(),
-                                            move || {
-                                                index.set(None);
-                                                if let Some(cb) = on_navigate {
-                                                    cb.run(());
-                                                }
-                                            },
-                                            move |dest, replace| {
-                                                nav(dest, NavigateOptions { replace, ..Default::default() });
-                                            },
-                                        );
+                            {move || {
+                                let p_hidden =
+                                    post_id.is_some_and(|pid| hide_store.is_hidden("post", pid));
+                                let i_hidden = hide_store.is_hidden("image", img_id);
+                                if p_hidden || i_hidden {
+                                    view! {
+                                        <div
+                                            class="w-full max-w-[min(92vw,760px)] max-h-[calc(100dvh-7rem)] overflow-hidden rounded-2xl ring-1 ring-white/15"
+                                            on:click=|ev| ev.stop_propagation()
+                                        >
+                                            <UserHiddenCover
+                                                kind="image"
+                                                target_id=img_id
+                                                unhide_kind=if p_hidden { Some("post") } else { None }
+                                                unhide_id=if p_hidden { post_id } else { None }
+                                                aspect_style=aspect_style.clone()
+                                                img_src=src.clone()
+                                                alt=alt.clone()
+                                            />
+                                        </div>
                                     }
+                                    .into_any()
+                                } else {
+                                    let click_href = click_href.clone();
+                                    let nav = nav.clone();
+                                    view! {
+                                        <a
+                                            href=href.clone()
+                                            title="Open image details & similar"
+                                            class="max-h-full max-w-full flex items-center justify-center"
+                                            on:click=move |ev: ev::MouseEvent| {
+                                                ev.stop_propagation();
+                                                if !(ev.ctrl_key() || ev.meta_key() || ev.shift_key() || ev.alt_key() || ev.button() != 0) {
+                                                    ev.prevent_default();
+                                                    let nav = nav.clone();
+                                                    navigate_from_modal(
+                                                        click_href.clone(),
+                                                        move || {
+                                                            index.set(None);
+                                                            if let Some(cb) = on_navigate {
+                                                                cb.run(());
+                                                            }
+                                                        },
+                                                        move |dest, replace| {
+                                                            nav(dest, NavigateOptions { replace, ..Default::default() });
+                                                        },
+                                                    );
+                                                }
+                                            }
+                                        >
+                                            <img
+                                                src=src.clone()
+                                                alt=alt.clone()
+                                                loading="lazy"
+                                                class="max-h-[calc(100dvh-6.5rem)] max-w-[96vw] object-contain select-none cursor-pointer"
+                                            />
+                                        </a>
+                                    }
+                                    .into_any()
                                 }
-                            >
-                                <img
-                                    src=src
-                                    alt=alt
-                                    loading="lazy"
-                                    class="max-h-[calc(100dvh-6.5rem)] max-w-[96vw] object-contain select-none cursor-pointer"
-                                />
-                            </a>
+                            }}
                         }
                         .into_any()
                     }
@@ -423,6 +470,13 @@ pub fn Viewer(
                             show_label=true
                             hide_label_mobile=true
                         />
+                        <HideButton
+                            kind="post"
+                            target_id=pid
+                            variant=HideVariant::Overlay
+                            show_label=true
+                            hide_label_mobile=true
+                        />
                     })}
                     {move || current_image.get().map(|im| {
                         let im_id = im.id();
@@ -438,6 +492,13 @@ pub fn Viewer(
                                 kind="image"
                                 target_id=im_id
                                 variant=LikeVariant::Overlay
+                                show_label=true
+                                hide_label_mobile=true
+                            />
+                            <HideButton
+                                kind="image"
+                                target_id=im_id
+                                variant=HideVariant::Overlay
                                 show_label=true
                                 hide_label_mobile=true
                             />

@@ -1,6 +1,7 @@
 use crate::{
     components::{
-        BlurredMediaCard, LikeButton, LikeVariant, Viewer,
+        BlurredMediaCard, HideButton, HideStore, HideVariant, LikeButton, LikeVariant,
+        UserHiddenCover, Viewer,
         image_details::{list_post_images, list_post_videos},
     },
     types::{GalleryDensityState, PostItem, SafetyUiState, handle_mask_unlock, mask_to_ui},
@@ -14,7 +15,7 @@ use leptos_router::{NavigateOptions, hooks::use_navigate};
 use leptos_use_element_size::{UseElementSizeReturn, use_element_size};
 use leptos_use_event_listener::use_event_listener;
 use leptos_use_intersection_observer::use_intersection_observer;
-use lets_embed_ui::{ContentMaskCard, DensityPicker, GalleryMask, ReportTargetKind};
+use lets_embed_ui::{ContentMaskCard, DensityPicker, GalleryMask, ReportTargetKind, use_toast_store};
 use search_types::{MediaKind, PostMeta, ProjectedImage, ProjectedVideo};
 
 const PAGE: usize = 20;
@@ -38,6 +39,9 @@ pub fn Lightbox(post: PostItem, lightbox: RwSignal<Option<PostItem>>) -> impl In
     let navigate = use_navigate();
     let dialog_ref: NodeRef<html::Div> = NodeRef::new();
     let safety = use_context::<SafetyUiState>();
+    let hide_store = use_context::<HideStore>().unwrap_or_default();
+    let toast = use_toast_store();
+    let post_hidden = Memo::new(move |_| hide_store.is_hidden("post", post_id));
 
     lock_body_scroll();
     let modal_layer = lets_embed_ui::browser::push_modal_layer();
@@ -191,14 +195,35 @@ pub fn Lightbox(post: PostItem, lightbox: RwSignal<Option<PostItem>>) -> impl In
                             .then(|| format!("{width}×{height}"));
                         view! {
                             <div class="relative group rounded-xl overflow-hidden bg-black ring-1 ring-white/10">
-                                <video
-                                    class="w-full block bg-black object-contain select-none"
-                                    style=aspect
-                                    controls
-                                    playsinline
-                                    preload="metadata"
-                                    src=vid_url
-                                />
+                                {move || {
+                                    let p_hidden = post_hidden.get();
+                                    let v_hidden = hide_store.is_hidden("video", vid_id);
+                                    if p_hidden || v_hidden {
+                                        view! {
+                                            <UserHiddenCover
+                                                kind="video"
+                                                target_id=vid_id
+                                                unhide_kind=if p_hidden { Some("post") } else { None }
+                                                unhide_id=if p_hidden { Some(post_id) } else { None }
+                                                aspect_style=aspect.clone()
+                                                alt=format!("Video #{vid_id}")
+                                            />
+                                        }
+                                        .into_any()
+                                    } else {
+                                        view! {
+                                            <video
+                                                class="w-full block bg-black object-contain select-none"
+                                                style=aspect.clone()
+                                                controls
+                                                playsinline
+                                                preload="metadata"
+                                                src=vid_url.clone()
+                                            />
+                                        }
+                                        .into_any()
+                                    }
+                                }}
                                 <div class="absolute top-1.5 right-1.5 z-10 flex items-center gap-1">
                                     {safety.filter(|s| s.is_managed.get()).map(|s| view! {
                                         <button
@@ -217,6 +242,11 @@ pub fn Lightbox(post: PostItem, lightbox: RwSignal<Option<PostItem>>) -> impl In
                                             "Report"
                                         </button>
                                     })}
+                                    <HideButton
+                                        kind="video"
+                                        target_id=vid_id
+                                        variant=HideVariant::Card
+                                    />
                                     <LikeButton
                                         kind="video"
                                         target_id=vid_id
@@ -270,7 +300,12 @@ pub fn Lightbox(post: PostItem, lightbox: RwSignal<Option<PostItem>>) -> impl In
                                     alt=format!("Video #{vid_id}")
                                     compact=true
                                 />
-                                <div class="absolute top-1.5 right-1.5 z-10">
+                                <div class="absolute top-1.5 right-1.5 z-10 flex items-center gap-1">
+                                    <HideButton
+                                        kind="video"
+                                        target_id=vid_id
+                                        variant=HideVariant::Card
+                                    />
                                     <LikeButton
                                         kind="video"
                                         target_id=vid_id
@@ -306,7 +341,12 @@ pub fn Lightbox(post: PostItem, lightbox: RwSignal<Option<PostItem>>) -> impl In
                                     compact=true
                                     on_unlock_click=on_unlock
                                 />
-                                <div class="absolute top-1.5 right-1.5 z-10">
+                                <div class="absolute top-1.5 right-1.5 z-10 flex items-center gap-1">
+                                    <HideButton
+                                        kind="video"
+                                        target_id=vid_id
+                                        variant=HideVariant::Card
+                                    />
                                     <LikeButton
                                         kind="video"
                                         target_id=vid_id
@@ -429,6 +469,13 @@ pub fn Lightbox(post: PostItem, lightbox: RwSignal<Option<PostItem>>) -> impl In
                         show_label=true
                         hide_label_mobile=true
                     />
+                    <HideButton
+                        kind="post"
+                        target_id=post_id
+                        variant=HideVariant::Overlay
+                        show_label=true
+                        hide_label_mobile=true
+                    />
                     {move || safety.filter(|s| s.is_managed.get()).map(|s| {
                         let lbl = if title_for_report.is_empty() {
                             format!("Post #{post_id}")
@@ -462,6 +509,32 @@ pub fn Lightbox(post: PostItem, lightbox: RwSignal<Option<PostItem>>) -> impl In
                     >"Close"</button>
                 </div>
             </div>
+
+            {move || post_hidden.get().then(|| view! {
+                <div
+                    class="web-lightbox-hidden-banner shrink-0 flex flex-wrap items-center justify-between gap-2 px-3 sm:px-4 py-2 bg-amber-950/85 border-b border-amber-400/35 text-amber-100 text-xs sm:text-sm cursor-default"
+                    on:click=|ev| ev.stop_propagation()
+                >
+                    <div class="flex items-center gap-2 min-w-0">
+                        <span class="px-2 py-0.5 rounded-full bg-amber-400/20 text-amber-200 ring-1 ring-amber-300/35 text-[11px] font-bold uppercase tracking-wide shrink-0">
+                            "Post hidden"
+                        </span>
+                        <span class="truncate text-amber-100/90">
+                            "This post is blurred in your gallery and albums."
+                        </span>
+                    </div>
+                    <button
+                        type="button"
+                        class="px-3 py-1 rounded-full bg-white/95 hover:bg-white text-slate-900 text-xs font-semibold shadow-sm transition-colors cursor-pointer shrink-0"
+                        on:click=move |ev: ev::MouseEvent| {
+                            ev.stop_propagation();
+                            hide_store.set_hidden("post", post_id, false, Some(toast));
+                        }
+                    >
+                        "Unhide post"
+                    </button>
+                </div>
+            })}
 
             <div
                 class="web-lightbox-body flex-1 min-h-0 flex flex-col md:flex-row gap-2 p-2 cursor-default"
@@ -506,26 +579,48 @@ pub fn Lightbox(post: PostItem, lightbox: RwSignal<Option<PostItem>>) -> impl In
                                                     .filter(|s| !s.is_empty())
                                                     .unwrap_or_else(|| format!("Image #{img_id}"));
                                                 view! {
-                                                    <button
-                                                        type="button"
-                                                        aria-label=move || format!("Zoom image {} of {}", i + 1, total_images())
-                                                        class="block w-full p-0 border-0 bg-transparent cursor-zoom-in focus-visible:outline-2 focus-visible:outline-sky-400"
-                                                        style=aspect_style
-                                                        on:click=move |_| {
-                                                            viewer_images.set_value(images_sig.get_untracked());
-                                                            viewer.set(Some(i));
+                                                    {move || {
+                                                        let p_hidden = post_hidden.get();
+                                                        let i_hidden = hide_store.is_hidden("image", img_id);
+                                                        if p_hidden || i_hidden {
+                                                            view! {
+                                                                <UserHiddenCover
+                                                                    kind="image"
+                                                                    target_id=img_id
+                                                                    unhide_kind=if p_hidden { Some("post") } else { None }
+                                                                    unhide_id=if p_hidden { Some(post_id) } else { None }
+                                                                    aspect_style=aspect_style.clone()
+                                                                    img_src=url.clone()
+                                                                    alt=alt.clone()
+                                                                />
+                                                            }
+                                                            .into_any()
+                                                        } else {
+                                                            view! {
+                                                                <button
+                                                                    type="button"
+                                                                    aria-label=move || format!("Zoom image {} of {}", i + 1, total_images())
+                                                                    class="block w-full p-0 border-0 bg-transparent cursor-zoom-in focus-visible:outline-2 focus-visible:outline-sky-400"
+                                                                    style=aspect_style.clone()
+                                                                    on:click=move |_| {
+                                                                        viewer_images.set_value(images_sig.get_untracked());
+                                                                        viewer.set(Some(i));
+                                                                    }
+                                                                >
+                                                                    <img
+                                                                        loading="lazy"
+                                                                        decoding="async"
+                                                                        width=w
+                                                                        height=h
+                                                                        alt=alt.clone()
+                                                                        class="block w-full h-full object-cover group-hover:scale-[1.02] transition-transform duration-300"
+                                                                        src=url.clone()
+                                                                    />
+                                                                </button>
+                                                            }
+                                                            .into_any()
                                                         }
-                                                    >
-                                                        <img
-                                                            loading="lazy"
-                                                            decoding="async"
-                                                            width=w
-                                                            height=h
-                                                            alt=alt
-                                                            class="block w-full h-full object-cover group-hover:scale-[1.02] transition-transform duration-300"
-                                                            src=url
-                                                        />
-                                                    </button>
+                                                    }}
                                                 }
                                                 .into_any()
                                             }
@@ -577,7 +672,12 @@ pub fn Lightbox(post: PostItem, lightbox: RwSignal<Option<PostItem>>) -> impl In
                                         view! {
                                             <div class="relative group w-full overflow-hidden rounded-xl bg-white/10 ring-1 ring-white/10">
                                                 {media_view}
-                                                <div class="absolute top-1.5 right-1.5 z-10">
+                                                <div class="absolute top-1.5 right-1.5 z-10 flex items-center gap-1">
+                                                    <HideButton
+                                                        kind="image"
+                                                        target_id=img_id
+                                                        variant=HideVariant::Card
+                                                    />
                                                     <LikeButton
                                                         kind="image"
                                                         target_id=img_id

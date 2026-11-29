@@ -36,6 +36,40 @@ use crate::{
 
 const MERGE_TICKET_TTL_SECS: u64 = 600;
 
+/// Phase-3 D1 batch statement that unions hidden items from the abandoned user into
+/// the preserved user without clobbering existing rows (`INSERT OR IGNORE`).
+pub(crate) const MERGE_HIDDEN_UNION_SQL: &str =
+    "INSERT OR IGNORE INTO user_hidden_items (user_id, kind, target_id, reason, created_at) \
+     SELECT ?1, kind, target_id, reason, created_at FROM user_hidden_items WHERE user_id = ?2";
+
+/// Phase-3 D1 batch statement that removes the abandoned user's hidden rows after union.
+pub(crate) const MERGE_HIDDEN_DELETE_ABANDONED_SQL: &str =
+    "DELETE FROM user_hidden_items WHERE user_id = ?1";
+
+/// Pure reference model of the Phase-3 `user_hidden_items` merge union
+/// (`INSERT OR IGNORE` into preserved + `DELETE` abandoned) for host unit tests.
+#[cfg(test)]
+fn union_hidden_items_for_merge(
+    preserved_rows: &[crate::types::HiddenRow],
+    abandoned_rows: &[crate::types::HiddenRow],
+) -> Vec<crate::types::HiddenRow> {
+    use std::collections::HashSet;
+
+    let mut seen: HashSet<(String, i64)> = HashSet::new();
+    let mut out = Vec::new();
+    for row in preserved_rows {
+        if seen.insert((row.kind.clone(), row.target_id)) {
+            out.push(row.clone());
+        }
+    }
+    for row in abandoned_rows {
+        if seen.insert((row.kind.clone(), row.target_id)) {
+            out.push(row.clone());
+        }
+    }
+    out
+}
+
 /// Expected EIP-4361 statement for linking/merging an Ethereum wallet with `user_id`.
 pub fn expected_siwe_merge_statement(user_id: &str) -> String {
     format!("Link or merge Ethereum wallet with account {user_id}.")
@@ -1050,6 +1084,21 @@ pub async fn confirm(
         }
     }
 
+    // Union per-user hidden/disliked items from abandoned account into preserved account
+    // (`INSERT OR IGNORE`) and delete abandoned rows atomically inside Phase 3.
+    if let Ok(s1) = db
+        .prepare(MERGE_HIDDEN_UNION_SQL)
+        .bind(&[preserved.user_id.as_str().into(), abandoned.user_id.as_str().into()])
+    {
+        stmts.push(s1);
+    }
+    if let Ok(s2) = db
+        .prepare(MERGE_HIDDEN_DELETE_ABANDONED_SQL)
+        .bind(&[abandoned.user_id.as_str().into()])
+    {
+        stmts.push(s2);
+    }
+
     // Move all identities (login + payment) from abandoned account to preserved account.
     if let Ok(s) = db
         .prepare("UPDATE user_identities SET user_id = ?1 WHERE user_id = ?2")
@@ -1296,5 +1345,47 @@ mod tests {
             ),
             (AssuranceLevel::Verified18, true)
         );
+    }
+
+    #[test]
+    fn merge_hidden_items_unions_without_clobbering_preserved_entries() {
+        use crate::types::HiddenRow;
+
+        assert!(MERGE_HIDDEN_UNION_SQL.contains("INSERT OR IGNORE INTO user_hidden_items"));
+        assert!(MERGE_HIDDEN_UNION_SQL.contains("WHERE user_id = ?2"));
+        assert_eq!(
+            MERGE_HIDDEN_DELETE_ABANDONED_SQL,
+            "DELETE FROM user_hidden_items WHERE user_id = ?1"
+        );
+
+        let preserved = vec![HiddenRow {
+            kind: "post".into(),
+            target_id: 10,
+            reason: Some("kept reason".into()),
+            created_at: 200,
+        }];
+        let abandoned = vec![
+            HiddenRow {
+                kind: "post".into(),
+                target_id: 10,
+                reason: Some("abandoned duplicate".into()),
+                created_at: 100,
+            },
+            HiddenRow {
+                kind: "image".into(),
+                target_id: 55,
+                reason: Some("dislike".into()),
+                created_at: 150,
+            },
+        ];
+
+        let merged = union_hidden_items_for_merge(&preserved, &abandoned);
+        assert_eq!(merged.len(), 2);
+        // Preserved entry wins on conflict (INSERT OR IGNORE semantics)
+        assert_eq!(merged[0].target_id, 10);
+        assert_eq!(merged[0].reason.as_deref(), Some("kept reason"));
+        // Abandoned-only item is copied over so it never reappears after merge
+        assert_eq!(merged[1].kind, "image");
+        assert_eq!(merged[1].target_id, 55);
     }
 }

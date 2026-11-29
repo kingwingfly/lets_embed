@@ -70,6 +70,8 @@ pub struct LikePreviewsPostBody {
 pub struct PostPreviewItem {
     pub post_id: i64,
     pub title: String,
+    #[serde(default)]
+    pub authors: Vec<String>,
     pub image_count: usize,
     pub video_count: usize,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -94,6 +96,8 @@ pub(crate) fn video_cover_json(video: &ProjectedVideo) -> Option<serde_json::Val
 pub(crate) fn build_post_preview_item(
     post_id: i64,
     title: String,
+    authors: Vec<String>,
+    title_displayable: bool,
     image_count: usize,
     video_count: usize,
     cover_image: Option<&ProjectedImage>,
@@ -106,9 +110,15 @@ pub(crate) fn build_post_preview_item(
     } else {
         None
     };
+    let safe_authors = if title_displayable {
+        authors
+    } else {
+        Vec::new()
+    };
     PostPreviewItem {
         post_id,
         title,
+        authors: safe_authors,
         image_count,
         video_count,
         cover,
@@ -146,9 +156,16 @@ pub async fn like_previews_post(
         StatusCode::INTERNAL_SERVER_ERROR
     })?;
 
-    let (proj_images, proj_videos) = tokio::try_join!(
+    let displayable_post_ids: Vec<i64> = projected_posts
+        .iter()
+        .filter(|p| p.title_displayable)
+        .map(|p| p.post_id)
+        .collect();
+
+    let (proj_images, proj_videos, authors_map) = tokio::try_join!(
         engine.project_images(&raw_images, &ctx.policy, &ctx.caller, &ctx.signer),
         engine.project_videos(&raw_videos, &ctx.policy, &ctx.caller, &ctx.signer),
+        engine.post_authors_by_ids(&displayable_post_ids),
     )
     .map_err(|e| {
         tracing::error!("like_previews_post projection failed: {e}");
@@ -168,9 +185,12 @@ pub async fn like_previews_post(
         .into_iter()
         .filter_map(|pid| {
             let p = post_map.get(&pid)?;
+            let authors = authors_map.get(&pid).cloned().unwrap_or_default();
             Some(build_post_preview_item(
                 pid,
                 p.safe_title.clone(),
+                authors,
+                p.title_displayable,
                 p.image_count,
                 p.video_count,
                 p.cover_image.as_ref(),
@@ -729,6 +749,8 @@ mod tests {
         let post_item = build_post_preview_item(
             12,
             "Locked Album".into(),
+            vec!["Secret Artist".into()],
+            false,
             5,
             1,
             Some(&placeholder_img),
@@ -737,6 +759,8 @@ mod tests {
         let vid_only_post = build_post_preview_item(
             13,
             "Blurred Video".into(),
+            vec!["Artist A".into(), "Artist B".into()],
+            true,
             0,
             1,
             None,
@@ -750,18 +774,20 @@ mod tests {
         };
         let val = serde_json::to_value(&resp).unwrap();
 
-        // Post 12 cover has tagged `"state":"placeholder"` and zero url/name/cap.
+        // Post 12 cover has tagged `"state":"placeholder"`, zero url/name/cap, and empty authors!
         let p0 = &val["posts"][0];
         assert_eq!(p0["post_id"], 12);
         assert_eq!(p0["title"], "Locked Album");
+        assert_eq!(p0["authors"], serde_json::json!([]));
         assert_eq!(p0["image_count"], 5);
         assert_eq!(p0["video_count"], 1);
         assert_eq!(p0["cover"]["state"], "placeholder");
         assert!(p0["cover"].get("url").is_none());
         assert!(p0["cover"].get("name").is_none());
 
-        // Video-only Post 13 cover preserves `"kind":"video"` and `"state":"blurred"` (NEVER Clear!).
+        // Video-only Post 13 cover preserves `"kind":"video"`, displayable authors, and `"state":"blurred"` (NEVER Clear!).
         let p1 = &val["posts"][1];
+        assert_eq!(p1["authors"], serde_json::json!(["Artist A", "Artist B"]));
         assert_eq!(p1["cover"]["kind"], "video");
         assert_eq!(p1["cover"]["state"], "blurred");
         assert_eq!(p1["cover"]["can_click_reveal"], true);

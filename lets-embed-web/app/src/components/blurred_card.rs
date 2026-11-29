@@ -123,6 +123,7 @@ pub fn BlurredMediaCard(
     #[prop(optional)] on_open: Option<Callback<()>>,
 ) -> impl IntoView {
     let safety = use_context::<SafetyUiState>();
+    let hide_store = use_context::<crate::components::HideStore>();
     let toast = use_toast_store();
 
     let revealed_url: RwSignal<Option<String>> = RwSignal::new(None);
@@ -136,6 +137,20 @@ pub fn BlurredMediaCard(
                 last_epoch.set_value(cur);
                 revealed_url.set(None);
                 revealing.set(false);
+            }
+        });
+    }
+
+    // If a user marks an already click-revealed Policy v3 Blurred item as hidden,
+    // immediately collapse back to the Policy v3 blurred state. Unhiding NEVER reveals it.
+    if let Some(hs) = hide_store {
+        let kind_str = match kind {
+            MediaKind::Image => "image",
+            MediaKind::Video => "video",
+        };
+        Effect::new(move |_| {
+            if hs.is_hidden(kind_str, asset_id) {
+                revealed_url.set(None);
             }
         });
     }
