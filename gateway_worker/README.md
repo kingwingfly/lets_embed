@@ -43,13 +43,32 @@ The edge gateway enforces Policy v3 content safety, authoritative geo-blocking, 
   - `JWT_SECRET`, `SESSION_V2_SECRET` (or `SESSION_SECRET`), `MEDIA_CAP_SECRET`, `GATEWAY_ASSERTION_SECRET`, `INTERNAL_API_SECRET`, `GUEST_SESSION_SECRET`, `ADMIN_ASSERTION_SECRET`
   - `CF_ACCESS_CLIENT_ID`, `CF_ACCESS_CLIENT_SECRET`
   - `ADMIN_ALLOWED_EMAILS` (comma-separated, case-insensitive)
+- **Variables (`[vars]`)**:
+  - `CF_ACCESS_AUD` — Cloudflare Access Application AUD tag protecting `/admin` and `/admin/*`
+  - `ADMIN_ALLOWED_EMAILS` — optional comma-separated, case-insensitive list of allowlisted staff emails (can also be set as a secret)
+  - `API_UPSTREAM`, `IMAGE_UPSTREAM`, `VIDEO_UPSTREAM` — private origin URLs proxied by the gateway (trailing slashes trimmed at runtime)
 - **Never bound**: `PROVIDER_SECRETS_KEY` must never be bound to `gateway_worker`.
+
+## Cloudflare Access and Deployment
+
+1. **Interactive admin Access policy**: protect **only** `/admin` and `/admin/*` on your public gallery hostname (never attach interactive Access to `/` or `/user/*`). Put the Access application's AUD tag in `CF_ACCESS_AUD` and optionally restrict staff emails via `ADMIN_ALLOWED_EMAILS`. (`/user/admin` and `/user/admin/*` are retired and return `404`.)
+2. **Private upstream Service Tokens**: protect `API_UPSTREAM`, `IMAGE_UPSTREAM`, and `VIDEO_UPSTREAM` with Cloudflare Access Service Auth policies and configure `CF_ACCESS_CLIENT_ID` and `CF_ACCESS_CLIENT_SECRET` as Wrangler secrets on `gateway_worker`. The gateway attaches those headers when proxying to private upstreams and when probing `{API_UPSTREAM}/health` for cold-start wakeups (`/_gw/ready`).
+3. **3-Worker deploy order**: deploy `user_worker`, then `admin_dashboard_worker`, then `gateway_worker` from the repository root (`workers_dev = false`; attach your gallery hostname via a Custom Domain or Zone Route in Cloudflare):
+
+   ```sh
+   npm ci
+   npx wrangler deploy --cwd user_worker
+   npx wrangler deploy --cwd admin_dashboard_worker
+   npx wrangler deploy --cwd gateway_worker
+   ```
+
+See the root [`README.md`](../README.md#serverless-deployment) for the full end-to-end deployment guide (Cloud Run Managed Mode, D1 migrations, and shared `SITE_SECRET` setup).
 
 ## Verification
 
 ```bash
-CARGO_TARGET_DIR=/run/media/louis/Work/rust/lets_embed/target cargo test --offline -p gateway_worker
-CARGO_TARGET_DIR=/run/media/louis/Work/rust/lets_embed/target cargo clippy --offline -p gateway_worker --target wasm32-unknown-unknown -- -D warnings
-(cd gateway_worker && CARGO_TARGET_DIR=/run/media/louis/Work/rust/lets_embed/target worker-build --release)
-node --test gateway_worker/tests/site-policy.cjs
+cargo test -p gateway_worker
+cargo clippy -p gateway_worker --target wasm32-unknown-unknown -- -D warnings
+(cd gateway_worker && worker-build --release)
+npm run test:worker-policy
 ```

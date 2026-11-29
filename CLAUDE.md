@@ -34,8 +34,15 @@ cargo sqlx migrate run                  # apply migrations in migrations/
 ORT_CUDA_VERSION=13 ORT_DYLIB_PATH=/path/to/libonnxruntime.so \
   cargo run --release -p embed -- -s fs:path/to/images
 
-# Run the search full-stack app (leptos SSR + wasm hydrate, serves on :3000)
+# Run the search full-stack app (leptos SSR + wasm hydrate, Standalone Mode on :3000)
 cargo leptos serve                      # needs cargo-leptos installed
+
+# Run worker / Policy v3 / E2E tests (see tests/e2e/README.md)
+cargo test -p user_worker
+cargo test --manifest-path admin_dashboard_worker/Cargo.toml   # separate Cargo workspace
+cargo test -p gateway_worker
+npm run test:worker-policy              # Miniflare Policy v3 / security / geo tests
+npm run test:e2e                        # Full isolated standalone + managed + 3-Worker E2E suite
 
 # Examples (per-crate, run model inference / DB import)
 cargo run --example infer_text          # siglip2
@@ -115,20 +122,13 @@ structs. Schema lives in `migrations/`.
   wasm frontend can avoid pulling server deps.
 
 ### Edge / access control
-- `gateway/` — a **Pingora** reverse proxy. Cloudflare-Access JWT validation lives behind the
-  `validate-jwt` feature (`gateway/src/jwt.rs`).
-- `gateway_worker/` — a **Cloudflare Worker** (`axum`), now **proxy + enforcement only** (no D1/KV).
-  Verifies wallet sessions and the gallery administrator's runtime Access identity. The dedicated
-  `ADMIN_WORKER` binding gives the user Worker the verified administrator context. Guest allowances
-  and wallet billing for media and searches are enforced by the cross-script `UserAccount` DO.
-- `user_worker/` — a **Cloudflare Worker** (`axum` + D1 + Durable Objects) that owns the whole user
-  system: **SIWE** (EIP-4361) wallet login → `ue_session` cookie; a points-based **billing v2** model
-  (pay-as-you-go balance + optional per-window subscription plans, no auto-renew) enforced in the
-  per-user `UserAccount` DO; **multi-chain crypto top-up** (Ethereum ETH/ERC-20 + Solana SOL/SPL,
-  verified on-chain, priced via Chainlink feeds); and likes/favorites. D1 holds
-  `users`/`payments`/`likes` and versioned gallery settings (`user_worker/migrations/`); balance/plan/dedupe live only
-  in the DO. **Deploy `user_worker` before `gateway_worker`** — the gateway's `USER_WORKER` service
-  and `USER_ACCOUNT` DO bindings reference it. Full model in `user_worker/README.md`.
+- `site_access/` — shared Policy v3 schema, RFC 5869 HKDF-SHA256 `SITE_SECRET` key derivation (`KeyDomain`), and signed token/assertion codecs (`GatewayAssertion` `ga3.`, `MediaCapability` `mc3.`, `AdminAssertion` `aa2.`, `GuestSessionToken`).
+- `lets-embed-ui/` — shared Leptos UI component library reused across `lets-embed-web`, `user_worker/web`, and `admin_dashboard_worker/web`.
+- `gateway/` — a **Pingora** reverse proxy bundled into the `lets-embed-web` container images (`:8080` → `127.0.0.1:3000`). Cloudflare-Access JWT validation (`TEAM_NAME`, `POLICY_AUD`) lives behind the `validate-jwt` feature (`gateway/src/jwt.rs`), and immutable caching applies strictly to content-hashed `/pkg/*` assets.
+- `gateway_worker/` (`lets-embed-gateway-worker`) — public **Cloudflare Worker** (`axum`, proxy + Policy v3 enforcement only, no D1/KV). Enforces Policy v3 safety and geo-blocking (`451`) via `SitePolicyDO`, verifies revocable `v2` sessions and media capabilities (`/media/{image,video,preview}/{id}?cap=...`), mints `X-Gateway-Assertion` (`ga3.`) for Managed Mode `lets-embed-web` (and probes `{API_UPSTREAM}/health` for `/_gw/ready`), routes `/user/*` to `USER_WORKER` (retiring `/user/admin*` with `404`), and verifies Cloudflare Access on `/admin*` before forwarding signed `AdminAssertion` (`aa2.`) requests to `ADMIN_DASHBOARD_WORKER` (`props = { gallery_admin = true }`).
+- `user_worker/` (`lets-embed-user-worker`) — **Cloudflare Worker** (`axum` + D1 + 3 SQLite Durable Objects: `UserAccount`, `AuthChallengeDO`, `SitePolicyDO`) owning multi-provider auth (SIWE, SIWS, OAuth2, Email OTP, Telegram, OIDC Age Assurance), revocable `v2` sessions (`__Host-ue_session`), points-based **billing v2** (PAYG + optional 5h-window plans, no auto-renew), multi-chain crypto top-ups (ETH/ERC-20 + SOL/SPL via Chainlink feeds), likes/favorites, per-user hidden/disliked items, account fusion, and `/user/api/policy`. D1 migrations live in `user_worker/migrations/` (`0001`–`0007`).
+- `admin_dashboard_worker/` (`lets-embed-admin-dashboard-worker`, standalone Cargo workspace) — **Cloudflare Worker** (`axum` + Leptos CSR SPA built via `./build-web.sh`) serving `/admin` and `/admin/*` exclusively via `gateway_worker`'s `ADMIN_DASHBOARD_WORKER` service binding (`workers_dev = false`). Binds D1 (`DB`) plus `USER_ACCOUNT` and `SITE_POLICY` DOs from `lets-embed-user-worker`, and optionally calls `POST {APP_ORIGIN}/internal/validate-safety-catalog` on publish.
+- **3-Worker deploy order**: deploy `user_worker` → `admin_dashboard_worker` → `gateway_worker` so Durable Objects and service bindings exist in order. All three Workers and Managed Mode `lets-embed-web` share one `SITE_SECRET` (`>= 32` bytes). Full guide in `README.md`, `user_worker/README.md`, and `gateway_worker/README.md`.
 
 ### Utilities
 - `img2webp/` — converts source images to `.webp` (libvips) between object stores (used as a GCP Cloud
@@ -138,6 +138,7 @@ structs. Schema lives in `migrations/`.
 ## Deployment
 
 `Dockerfile` is multi-target (`--target=`): `embed-cpu|cuda12|cuda13`, `lets-embed-web-cpu|cuda12|cuda13`,
-`img2webp`. `cloudbuild.yaml` builds and pushes all of them to a GCP Artifact Registry. The full
-serverless topology (Cloudflare Access tokens, R2, Cloud Run, domain mappings) is documented in
-`README.md`.
+`img2webp`. `cloudbuild.yaml` builds and pushes all of them to a GCP Artifact Registry. In serverless
+production, `lets-embed-web` runs in **Managed Mode** (`DEPLOYMENT_MODE=managed`, `PUBLIC_URL`,
+`POLICY_URL`, `SITE_SECRET`, `/health` readiness endpoint) behind Pingora and the 3-Worker Cloudflare
+edge stack; the full topology is documented in `README.md`.

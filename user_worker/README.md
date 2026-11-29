@@ -12,9 +12,12 @@ Identity, session, billing, and safety-preference Cloudflare Worker for lets_emb
 - **Top-ups**: support ETH, SOL, USDT and USDC. The account page opens the transfer in the customer's wallet and automatically checks the receipt for points.
 - **Likes**: post/image/video favorites stored in D1, surfaced as like buttons
   on the Leptos details page and a `/user/favorites` page.
+- **Hidden / disliked items**: per-user blurred posts/images/videos stored in D1
+  (`user_hidden_items`), managed from gallery controls and `/user/account#hidden`.
 - **Storage**: balance/plan/window/dedupe/sessions/prefs live in Durable Object SQLite; D1
-  holds `users_v2`, `user_identities`, `payments`, `likes`, `site_settings`, and
-  revision-scoped `provider_secret_versions` (AES-256-GCM encrypted).
+  holds `users_v2`, `user_identities`, `payments`, `likes`, `user_hidden_items`, `site_settings`,
+  `content_reports`, `account_merges`, and revision-scoped `provider_secret_versions`
+  (AES-256-GCM encrypted).
 
 ## Routes
 
@@ -22,7 +25,7 @@ Identity, session, billing, and safety-preference Cloudflare Worker for lets_emb
 | --- | --- | --- |
 | `/user/login` | GET | sign-in SPA (`?next=` redirect target) |
 | `/user/upgrade` | GET | sign in after reaching a free limit, then open the account top-up form. Signed-in visitors go directly to top-up. |
-| `/user/account` | GET | balance, plan, linked sign-in methods, safety preferences, wallet payments, transfer recovery and payment history |
+| `/user/account` | GET | balance, plan, linked sign-in methods, safety preferences, hidden items, wallet payments, transfer recovery and payment history |
 | `/user/favorites` | GET | liked posts/images/videos |
 | `/user/api/nonce` | GET | issue a purpose-scoped SIWE / SIWS / link nonce (`AuthChallengeDO`, 300s, single-use) |
 | `/user/api/verify` | POST | verify SIWE message + signature, set `__Host-ue_session` |
@@ -39,6 +42,9 @@ Identity, session, billing, and safety-preference Cloudflare Worker for lets_emb
 | `/user/api/like` | GET/POST/DELETE | check / add / remove a like |
 | `/user/api/likes` | GET | list likes (keyset paginated) |
 | `/user/api/likes/status` | GET | batch check liked status for comma-separated `kind:target_id` pairs |
+| `/user/api/hidden` | GET/POST/DELETE | list (keyset paginated), hide/dislike, or unhide a post/image/video |
+| `/user/api/hidden/status` | GET | batch check hidden status for comma-separated `kind:target_id` pairs |
+| `/user/api/hidden/bulk-remove` | POST | bulk unhide up to 100 `{kind, target_id}` items |
 | `/admin/*` | — | Served by `lets-embed-admin-dashboard-worker` behind Cloudflare Access (`/user/admin*` returns `404`) |
 
 ## Points & billing model (v2)
@@ -104,10 +110,10 @@ A customer who signed in with Solana can pay directly from that wallet. To pay f
 
 ## Setup & deployment (Policy v3 — 3-Worker Stack)
 
-1. Run `npm ci` from the repository root. All single-use auth nonces, OAuth/OIDC/Telegram transactions, Email OTP challenges, and Policy v3 snapshots live in Durable Object SQLite (`UserAccount`, `AuthChallengeDO`, `SitePolicyDO`) — no KV `NONCES` namespace is required.
-2. Configure `SIWE_DOMAIN`, `PUBLIC_URL`, `DEPLOYMENT_ID`, `RPC_URL`, `CHAIN_ID`, and `SOL_RPC_URL` in `user_worker/wrangler.toml`, and matching host/upstream settings in `admin_dashboard_worker/wrangler.toml` and `gateway_worker/wrangler.toml`. Fresh deployments start with deposits closed; configure receiving addresses in `/admin` → **Access & Pricing**.
+1. Install build prerequisites (`rustup target add wasm32-unknown-unknown`, `cargo install --locked wasm-bindgen-cli --version 0.2.130`, `cargo install "worker-build@^0.9"`) and run `npm ci` from the repository root. All single-use auth nonces, OAuth/OIDC/Telegram transactions, Email OTP challenges, and Policy v3 snapshots live in Durable Object SQLite (`UserAccount`, `AuthChallengeDO`, `SitePolicyDO`) — no KV `NONCES` namespace is required.
+2. Configure `SIWE_DOMAIN`, `PUBLIC_URL`, `DEPLOYMENT_ID`, `RPC_URL`, `CHAIN_ID`, and `SOL_RPC_URL` in `user_worker/wrangler.toml`, and matching host/upstream settings (`ADMIN_DOMAIN`, optional `APP_ORIGIN` for catalog validation, `API_UPSTREAM`, `IMAGE_UPSTREAM`, `VIDEO_UPSTREAM`) in `admin_dashboard_worker/wrangler.toml` and `gateway_worker/wrangler.toml`. Fresh deployments start with deposits closed; configure receiving addresses in `/admin` → **Access & Pricing**.
 3. Protect ONLY the public gateway's `/admin` and `/admin/*` paths with an administrator-only Cloudflare Access policy (do NOT attach Access to public gallery routes). Put its audience in `CF_ACCESS_AUD` and allowlisted staff emails in `ADMIN_ALLOWED_EMAILS` in `gateway_worker/wrangler.toml`. (`/user/admin` is retired and returns `404`.) See [Gateway Access setup](../gateway_worker/README.md#cloudflare-access-and-deployment).
-4. Apply ALL D1 migrations in order (`0001` through `0005`). Existing pre-v3 deployments can apply any missing migrations starting from their last applied file; all migrations are idempotent where possible:
+4. Apply ALL D1 migrations in sorted order (`0001` through `0007`, plus any newer `000*.sql` files). On an upgrading deployment, apply only the files newer than your last applied migration (SQLite `ALTER TABLE ... ADD COLUMN` statements in `0004` and `0006` should only run once):
 
    ```sh
    npx wrangler d1 execute lets-embed --cwd user_worker --remote --file migrations/0001_users.sql
@@ -115,7 +121,17 @@ A customer who signed in with Solana can pay directly from that wallet. To pay f
    npx wrangler d1 execute lets-embed --cwd user_worker --remote --file migrations/0003_identities_safety.sql
    npx wrangler d1 execute lets-embed --cwd user_worker --remote --file migrations/0004_policy_v3.sql
    npx wrangler d1 execute lets-embed --cwd user_worker --remote --file migrations/0005_versioned_provider_secrets.sql
+   npx wrangler d1 execute lets-embed --cwd user_worker --remote --file migrations/0006_account_merges.sql
+   npx wrangler d1 execute lets-embed --cwd user_worker --remote --file migrations/0007_user_hidden_items.sql
    npx wrangler d1 execute lets-embed --cwd user_worker --remote --command 'SELECT MAX(revision) AS revision FROM site_settings'
+   ```
+
+   On a fresh database you can also apply all files in order with a single loop:
+
+   ```sh
+   for f in user_worker/migrations/000*.sql; do
+     npx wrangler d1 execute lets-embed --cwd user_worker --remote --file "migrations/$(basename "$f")"
+   done
    ```
 
 5. Configure a single high-entropy master `SITE_SECRET` (at least 32 random bytes; RFC 5869 HKDF-SHA256 automatically derives isolated domain keys for sessions, internal APIs, admin assertions, media capabilities, guest sessions, and AES-256-GCM provider secrets) identically across ALL THREE Workers AND the managed `lets-embed-web` origin:
@@ -126,12 +142,10 @@ A customer who signed in with Solana can pay directly from that wallet. To pay f
    npx wrangler secret put SITE_SECRET --cwd gateway_worker
    ```
 
-   Upgrading deployments with live legacy wallet sessions may additionally keep `JWT_SECRET` set on `user_worker` and `gateway_worker` during the cutover window. Set the gateway's upstream variables (`API_UPSTREAM`, `IMAGE_UPSTREAM`, `VIDEO_UPSTREAM`) and upstream Access service token (`CF_ACCESS_CLIENT_ID` / `CF_ACCESS_CLIENT_SECRET`) on both `gateway_worker` and `admin_dashboard_worker`.
-6. Build both SPAs (`./build-web.sh` in `user_worker` and `admin_dashboard_worker`) and deploy `lets-embed-user-worker` first, then `lets-embed-admin-dashboard-worker`, then `lets-embed-gateway-worker`:
+   Upgrading deployments with live legacy wallet sessions may additionally keep `JWT_SECRET` set on `user_worker` and `gateway_worker` during the cutover window. Set the gateway's upstream variables (`API_UPSTREAM`, `IMAGE_UPSTREAM`, `VIDEO_UPSTREAM`) and upstream Access service token (`CF_ACCESS_CLIENT_ID` / `CF_ACCESS_CLIENT_SECRET`) on `gateway_worker` (and on `admin_dashboard_worker` if `APP_ORIGIN` sits behind Access).
+6. Deploy `lets-embed-user-worker` first, then `lets-embed-admin-dashboard-worker`, then `lets-embed-gateway-worker` (each Worker's `[build]` command runs `./build-web.sh` where present and `worker-build --profile wasm-release` automatically; you can also invoke `./build-web.sh` directly to pre-build/test the SPAs):
 
    ```sh
-   (cd user_worker && ./build-web.sh)
-   (cd admin_dashboard_worker && ./build-web.sh)
    npx wrangler deploy --cwd user_worker
    npx wrangler deploy --cwd admin_dashboard_worker
    npx wrangler deploy --cwd gateway_worker
