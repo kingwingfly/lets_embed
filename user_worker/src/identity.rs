@@ -285,6 +285,75 @@ pub async fn require_active_session(
     })
 }
 
+/// Pure guard ensuring an authenticated session is a revocable `v2` session (`sid.is_some()`),
+/// rejecting legacy unrevocable JWT cookies (`sid == None`).
+pub(crate) fn ensure_revocable_v2_session(
+    active: ActiveSession,
+) -> Result<ActiveSession, &'static str> {
+    if active
+        .sid
+        .as_deref()
+        .map(str::trim)
+        .is_some_and(|s| !s.is_empty())
+    {
+        Ok(active)
+    } else {
+        Err("revocable session required; please sign in again")
+    }
+}
+
+/// Verify `ue_session` cookie AND require a live revocable `v2` session (`sid.is_some()`).
+/// Rejects legacy unrevocable JWT cookies fail-closed with `401 Unauthorized`.
+pub async fn require_revocable_v2_session(
+    st: &AppState,
+    cookies: &Cookies,
+) -> Result<ActiveSession, Response> {
+    // Pass `legacy_secret = None` so legacy unrevocable JWT cookies are rejected immediately.
+    let Some(verified) = session::verify_cookie_session(cookies, &st.session_v2_secret, None) else {
+        return Err(api_err(
+            StatusCode::UNAUTHORIZED,
+            "not signed in or session requires re-authentication",
+        ));
+    };
+    let Some(sid) = verified
+        .sid()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    else {
+        return Err(api_err(
+            StatusCode::UNAUTHORIZED,
+            "revocable session required; please sign in again",
+        ));
+    };
+
+    let ctx = match do_client::do_session_context(&st.env, verified.do_key(), Some(sid)).await {
+        Ok(c) => c,
+        Err(e) => {
+            worker::console_error!("session-context DO failed: {e:?}");
+            return Err(api_err(
+                StatusCode::BAD_GATEWAY,
+                "account service unavailable",
+            ));
+        }
+    };
+
+    if !ctx.active || ctx.banned || ctx.suspended {
+        return Err(api_err(StatusCode::FORBIDDEN, "account banned or suspended"));
+    }
+    if !ctx.sid_valid {
+        cookies.add(session::clear_session_cookie());
+        return Err(api_err(StatusCode::UNAUTHORIZED, "session revoked or expired"));
+    }
+
+    ensure_revocable_v2_session(ActiveSession {
+        user_id: verified.user_id().to_string(),
+        do_key: verified.do_key().to_string(),
+        sid: Some(sid.to_string()),
+        ctx,
+    })
+    .map_err(|msg| api_err(StatusCode::UNAUTHORIZED, msg))
+}
+
 /// Optional live session lookup (returns `None` when unauthenticated or revoked).
 pub async fn optional_active_session(st: &AppState, cookies: &Cookies) -> Option<ActiveSession> {
     require_active_session(st, cookies).await.ok()
@@ -1695,5 +1764,69 @@ mod tests {
             )
             .is_none()
         );
+    }
+
+    #[test]
+    fn revocable_v2_session_guard_rejects_legacy_jwt_and_accepts_v2() {
+        let v2_secret = b"v2-session-secret-test-key";
+        let legacy_secret = b"legacy-jwt-secret-test-key";
+        let now = 1_750_000_000u64;
+
+        let legacy_tok = session::sign_legacy_session(
+            &session::LegacySessionClaims {
+                sub: "0x1111111111111111111111111111111111111111".into(),
+                iat: now,
+                exp: now + 3600,
+            },
+            legacy_secret,
+        )
+        .expect("sign legacy");
+        // Accepting legacy (`Some(legacy_secret)`) verifies the legacy cookie with `sid == None`,
+        // whereas v2-only verification (`None`) MUST reject it fail-closed.
+        let as_any =
+            session::verify_session_any(&legacy_tok, v2_secret, Some(legacy_secret), now)
+                .expect("legacy accepted when allowed");
+        assert!(as_any.sid().is_none());
+        assert!(session::verify_session_any(&legacy_tok, v2_secret, None, now).is_err());
+
+        // `ensure_revocable_v2_session` rejects missing or blank `sid` and accepts valid v2 `sid`.
+        let legacy_active = ActiveSession {
+            user_id: "u1".into(),
+            do_key: "0x1111111111111111111111111111111111111111".into(),
+            sid: None,
+            ctx: site_access::SessionContext::default(),
+        };
+        assert!(ensure_revocable_v2_session(legacy_active).is_err());
+
+        let blank_sid_active = ActiveSession {
+            user_id: "u1".into(),
+            do_key: "usr:u1".into(),
+            sid: Some("   ".into()),
+            ctx: site_access::SessionContext::default(),
+        };
+        assert!(ensure_revocable_v2_session(blank_sid_active).is_err());
+
+        let v2_tok = session::sign_session_v2(
+            &session::SessionV2Claims {
+                v: session::SESSION_V2_VERSION,
+                sub: "u1".into(),
+                do_key: "usr:550e8400-e29b-41d4-a716-446655440000".into(),
+                sid: "sid_revocable_1".into(),
+                iat: now,
+                exp: now + 3600,
+            },
+            v2_secret,
+        )
+        .expect("sign v2");
+        let verified_v2 =
+            session::verify_session_any(&v2_tok, v2_secret, None, now).expect("v2 accepted");
+        assert_eq!(verified_v2.sid(), Some("sid_revocable_1"));
+        let v2_active = ActiveSession {
+            user_id: verified_v2.user_id().to_string(),
+            do_key: verified_v2.do_key().to_string(),
+            sid: verified_v2.sid().map(str::to_string),
+            ctx: site_access::SessionContext::default(),
+        };
+        assert!(ensure_revocable_v2_session(v2_active).is_ok());
     }
 }

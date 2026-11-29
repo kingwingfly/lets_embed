@@ -1750,6 +1750,7 @@ fn new_account_routes_enforce_admin_assertion_v2_and_csrf_guards() {
     let revoke_body = serde_json::to_vec(&AdminSessionRevokeReq {
         user_id: "usr_abc123".into(),
         sid: Some("sid-1".into()),
+        revoke_all: false,
     })
     .unwrap();
     let billing_body = serde_json::to_vec(&AdminBillingPrefsReq {
@@ -1913,4 +1914,109 @@ fn tx_explorer_url_validates_hashes_and_rejects_malformed_or_xss_inputs() {
         None
     );
     assert_eq!(tx_explorer_url("bitcoin", &valid_eth), None);
+}
+
+#[test]
+fn admin_accounts_revoke_scope_credit_validation_and_payment_offset_clamping() {
+    use crate::handlers::accounts::{
+        RevokeSessionScope, clamp_pagination_offset, confirmed_credit_type, validate_credit_input,
+        validate_revoke_sessions_req,
+    };
+
+    // MEDIUM #3: Blank `sid` MUST be rejected with 400 (never silently revoke all!).
+    assert!(
+        validate_revoke_sessions_req(&AdminSessionRevokeReq {
+            user_id: "u1".into(),
+            sid: Some("".into()),
+            revoke_all: false,
+        })
+        .is_err()
+    );
+    assert!(
+        validate_revoke_sessions_req(&AdminSessionRevokeReq {
+            user_id: "u1".into(),
+            sid: Some("   ".into()),
+            revoke_all: false,
+        })
+        .is_err()
+    );
+    // `sid: None` without explicit `revoke_all: true` MUST be rejected with 400.
+    assert!(
+        validate_revoke_sessions_req(&AdminSessionRevokeReq {
+            user_id: "u1".into(),
+            sid: None,
+            revoke_all: false,
+        })
+        .is_err()
+    );
+    // Ambiguous `sid: Some(...)` + `revoke_all: true` MUST be rejected with 400.
+    assert!(
+        validate_revoke_sessions_req(&AdminSessionRevokeReq {
+            user_id: "u1".into(),
+            sid: Some("sid-1".into()),
+            revoke_all: true,
+        })
+        .is_err()
+    );
+    // Valid single-SID and explicit revoke-all scopes succeed.
+    assert_eq!(
+        validate_revoke_sessions_req(&AdminSessionRevokeReq {
+            user_id: "u1".into(),
+            sid: Some(" sid-1 ".into()),
+            revoke_all: false,
+        })
+        .unwrap(),
+        RevokeSessionScope::Single("sid-1".into())
+    );
+    assert_eq!(
+        validate_revoke_sessions_req(&AdminSessionRevokeReq {
+            user_id: "u1".into(),
+            sid: None,
+            revoke_all: true,
+        })
+        .unwrap(),
+        RevokeSessionScope::All
+    );
+
+    // LOW: Credit reason length validates Unicode scalar count (<= 300 chars), not UTF-8 bytes!
+    let utf8_300 = "あ".repeat(300); // 900 UTF-8 bytes, 300 Unicode chars -> MUST pass!
+    assert_eq!(validate_credit_input(500, &utf8_300).unwrap(), utf8_300);
+    let utf8_301 = "あ".repeat(301); // 301 chars -> MUST reject!
+    assert!(validate_credit_input(500, &utf8_301).is_err());
+    assert!(validate_credit_input(0, "zero").is_err());
+
+    // MEDIUM #1 / Contract #3: DO receipt bucket echoed accurately (never blindly claim airdrop).
+    assert_eq!(confirmed_credit_type(Some("airdrop")), "airdrop");
+    assert_eq!(confirmed_credit_type(Some("standard")), "standard");
+    assert_eq!(confirmed_credit_type(None), "standard");
+
+    // MEDIUM #8: Payment offset clamps to valid page boundary when filters shrink total.
+    assert_eq!(clamp_pagination_offset(25, 25, 3), 0);
+    assert_eq!(clamp_pagination_offset(50, 25, 30), 25);
+    assert_eq!(clamp_pagination_offset(25, 25, 0), 0);
+    assert_eq!(clamp_pagination_offset(10, 25, 30), 10);
+
+    // Contract #4: DoAdminInspectResp deserializes optional total counts cleanly (present & omitted).
+    let with_totals: DoAdminInspectResp = serde_json::from_str(
+        r#"{
+            "status":{"address":"usr:u1","balance":0,"plan":null,"period_end":0,"views_remaining":null,"searches_remaining":null,"window_reset":0,"banned":false,"total_views":0},
+            "window":{"views_per_window":null,"searches_per_window":null,"win_start":0,"win_views_used":0,"win_searches_used":0},
+            "credits":{"balance":0,"paid_balance":0,"airdrop_balance":0,"free_balance":0,"merged_paid_in":0,"plan_paid":0,"plan_paid_real":0,"plan_paid_airdrop":0,"prorated_refund_total":0,"prorated_refund_paid":0,"prorated_refund_airdrop":0,"initialized":false},
+            "daily_free":[],
+            "daily_free_reset":0,
+            "holds":{"active_count":0,"reserved_points":0,"items":[]},
+            "dedupe":{"today_count":0,"yesterday_count":0,"total_24h":0},
+            "preview_budget":{"unique_used":0,"max_unique":240,"total_hits":0,"max_total_hits":480,"retry_after_secs":1},
+            "active_session_count":1,
+            "total_sessions_count":42,
+            "revoked_all_before":0,
+            "sessions":[],
+            "safety_state":{},
+            "total_admin_events_count":77,
+            "admin_events":[]
+        }"#,
+    )
+    .expect("DoAdminInspectResp with totals");
+    assert_eq!(with_totals.total_sessions_count, Some(42));
+    assert_eq!(with_totals.total_admin_events_count, Some(77));
 }

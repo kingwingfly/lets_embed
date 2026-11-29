@@ -32,6 +32,24 @@ const DEFAULT_LIST_LIMIT: u32 = 48;
 const MAX_LIST_LIMIT: u32 = 100;
 const D1_IN_CHUNK_SIZE: usize = 45;
 
+/// Idempotent upsert that preserves original `created_at` and existing `reason` when `reason` is omitted.
+pub(crate) const HIDE_UPSERT_SQL: &str = "INSERT INTO user_hidden_items \
+     (user_id, kind, target_id, reason, created_at) \
+     VALUES (?, ?, CAST(? AS INTEGER), ?, ?) \
+     ON CONFLICT(user_id, kind, target_id) DO UPDATE SET \
+         reason = COALESCE(excluded.reason, user_hidden_items.reason)";
+
+/// List query aliasing `CAST(target_id AS TEXT)` to `target_id_text` so `ORDER BY ... target_id DESC`
+/// sorts the integer `target_id` column numerically rather than lexically.
+pub(crate) const LIST_HIDDEN_SELECT_PREFIX: &str =
+    "SELECT kind, CAST(target_id AS TEXT) AS target_id_text, reason, created_at \
+     FROM user_hidden_items WHERE user_id = ?";
+
+/// Composite `(created_at, kind, target_id)` keyset predicate matching
+/// `ORDER BY created_at DESC, kind ASC, target_id DESC`.
+pub(crate) const COMPOSITE_CURSOR_WHERE_SQL: &str =
+    " AND (created_at < ? OR (created_at = ? AND (kind > ? OR (kind = ? AND target_id < CAST(? AS INTEGER)))))";
+
 #[derive(Debug, Deserialize)]
 pub struct HiddenStatusQuery {
     #[serde(default)]
@@ -50,7 +68,62 @@ pub struct HiddenListQuery {
     #[serde(default, deserialize_with = "empty_as_none")]
     pub limit: Option<u32>,
     #[serde(default, deserialize_with = "empty_as_none")]
-    pub cursor: Option<i64>,
+    pub cursor: Option<String>,
+}
+
+/// Decoded pagination cursor for `GET /user/api/hidden`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum HiddenCursor {
+    /// Composite cursor `"<created_at>:<kind>:<target_id>"`.
+    Composite {
+        created_at: i64,
+        kind: &'static str,
+        target_id: i64,
+    },
+    /// Backwards-compatible legacy cursor containing only a plain integer `created_at`.
+    LegacyCreatedAt(i64),
+}
+
+pub(crate) fn format_hidden_cursor(row: &HiddenRow) -> String {
+    format!("{}:{}:{}", row.created_at, row.kind, row.target_id)
+}
+
+pub(crate) fn parse_hidden_cursor(raw: &str) -> Result<HiddenCursor, &'static str> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("invalid cursor");
+    }
+    if trimmed.contains(':') {
+        let mut parts = trimmed.split(':');
+        let (Some(ts_raw), Some(kind_raw), Some(id_raw), None) =
+            (parts.next(), parts.next(), parts.next(), parts.next())
+        else {
+            return Err("invalid cursor");
+        };
+        let created_at = ts_raw.parse::<i64>().map_err(|_| "invalid cursor")?;
+        let kind = match kind_raw {
+            "post" => "post",
+            "image" => "image",
+            "video" => "video",
+            _ => return Err("invalid cursor"),
+        };
+        let target_id = id_raw.parse::<i64>().map_err(|_| "invalid cursor")?;
+        Ok(HiddenCursor::Composite {
+            created_at,
+            kind,
+            target_id,
+        })
+    } else {
+        let created_at = trimmed.parse::<i64>().map_err(|_| "invalid cursor")?;
+        Ok(HiddenCursor::LegacyCreatedAt(created_at))
+    }
+}
+
+pub(crate) fn validate_target_id(target_id: i64) -> Result<(), &'static str> {
+    if target_id <= 0 {
+        return Err("invalid target_id");
+    }
+    Ok(())
 }
 
 fn empty_as_none<'de, D, T>(de: D) -> Result<Option<T>, D::Error>
@@ -203,15 +276,16 @@ pub(crate) fn parse_bulk_remove_items(
     Ok((grouped, seen.len()))
 }
 
-/// Given `limit + 1` rows fetched from D1 ordered by `created_at DESC`, truncate to `limit`
-/// and emit `next_cursor = Some(last.created_at)` strictly when another page exists.
+/// Given `limit + 1` rows fetched from D1 ordered by `created_at DESC, kind ASC, target_id DESC`,
+/// truncate to `limit` and emit composite `next_cursor = Some("<created_at>:<kind>:<target_id>")`
+/// strictly when another page exists.
 pub(crate) fn paginate_hidden_rows(
     mut rows: Vec<HiddenRow>,
     limit: usize,
-) -> (Vec<HiddenRow>, Option<i64>) {
+) -> (Vec<HiddenRow>, Option<String>) {
     if rows.len() > limit {
         rows.truncate(limit);
-        let next = rows.last().map(|r| r.created_at);
+        let next = rows.last().map(format_hidden_cursor);
         (rows, next)
     } else {
         (rows, None)
@@ -228,12 +302,15 @@ pub async fn hide(
     if let Err(r) = require_mutation_csrf(&st, &headers) {
         return r;
     }
-    let active = match identity::require_active_session(&st, &cookies).await {
+    let active = match identity::require_revocable_v2_session(&st, &cookies).await {
         Ok(a) => a,
         Err(r) => return r,
     };
     if let Err(r) = check_kind(&req.kind) {
         return r;
+    }
+    if let Err(msg) = validate_target_id(req.target_id) {
+        return err(StatusCode::BAD_REQUEST, msg);
     }
     let reason = match normalize_reason(req.reason.as_deref()) {
         Ok(r) => r,
@@ -245,11 +322,7 @@ pub async fn hide(
     let res = async {
         st.env
             .d1(crate::D1_BINDING)?
-            .prepare(
-                "INSERT OR REPLACE INTO user_hidden_items \
-                 (user_id, kind, target_id, reason, created_at) \
-                 VALUES (?, ?, CAST(? AS INTEGER), ?, ?)",
-            )
+            .prepare(HIDE_UPSERT_SQL)
             .bind(&[
                 active.user_id.into(),
                 req.kind.into(),
@@ -278,7 +351,7 @@ pub async fn unhide(
     if let Err(r) = require_mutation_csrf(&st, &headers) {
         return r;
     }
-    let active = match identity::require_active_session(&st, &cookies).await {
+    let active = match identity::require_revocable_v2_session(&st, &cookies).await {
         Ok(a) => a,
         Err(r) => return r,
     };
@@ -315,7 +388,7 @@ pub async fn status_batch(
     cookies: Cookies,
     Query(q): Query<HiddenStatusQuery>,
 ) -> Response {
-    let active = match identity::require_active_session(&st, &cookies).await {
+    let active = match identity::require_revocable_v2_session(&st, &cookies).await {
         Ok(a) => a,
         Err(r) => return r,
     };
@@ -374,7 +447,7 @@ pub async fn list(
     cookies: Cookies,
     Query(q): Query<HiddenListQuery>,
 ) -> Response {
-    let active = match identity::require_active_session(&st, &cookies).await {
+    let active = match identity::require_revocable_v2_session(&st, &cookies).await {
         Ok(a) => a,
         Err(r) => return r,
     };
@@ -383,6 +456,13 @@ pub async fn list(
     {
         return r;
     }
+    let cursor = match q.cursor.as_deref() {
+        Some(raw) => match parse_hidden_cursor(raw) {
+            Ok(c) => Some(c),
+            Err(msg) => return err(StatusCode::BAD_REQUEST, msg),
+        },
+        None => None,
+    };
     let limit = q
         .limit
         .unwrap_or(DEFAULT_LIST_LIMIT)
@@ -397,7 +477,7 @@ pub async fn list(
     #[derive(Deserialize)]
     struct ListRow {
         kind: String,
-        target_id: String,
+        target_id_text: String,
         #[serde(default)]
         reason: Option<String>,
         created_at: i64,
@@ -408,10 +488,7 @@ pub async fn list(
     );
     let mut count_binds: Vec<JsValue> = vec![active.user_id.as_str().into()];
 
-    let mut list_sql = String::from(
-        "SELECT kind, CAST(target_id AS TEXT) AS target_id, reason, created_at \
-         FROM user_hidden_items WHERE user_id = ?",
-    );
+    let mut list_sql = String::from(LIST_HIDDEN_SELECT_PREFIX);
     let mut list_binds: Vec<JsValue> = vec![active.user_id.as_str().into()];
 
     if let Some(kind) = q.kind {
@@ -420,9 +497,25 @@ pub async fn list(
         list_sql.push_str(" AND kind = ?");
         list_binds.push(kind.into());
     }
-    if let Some(cursor) = q.cursor {
-        list_sql.push_str(" AND created_at < ?");
-        list_binds.push((cursor as f64).into());
+    if let Some(cursor) = cursor {
+        match cursor {
+            HiddenCursor::Composite {
+                created_at,
+                kind,
+                target_id,
+            } => {
+                list_sql.push_str(COMPOSITE_CURSOR_WHERE_SQL);
+                list_binds.push((created_at as f64).into());
+                list_binds.push((created_at as f64).into());
+                list_binds.push(kind.into());
+                list_binds.push(kind.into());
+                list_binds.push(target_id.to_string().into());
+            }
+            HiddenCursor::LegacyCreatedAt(ts) => {
+                list_sql.push_str(" AND created_at < ?");
+                list_binds.push((ts as f64).into());
+            }
+        }
     }
     list_sql.push_str(" ORDER BY created_at DESC, kind ASC, target_id DESC LIMIT ?");
     list_binds.push((fetch_limit as f64).into());
@@ -448,7 +541,7 @@ pub async fn list(
         let mut items = Vec::with_capacity(raw_rows.len());
         for r in raw_rows {
             let target_id = r
-                .target_id
+                .target_id_text
                 .parse::<i64>()
                 .map_err(|e| worker::Error::RustError(format!("invalid target_id: {e}")))?;
             items.push(HiddenRow {
@@ -485,7 +578,7 @@ pub async fn bulk_remove(
     if let Err(r) = require_mutation_csrf(&st, &headers) {
         return r;
     }
-    let active = match identity::require_active_session(&st, &cookies).await {
+    let active = match identity::require_revocable_v2_session(&st, &cookies).await {
         Ok(a) => a,
         Err(r) => return r,
     };
@@ -546,12 +639,32 @@ mod tests {
     use super::*;
     use axum::http::HeaderValue;
 
-    fn row(id: i64, created_at: i64) -> HiddenRow {
+    fn row_kind(kind: &str, id: i64, created_at: i64) -> HiddenRow {
         HiddenRow {
-            kind: "image".into(),
+            kind: kind.into(),
             target_id: id,
             reason: None,
             created_at,
+        }
+    }
+
+    fn row(id: i64, created_at: i64) -> HiddenRow {
+        row_kind("image", id, created_at)
+    }
+
+    fn matches_cursor(r: &HiddenRow, cursor: &HiddenCursor) -> bool {
+        match *cursor {
+            HiddenCursor::Composite {
+                created_at,
+                kind,
+                target_id,
+            } => {
+                r.created_at < created_at
+                    || (r.created_at == created_at
+                        && (r.kind.as_str() > kind
+                            || (r.kind.as_str() == kind && r.target_id < target_id)))
+            }
+            HiddenCursor::LegacyCreatedAt(ts) => r.created_at < ts,
         }
     }
 
@@ -561,11 +674,49 @@ mod tests {
             serde_json::from_str(r#"{"kind":"","limit":"","cursor":""}"#).unwrap();
         assert!(q.kind.is_none() && q.limit.is_none() && q.cursor.is_none());
 
-        let q: HiddenListQuery =
-            serde_json::from_str(r#"{"kind":"post","limit":"24","cursor":"1700000100"}"#).unwrap();
+        let q: HiddenListQuery = serde_json::from_str(
+            r#"{"kind":"post","limit":"24","cursor":"1700000100:post:42"}"#,
+        )
+        .unwrap();
         assert_eq!(q.kind.as_deref(), Some("post"));
         assert_eq!(q.limit, Some(24));
-        assert_eq!(q.cursor, Some(1_700_000_100));
+        assert_eq!(q.cursor.as_deref(), Some("1700000100:post:42"));
+
+        let legacy_q: HiddenListQuery =
+            serde_json::from_str(r#"{"cursor":"1700000100"}"#).unwrap();
+        assert_eq!(legacy_q.cursor.as_deref(), Some("1700000100"));
+    }
+
+    #[test]
+    fn parse_hidden_cursor_accepts_composite_and_legacy_and_rejects_malformed() {
+        assert_eq!(
+            parse_hidden_cursor("1700000100:image:42").unwrap(),
+            HiddenCursor::Composite {
+                created_at: 1_700_000_100,
+                kind: "image",
+                target_id: 42,
+            }
+        );
+        assert_eq!(
+            parse_hidden_cursor("1700000100:post:9").unwrap(),
+            HiddenCursor::Composite {
+                created_at: 1_700_000_100,
+                kind: "post",
+                target_id: 9,
+            }
+        );
+        assert_eq!(
+            parse_hidden_cursor("1700000100").unwrap(),
+            HiddenCursor::LegacyCreatedAt(1_700_000_100)
+        );
+
+        assert!(parse_hidden_cursor("").is_err());
+        assert!(parse_hidden_cursor("   ").is_err());
+        assert!(parse_hidden_cursor("not-a-cursor").is_err());
+        assert!(parse_hidden_cursor("1700000100:album:42").is_err());
+        assert!(parse_hidden_cursor("1700000100:image").is_err());
+        assert!(parse_hidden_cursor("1700000100:image:42:extra").is_err());
+        assert!(parse_hidden_cursor("1700000100:image:nan").is_err());
     }
 
     #[test]
@@ -658,17 +809,92 @@ mod tests {
         assert_eq!(items.len(), 3);
         assert_eq!(next, None);
 
-        // Lookahead returned limit + 1 -> truncates to limit and returns last row's created_at
+        // Lookahead returned limit + 1 -> truncates to limit and returns composite cursor
         let (items, next) =
             paginate_hidden_rows(vec![row(1, 40), row(2, 30), row(3, 20), row(4, 10)], 3);
         assert_eq!(items.len(), 3);
         assert_eq!(items[2].target_id, 3);
-        assert_eq!(next, Some(20));
+        assert_eq!(next.as_deref(), Some("20:image:3"));
 
         // Empty list
         let (items, next) = paginate_hidden_rows(vec![], 48);
         assert!(items.is_empty());
         assert_eq!(next, None);
+    }
+
+    #[test]
+    fn composite_keyset_pagination_preserves_same_second_rows_and_numeric_id_order() {
+        // Guard SQL against aliasing `CAST(target_id AS TEXT) AS target_id` (lexical sort bug).
+        assert!(LIST_HIDDEN_SELECT_PREFIX.contains("CAST(target_id AS TEXT) AS target_id_text"));
+        assert!(COMPOSITE_CURSOR_WHERE_SQL.contains("created_at = ?"));
+        assert!(COMPOSITE_CURSOR_WHERE_SQL.contains("target_id < CAST(? AS INTEGER)"));
+
+        // Build a dataset with multiple rows sharing the exact same Unix second (`1000`)
+        // AND numeric target_ids that diverge under lexical sorting (`100`, `10`, `9`, `2`).
+        let mut all = vec![
+            row_kind("image", 2, 1000),
+            row_kind("image", 9, 1000),
+            row_kind("image", 10, 1000),
+            row_kind("image", 100, 1000),
+            row_kind("post", 10, 1000),
+            row_kind("post", 9, 1000),
+            row_kind("video", 5, 1000),
+            row_kind("image", 50, 999),
+        ];
+        // Canonical SQL order: `ORDER BY created_at DESC, kind ASC, target_id DESC` (numeric!).
+        all.sort_by(|a, b| {
+            b.created_at
+                .cmp(&a.created_at)
+                .then_with(|| a.kind.cmp(&b.kind))
+                .then_with(|| b.target_id.cmp(&a.target_id))
+        });
+        assert_eq!(
+            all.iter().map(|r| (r.kind.as_str(), r.target_id)).collect::<Vec<_>>(),
+            vec![
+                ("image", 100),
+                ("image", 10),
+                ("image", 9),
+                ("image", 2),
+                ("post", 10),
+                ("post", 9),
+                ("video", 5),
+                ("image", 50),
+            ]
+        );
+
+        // Walk 2 items per page across the entire dataset using composite cursors:
+        // zero rows skipped, zero duplicates, exact order preserved!
+        let mut collected = Vec::new();
+        let mut cursor: Option<String> = None;
+        for _ in 0..10 {
+            let parsed = cursor.as_deref().map(|c| parse_hidden_cursor(c).unwrap());
+            let page_raw: Vec<HiddenRow> = all
+                .iter()
+                .filter(|r| parsed.as_ref().is_none_or(|c| matches_cursor(r, c)))
+                .take(3) // limit + 1 lookahead
+                .cloned()
+                .collect();
+            let (page, next) = paginate_hidden_rows(page_raw, 2);
+            collected.extend(page);
+            cursor = next;
+            if cursor.is_none() {
+                break;
+            }
+        }
+        assert_eq!(collected, all);
+    }
+
+    #[test]
+    fn hide_upsert_sql_preserves_created_at_and_existing_reason_and_rejects_nonpositive_ids() {
+        assert!(!HIDE_UPSERT_SQL.contains("INSERT OR REPLACE"));
+        assert!(HIDE_UPSERT_SQL.contains("ON CONFLICT(user_id, kind, target_id) DO UPDATE"));
+        assert!(HIDE_UPSERT_SQL.contains("COALESCE(excluded.reason, user_hidden_items.reason)"));
+        assert!(!HIDE_UPSERT_SQL.contains("created_at = excluded.created_at"));
+
+        assert!(validate_target_id(1).is_ok());
+        assert!(validate_target_id(i64::MAX).is_ok());
+        assert!(validate_target_id(0).is_err());
+        assert!(validate_target_id(-42).is_err());
     }
 
     #[test]

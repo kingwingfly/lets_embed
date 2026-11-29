@@ -93,11 +93,31 @@ pub(crate) fn video_cover_json(video: &ProjectedVideo) -> Option<serde_json::Val
     Some(val)
 }
 
+/// Author metadata on a preview card is strictly allowed ONLY when `authors_displayable`
+/// is true AND any displayed cover is strictly `Clear` (never `Blurred`, bypassable
+/// `Placeholder`, hard-blocked, or pending/unclassified).
+pub(crate) fn post_cover_allows_authors(
+    authors_displayable: bool,
+    cover_image: Option<&ProjectedImage>,
+    cover_video: Option<&ProjectedVideo>,
+) -> bool {
+    if !authors_displayable {
+        return false;
+    }
+    if let Some(img) = cover_image {
+        matches!(img, ProjectedImage::Clear { .. })
+    } else if let Some(vid) = cover_video {
+        matches!(vid, ProjectedVideo::Clear { .. })
+    } else {
+        true
+    }
+}
+
 pub(crate) fn build_post_preview_item(
     post_id: i64,
     title: String,
     authors: Vec<String>,
-    title_displayable: bool,
+    authors_displayable: bool,
     image_count: usize,
     video_count: usize,
     cover_image: Option<&ProjectedImage>,
@@ -110,7 +130,7 @@ pub(crate) fn build_post_preview_item(
     } else {
         None
     };
-    let safe_authors = if title_displayable {
+    let safe_authors = if post_cover_allows_authors(authors_displayable, cover_image, cover_video) {
         authors
     } else {
         Vec::new()
@@ -146,6 +166,8 @@ pub async fn like_previews_post(
     }
 
     let engine = &state.engine;
+    // `projected_post_gallery_covers` loads cover classification AND strictly gated `safe_authors`
+    // inside ONE `REPEATABLE READ` snapshot (eliminates TOCTOU mismatch).
     let (raw_images, raw_videos, projected_posts) = tokio::try_join!(
         engine.images_by_ids(&image_ids),
         engine.videos_by_ids(&video_ids),
@@ -156,16 +178,9 @@ pub async fn like_previews_post(
         StatusCode::INTERNAL_SERVER_ERROR
     })?;
 
-    let displayable_post_ids: Vec<i64> = projected_posts
-        .iter()
-        .filter(|p| p.title_displayable)
-        .map(|p| p.post_id)
-        .collect();
-
-    let (proj_images, proj_videos, authors_map) = tokio::try_join!(
+    let (proj_images, proj_videos) = tokio::try_join!(
         engine.project_images(&raw_images, &ctx.policy, &ctx.caller, &ctx.signer),
         engine.project_videos(&raw_videos, &ctx.policy, &ctx.caller, &ctx.signer),
-        engine.post_authors_by_ids(&displayable_post_ids),
     )
     .map_err(|e| {
         tracing::error!("like_previews_post projection failed: {e}");
@@ -185,12 +200,11 @@ pub async fn like_previews_post(
         .into_iter()
         .filter_map(|pid| {
             let p = post_map.get(&pid)?;
-            let authors = authors_map.get(&pid).cloned().unwrap_or_default();
             Some(build_post_preview_item(
                 pid,
                 p.safe_title.clone(),
-                authors,
-                p.title_displayable,
+                p.safe_authors.clone(),
+                p.authors_displayable,
                 p.image_count,
                 p.video_count,
                 p.cover_image.as_ref(),
@@ -234,55 +248,28 @@ pub struct PostImagesResp {
 }
 
 /// `GET /api/post_images?post_id={id}` — returns projected album title, authors,
-/// images, and videos matching `user_worker/web/src/pages/favorites.rs`.
+/// images, and videos loaded inside ONE `REPEATABLE READ` snapshot.
 pub async fn post_images(
     State(state): State<AppState>,
     ctx_ext: Option<Extension<RequestSafetyContext>>,
     Query(q): Query<PostImagesQuery>,
 ) -> Result<Json<PostImagesResp>, StatusCode> {
     let ctx = resolve_ctx(&state, ctx_ext)?;
-    let engine = &state.engine;
-
-    let (title_opt, meta, raw_images, raw_videos) = tokio::try_join!(
-        engine.post_title_by_id(q.post_id),
-        engine.post_meta(q.post_id),
-        engine.list_post_images(q.post_id),
-        engine.list_post_videos(q.post_id),
-    )
-    .map_err(|e| {
-        tracing::error!(post_id = q.post_id, "post_images query failed: {e}");
-        StatusCode::INTERNAL_SERVER_ERROR
-    })?;
-
-    let Some(title) = title_opt else {
-        return Err(StatusCode::NOT_FOUND);
-    };
-
-    let (images, videos) = tokio::try_join!(
-        engine.project_images(&raw_images, &ctx.policy, &ctx.caller, &ctx.signer),
-        engine.project_videos(&raw_videos, &ctx.policy, &ctx.caller, &ctx.signer),
-    )
-    .map_err(|e| {
-        tracing::error!(post_id = q.post_id, "post_images projection failed: {e}");
-        StatusCode::INTERNAL_SERVER_ERROR
-    })?;
-
-    let has_any_displayable = images.iter().any(ProjectedImage::is_bypassable_or_clear)
-        || videos.iter().any(ProjectedVideo::is_bypassable_or_clear);
-    let (safe_title, safe_authors) = if has_any_displayable {
-        (
-            title,
-            meta.authors.into_iter().map(|a| a.name).collect(),
-        )
-    } else {
-        (format!("Restricted Post #{}", q.post_id), Vec::new())
-    };
+    let album = state
+        .engine
+        .projected_post_album(q.post_id, &ctx.policy, &ctx.caller, &ctx.signer)
+        .await
+        .map_err(|e| {
+            tracing::error!(post_id = q.post_id, "post_images query failed: {e}");
+            StatusCode::INTERNAL_SERVER_ERROR
+        })?
+        .ok_or(StatusCode::NOT_FOUND)?;
 
     Ok(Json(PostImagesResp {
-        title: safe_title,
-        authors: safe_authors,
-        images,
-        videos,
+        title: album.safe_title,
+        authors: album.safe_authors,
+        images: album.images,
+        videos: album.videos,
     }))
 }
 
@@ -746,16 +733,27 @@ mod tests {
             duration: 30,
         };
 
+        let clear_vid = ProjectedVideo::Clear {
+            id: 902,
+            url: "/media/video/902?cap=mc3.vid1".into(),
+            name: None,
+            width: 1920,
+            height: 1080,
+            duration: 15,
+        };
+
+        // 1. Placeholder (locked) post NEVER emits authors even if `authors_displayable` were true.
         let post_item = build_post_preview_item(
             12,
             "Locked Album".into(),
             vec!["Secret Artist".into()],
-            false,
+            true,
             5,
             1,
             Some(&placeholder_img),
             None,
         );
+        // 2. Unrevealed Blurred video post NEVER emits authors even if `authors_displayable` were true!
         let vid_only_post = build_post_preview_item(
             13,
             "Blurred Video".into(),
@@ -766,9 +764,48 @@ mod tests {
             None,
             Some(&blurred_vid),
         );
+        // 3. Unrevealed Blurred image post NEVER emits authors!
+        let blurred_img_post = build_post_preview_item(
+            14,
+            "Blurred Photo".into(),
+            vec!["Restricted Artist".into()],
+            true,
+            2,
+            0,
+            Some(&blurred_img),
+            None,
+        );
+        // 4. Clear image post DOES emit authors!
+        let clear_img_post = build_post_preview_item(
+            15,
+            "Public Album".into(),
+            vec!["Public Artist".into()],
+            true,
+            3,
+            0,
+            Some(&clear_img),
+            None,
+        );
+        // 5. Clear video post DOES emit authors!
+        let clear_vid_post = build_post_preview_item(
+            16,
+            "Public Clip".into(),
+            vec!["Clip Artist".into()],
+            true,
+            0,
+            1,
+            None,
+            Some(&clear_vid),
+        );
 
         let resp = LikePreviewsPostResp {
-            posts: vec![post_item, vid_only_post],
+            posts: vec![
+                post_item,
+                vid_only_post,
+                blurred_img_post,
+                clear_img_post,
+                clear_vid_post,
+            ],
             images: vec![clear_img.clone(), blurred_img.clone(), placeholder_img.clone()],
             videos: vec![blurred_vid.clone()],
         };
@@ -785,14 +822,23 @@ mod tests {
         assert!(p0["cover"].get("url").is_none());
         assert!(p0["cover"].get("name").is_none());
 
-        // Video-only Post 13 cover preserves `"kind":"video"`, displayable authors, and `"state":"blurred"` (NEVER Clear!).
+        // Video-only Post 13 cover preserves `"kind":"video"`, `"state":"blurred"`, and NEVER leaks authors!
         let p1 = &val["posts"][1];
-        assert_eq!(p1["authors"], serde_json::json!(["Artist A", "Artist B"]));
+        assert_eq!(p1["authors"], serde_json::json!([]));
         assert_eq!(p1["cover"]["kind"], "video");
         assert_eq!(p1["cover"]["state"], "blurred");
         assert_eq!(p1["cover"]["can_click_reveal"], true);
         assert!(p1["cover"].get("url").is_none());
         assert!(p1["cover"].get("reveal_url").is_none());
+
+        // Blurred image Post 14 NEVER leaks authors!
+        let p2 = &val["posts"][2];
+        assert_eq!(p2["authors"], serde_json::json!([]));
+        assert_eq!(p2["cover"]["state"], "blurred");
+
+        // Clear image Post 15 & Clear video Post 16 emit authors!
+        assert_eq!(val["posts"][3]["authors"], serde_json::json!(["Public Artist"]));
+        assert_eq!(val["posts"][4]["authors"], serde_json::json!(["Clip Artist"]));
 
         // Standalone images & videos use tagged `state` with ZERO pre-minted `reveal_url`.
         assert_eq!(val["images"][0]["state"], "clear");

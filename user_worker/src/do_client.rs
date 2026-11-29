@@ -156,6 +156,8 @@ pub struct MergeCreditBreakdown {
     pub free_balance_forfeited: i64,
     pub plan_refund_total: i64,
     pub plan_refund_paid: i64,
+    #[serde(default)]
+    pub plan_refund_airdrop: i64,
     pub plan_free_forfeited: i64,
     pub total_transferable: i64,
     pub total_free_forfeited: i64,
@@ -198,6 +200,10 @@ pub struct MergeReceiveDoReq {
     pub paid_points: i64,
     #[serde(default)]
     pub airdrop_points: i64,
+    /// Credited D1 `payments` total reassigned from the abandoned user to the preserved user
+    /// during Phase 3, subtracted from `merged_paid_in` so chained merges never double-count.
+    #[serde(default)]
+    pub reassigned_d1_paid_deposits: i64,
     pub total_views: i64,
 }
 
@@ -221,8 +227,12 @@ pub struct AdminInspectBalanceSplit {
     pub merged_paid_in: i64,
     pub plan_paid: i64,
     pub plan_paid_real: i64,
+    #[serde(default)]
+    pub plan_paid_airdrop: i64,
     pub prorated_refund_total: i64,
     pub prorated_refund_paid: i64,
+    #[serde(default)]
+    pub prorated_refund_airdrop: i64,
     pub initialized: bool,
 }
 
@@ -321,9 +331,13 @@ pub struct AdminInspectResp {
     pub dedupe: AdminInspectDedupe,
     pub preview_budget: AdminInspectPreviewBudget,
     pub active_session_count: usize,
+    #[serde(default)]
+    pub total_sessions_count: Option<u64>,
     pub revoked_all_before: u64,
     pub sessions: Vec<AdminInspectSession>,
     pub safety_state: AdminInspectSafetyState,
+    #[serde(default)]
+    pub total_admin_events_count: Option<u64>,
     pub admin_events: Vec<AdminInspectEvent>,
 }
 

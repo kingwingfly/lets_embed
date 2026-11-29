@@ -75,16 +75,30 @@ pub struct PostGalleryCover {
 ///
 /// Uses image-level safe cover fallback: picks the post's first `Clear` image for the
 /// caller, otherwise the first user-bypassable image, otherwise `MIN(image_id)`.
+/// Author metadata is loaded in the SAME `REPEATABLE READ` snapshot and strictly gated
+/// on `authors_displayable` (`Clear`-only when safety is enabled).
 #[derive(Debug, Clone)]
 pub struct ProjectedPostGalleryCover {
     pub post_id: i64,
     pub title: String,
     pub safe_title: String,
     pub title_displayable: bool,
+    pub authors_displayable: bool,
+    pub safe_authors: Vec<String>,
     pub cover_image: Option<ProjectedImage>,
     pub cover_video: Option<ProjectedVideo>,
     pub image_count: usize,
     pub video_count: usize,
+}
+
+/// Policy v3 projected album details loaded consistently inside a single `REPEATABLE READ`
+/// snapshot so title, authors, images, and videos can never suffer a TOCTOU mismatch.
+#[derive(Debug, Clone)]
+pub struct ProjectedPostAlbum {
+    pub safe_title: String,
+    pub safe_authors: Vec<String>,
+    pub images: Vec<ProjectedImage>,
+    pub videos: Vec<ProjectedVideo>,
 }
 
 /// Canonical post entry for XML sitemap generation (one cover image URL per post).
@@ -1544,7 +1558,10 @@ impl Engine {
             return Ok(Vec::new());
         }
         if !policy.is_enabled() {
-            let covers = self.post_gallery_covers_by_ids(ids).await?;
+            let (covers, mut authors_map) = tokio::try_join!(
+                self.post_gallery_covers_by_ids(ids),
+                self.post_authors_by_ids(ids),
+            )?;
             let cover_images: Vec<Image> = covers
                 .iter()
                 .filter_map(|c| c.cover_image.clone())
@@ -1567,11 +1584,14 @@ impl Engine {
                     let cover_image = c.cover_image.and_then(|im| img_map.remove(&im.id));
                     let cover_video = c.cover_video.and_then(|v| vid_map.remove(&v.id));
                     let safe_title = c.title.clone();
+                    let safe_authors = authors_map.remove(&c.post_id).unwrap_or_default();
                     ProjectedPostGalleryCover {
                         post_id: c.post_id,
                         title: c.title,
                         safe_title,
                         title_displayable: true,
+                        authors_displayable: true,
+                        safe_authors,
                         cover_image,
                         cover_video,
                         image_count: c.image_count,
@@ -1740,17 +1760,40 @@ impl Engine {
             }
         }
 
-        tx.commit().await?;
-
-        // 6. Project cover videos (inherits sibling-image safety across parent posts).
-        let proj_vids = self
-            .project_videos(&raw_cover_videos, policy, caller, signer)
-            .await?;
+        // 6. Evaluate cover videos INSIDE the same REPEATABLE READ snapshot so video and
+        //    image classifications share one consistent view of safety facts.
+        let cover_video_ids: Vec<i64> = raw_cover_videos.iter().map(|v| v.id).collect();
+        let video_outcomes = if cover_video_ids.is_empty() {
+            HashMap::new()
+        } else {
+            safety::evaluate_videos_in_tx(&mut tx, &cover_video_ids, policy, caller).await?
+        };
         let mut proj_vid_map: HashMap<i64, ProjectedVideo> =
-            proj_vids.into_iter().map(|v| (v.id(), v)).collect();
+            HashMap::with_capacity(raw_cover_videos.len());
+        for vid in raw_cover_videos {
+            let outcome = video_outcomes
+                .get(&vid.id)
+                .cloned()
+                .unwrap_or_else(|| policy.evaluate_video_posts(&[], 1, caller));
+            proj_vid_map.insert(vid.id, policy.project_video(&vid, outcome, caller, signer));
+        }
 
-        // 7. Assemble final projected covers & safe titles.
-        let mut out = Vec::with_capacity(post_metas.len());
+        // 7. Determine projected covers & strictly Clear-only `authors_displayable` per post,
+        //    then load authors INSIDE the SAME REPEATABLE READ snapshot (eliminates TOCTOU).
+        struct PreparedCover {
+            post_id: i64,
+            title: String,
+            safe_title: String,
+            title_displayable: bool,
+            authors_displayable: bool,
+            cover_image: Option<ProjectedImage>,
+            cover_video: Option<ProjectedVideo>,
+            image_count: usize,
+            video_count: usize,
+        }
+
+        let mut prepared = Vec::with_capacity(post_metas.len());
+        let mut author_post_ids = Vec::new();
         for pm in post_metas {
             let image_count = post_image_ids.get(&pm.post_id).map_or(0, Vec::len);
             let sel = selected_by_post
@@ -1759,6 +1802,7 @@ impl Engine {
                     image_id: None,
                     outcome: None,
                     title_displayable: false,
+                    authors_displayable: false,
                 });
             let cover_image = match (sel.image_id, sel.outcome) {
                 (Some(cid), Some(outcome)) => cover_img_meta
@@ -1778,11 +1822,25 @@ impl Engine {
                 format!("Restricted Post #{}", pm.post_id)
             };
 
-            out.push(ProjectedPostGalleryCover {
+            // Strictly gate authors on a Clear displayed cover (never Blurred, bypassable
+            // Placeholder, hard-blocked, or pending/unclassified!).
+            let authors_displayable = if let Some(ref img) = cover_image {
+                sel.authors_displayable && matches!(img, ProjectedImage::Clear { .. })
+            } else if let Some(ref vid) = cover_video {
+                matches!(vid, ProjectedVideo::Clear { .. })
+            } else {
+                false
+            };
+            if authors_displayable {
+                author_post_ids.push(pm.post_id);
+            }
+
+            prepared.push(PreparedCover {
                 post_id: pm.post_id,
                 title: pm.title,
                 safe_title,
                 title_displayable,
+                authors_displayable,
                 cover_image,
                 cover_video,
                 image_count,
@@ -1790,7 +1848,239 @@ impl Engine {
             });
         }
 
+        let mut authors_map: HashMap<i64, Vec<String>> = HashMap::new();
+        if !author_post_ids.is_empty() {
+            let author_rows = sqlx::query(
+                r#"
+                SELECT ap.post_id, a.name::TEXT AS name
+                FROM author_posts ap
+                JOIN authors a ON a.id = ap.author_id
+                WHERE ap.post_id = ANY($1::BIGINT[])
+                ORDER BY ap.post_id ASC, a.name ASC
+                "#,
+            )
+            .bind(&author_post_ids)
+            .fetch_all(&mut *tx)
+            .await?;
+            for r in author_rows {
+                let post_id: i64 = r.try_get("post_id")?;
+                let name: String = r.try_get("name")?;
+                authors_map.entry(post_id).or_default().push(name);
+            }
+        }
+
+        tx.commit().await?;
+
+        let out = prepared
+            .into_iter()
+            .map(|p| {
+                let safe_authors = if p.authors_displayable {
+                    authors_map.remove(&p.post_id).unwrap_or_default()
+                } else {
+                    Vec::new()
+                };
+                ProjectedPostGalleryCover {
+                    post_id: p.post_id,
+                    title: p.title,
+                    safe_title: p.safe_title,
+                    title_displayable: p.title_displayable,
+                    authors_displayable: p.authors_displayable,
+                    safe_authors,
+                    cover_image: p.cover_image,
+                    cover_video: p.cover_video,
+                    image_count: p.image_count,
+                    video_count: p.video_count,
+                }
+            })
+            .collect();
+
         Ok(out)
+    }
+
+    /// Load and project a single post's title, authors, images, and videos inside ONE
+    /// `REPEATABLE READ` snapshot so metadata and safety projections never diverge (TOCTOU).
+    /// Authors are exposed ONLY when safety is disabled or at least one item is `Clear`.
+    pub async fn projected_post_album(
+        &self,
+        post_id: i64,
+        policy: &CompiledPolicy,
+        caller: &CallerContext,
+        signer: &MediaSigner,
+    ) -> anyhow::Result<Option<ProjectedPostAlbum>> {
+        let mut tx = safety::begin_repeatable_read_tx(&self.pool).await?;
+
+        let title_row = sqlx::query(
+            r#"
+            SELECT title::TEXT AS title
+            FROM posts
+            WHERE id = $1
+            "#,
+        )
+        .bind(post_id)
+        .fetch_optional(&mut *tx)
+        .await?;
+
+        let Some(title_row) = title_row else {
+            tx.commit().await?;
+            return Ok(None);
+        };
+        let title: String = title_row.try_get("title")?;
+
+        let img_rows = sqlx::query(
+            r#"
+            SELECT i.id, i.name::TEXT AS name, i.width, i.height
+            FROM post_images pi
+            JOIN images i ON i.id = pi.image_id
+            WHERE pi.post_id = $1
+            ORDER BY i.id ASC
+            "#,
+        )
+        .bind(post_id)
+        .fetch_all(&mut *tx)
+        .await?;
+        let mut raw_images = Vec::with_capacity(img_rows.len());
+        for r in img_rows {
+            raw_images.push(Image {
+                id: r.try_get("id")?,
+                name: r.try_get("name")?,
+                width: r.try_get("width")?,
+                height: r.try_get("height")?,
+            });
+        }
+
+        let vid_rows = sqlx::query(
+            r#"
+            SELECT v.id, v.name::TEXT AS name, v.width, v.height, v.duration
+            FROM post_videos pv
+            JOIN videos v ON v.id = pv.video_id
+            WHERE pv.post_id = $1
+            ORDER BY v.id ASC
+            "#,
+        )
+        .bind(post_id)
+        .fetch_all(&mut *tx)
+        .await?;
+        let mut raw_videos = Vec::with_capacity(vid_rows.len());
+        for r in vid_rows {
+            raw_videos.push(Video {
+                id: r.try_get("id")?,
+                name: r.try_get("name")?,
+                width: r.try_get("width")?,
+                height: r.try_get("height")?,
+                duration: r.try_get("duration")?,
+            });
+        }
+
+        let images = if raw_images.is_empty() {
+            Vec::new()
+        } else if !policy.is_enabled() && matches!(signer, MediaSigner::Standalone) {
+            raw_images
+                .iter()
+                .map(|img| {
+                    policy.project_image(
+                        img,
+                        MediaOutcome::Clear {
+                            matched_blocks: Vec::new(),
+                            matched_blurs: Vec::new(),
+                            facts_rev: 1,
+                            canonical_name: None,
+                        },
+                        caller,
+                        signer,
+                    )
+                })
+                .collect()
+        } else {
+            let img_ids: Vec<i64> = raw_images.iter().map(|i| i.id).collect();
+            let facts = safety::load_image_facts_in_tx(&mut tx, &img_ids, policy).await?;
+            let default_missing = ImageFacts::default();
+            raw_images
+                .iter()
+                .map(|img| {
+                    let outcome = policy
+                        .evaluate_image(facts.get(&img.id).unwrap_or(&default_missing), caller);
+                    policy.project_image(img, outcome, caller, signer)
+                })
+                .collect()
+        };
+
+        let videos = if raw_videos.is_empty() {
+            Vec::new()
+        } else if !policy.is_enabled() && matches!(signer, MediaSigner::Standalone) {
+            raw_videos
+                .iter()
+                .map(|vid| {
+                    policy.project_video(
+                        vid,
+                        MediaOutcome::Clear {
+                            matched_blocks: Vec::new(),
+                            matched_blurs: Vec::new(),
+                            facts_rev: 1,
+                            canonical_name: None,
+                        },
+                        caller,
+                        signer,
+                    )
+                })
+                .collect()
+        } else {
+            let vid_ids: Vec<i64> = raw_videos.iter().map(|v| v.id).collect();
+            let outcomes = safety::evaluate_videos_in_tx(&mut tx, &vid_ids, policy, caller).await?;
+            raw_videos
+                .iter()
+                .map(|vid| {
+                    let outcome = outcomes
+                        .get(&vid.id)
+                        .cloned()
+                        .unwrap_or_else(|| policy.evaluate_video_posts(&[], 1, caller));
+                    policy.project_video(vid, outcome, caller, signer)
+                })
+                .collect()
+        };
+
+        let has_any_displayable = !policy.is_enabled()
+            || images.iter().any(ProjectedImage::is_bypassable_or_clear)
+            || videos.iter().any(ProjectedVideo::is_bypassable_or_clear);
+        let has_any_clear = !policy.is_enabled()
+            || images.iter().any(|i| matches!(i, ProjectedImage::Clear { .. }))
+            || videos.iter().any(|v| matches!(v, ProjectedVideo::Clear { .. }));
+
+        let safe_authors = if has_any_clear {
+            let author_rows = sqlx::query(
+                r#"
+                SELECT a.name::TEXT AS name
+                FROM author_posts ap
+                JOIN authors a ON a.id = ap.author_id
+                WHERE ap.post_id = $1
+                ORDER BY a.name ASC
+                "#,
+            )
+            .bind(post_id)
+            .fetch_all(&mut *tx)
+            .await?;
+            let mut names = Vec::with_capacity(author_rows.len());
+            for r in author_rows {
+                names.push(r.try_get("name")?);
+            }
+            names
+        } else {
+            Vec::new()
+        };
+
+        tx.commit().await?;
+
+        let safe_title = if has_any_displayable {
+            title
+        } else {
+            format!("Restricted Post #{post_id}")
+        };
+
+        Ok(Some(ProjectedPostAlbum {
+            safe_title,
+            safe_authors,
+            images,
+            videos,
+        }))
     }
 
     /// Batch-fetch post titles, deterministic cover image (`MIN(image_id)`),

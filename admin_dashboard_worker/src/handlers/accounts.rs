@@ -31,9 +31,9 @@ use crate::{
         AdminPlanMutationResp, AdminSessionRevokeReq, AdminSessionRevokeResp, ContentReportItem,
         IdentitySummary, LikesBreakdown, PaymentRecordResp, PaymentsListResp,
     },
-    do_client::{self, DoAdminPlanReq, DoCreditReq, DoInspectOutcome},
+    do_client::{self, DoAdminPlanReq, DoCallOutcome, DoCreditReq, DoInspectOutcome},
     handlers::{
-        bad_request, guard_mutation, guard_read, internal_error, not_found,
+        bad_request, conflict, guard_mutation, guard_read, internal_error, not_found,
         overview::load_accounts_summary,
     },
     security::AdminIdentity,
@@ -107,6 +107,94 @@ struct IdentityDbRow {
 struct UserKeyRow {
     id: String,
     account_do_key: String,
+    #[serde(default)]
+    merged_into: Option<String>,
+}
+
+impl UserKeyRow {
+    fn is_merged(&self) -> bool {
+        self.merged_into
+            .as_deref()
+            .map(str::trim)
+            .is_some_and(|s| !s.is_empty())
+    }
+}
+
+/// Validated target scope for `POST /admin/api/accounts/sessions/revoke`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum RevokeSessionScope {
+    Single(String),
+    All,
+}
+
+/// Validates `AdminSessionRevokeReq`:
+/// - Blank `sid` (`Some("")` or whitespace-only) is rejected with `Err` (`400 Bad Request`).
+/// - Omitted `sid` (`None`) requires explicit `revoke_all: true`.
+/// - Supplying both `sid: Some(...)` and `revoke_all: true` is rejected as ambiguous.
+pub(crate) fn validate_revoke_sessions_req(
+    req: &AdminSessionRevokeReq,
+) -> std::result::Result<RevokeSessionScope, &'static str> {
+    match req.sid.as_deref() {
+        Some(raw) => {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                return Err("Session ID must not be blank");
+            }
+            if trimmed.len() > 128 || trimmed.chars().any(char::is_control) {
+                return Err("Invalid session ID");
+            }
+            if req.revoke_all {
+                return Err("Cannot specify both sid and revoke_all=true");
+            }
+            Ok(RevokeSessionScope::Single(trimmed.to_string()))
+        }
+        None => {
+            if !req.revoke_all {
+                return Err("Explicit revoke_all: true is required when sid is omitted");
+            }
+            Ok(RevokeSessionScope::All)
+        }
+    }
+}
+
+/// Validates admin credit adjustment inputs using Unicode scalar count (`<= 300 chars`)
+/// matching HTML `maxlength="300"`.
+pub(crate) fn validate_credit_input(
+    points: i64,
+    raw_reason: &str,
+) -> std::result::Result<String, &'static str> {
+    let reason = raw_reason.trim().to_string();
+    if points == 0
+        || points.unsigned_abs() > MAX_VALUE as u64
+        || reason.chars().count() > 300
+        || reason.chars().any(char::is_control)
+    {
+        return Err(
+            "Points must be nonzero within bounds and reason up to 300 printable characters",
+        );
+    }
+    Ok(reason)
+}
+
+/// Authoritative credit classification echoed from DO receipt (`"standard"` or `"airdrop"`).
+pub(crate) fn confirmed_credit_type(do_receipt_type: Option<&str>) -> String {
+    match do_receipt_type.map(str::trim) {
+        Some(t) if t.eq_ignore_ascii_case("airdrop") => "airdrop".to_string(),
+        _ => "standard".to_string(),
+    }
+}
+
+/// Clamp pagination `offset` into the valid page-aligned range for `total` rows so
+/// shrinking filters never return an out-of-range tail (`Showing 26–3 of 3`).
+pub(crate) fn clamp_pagination_offset(offset: usize, limit: usize, total: usize) -> usize {
+    if total == 0 || limit == 0 {
+        return 0;
+    }
+    if offset >= total {
+        ((total - 1) / limit) * limit
+    } else {
+        offset
+    }
 }
 
 #[derive(Deserialize)]
@@ -141,7 +229,7 @@ async fn lookup_user_key(
         internal_error()
     })?;
     let row = db
-        .prepare("SELECT id, account_do_key FROM users_v2 WHERE id = ? OR account_do_key = ? LIMIT 1")
+        .prepare("SELECT id, account_do_key, merged_into FROM users_v2 WHERE id = ? OR account_do_key = ? LIMIT 1")
         .bind(&[trimmed.into(), trimmed.into()])
         .map_err(|e| {
             worker::console_error!("user lookup bind failed: {e:?}");
@@ -372,10 +460,10 @@ pub async fn list_accounts(
             let env = &st.env;
             let do_key = r.account_do_key.as_str();
             async move {
-                match do_client::user_status(env, do_key).await {
+                match do_client::user_status_readonly(env, do_key).await {
                     Ok(s) => Some(s),
                     Err(e) => {
-                        worker::console_error!("do status failed for account key: {e:?}");
+                        worker::console_error!("do status-readonly failed for account key: {e:?}");
                         None
                     }
                 }
@@ -515,7 +603,7 @@ async fn load_single_account(
     let mut id_map = load_identities_for_users(env, std::slice::from_ref(&r.id))
         .await
         .unwrap_or_default();
-    let live_status = do_client::user_status(env, &r.account_do_key).await.ok();
+    let live_status = do_client::user_status_readonly(env, &r.account_do_key).await.ok();
     let live_plan = live_status
         .as_ref()
         .map_or(r.plan, |s| s.plan.clone());
@@ -807,6 +895,9 @@ pub async fn set_account_plan(
         Ok(u) => u,
         Err(resp) => return resp,
     };
+    if user.is_merged() {
+        return conflict("Merged or suspended accounts cannot be modified");
+    }
 
     let plan = req.plan.trim().to_ascii_lowercase();
     if plan != "none" && !PLAN_IDS.contains(&plan.as_str()) {
@@ -839,7 +930,8 @@ pub async fn set_account_plan(
         actor: Some(actor.to_string()),
     };
     let status = match do_client::user_admin_plan(&st.env, &user.account_do_key, &do_req).await {
-        Ok(s) => s,
+        Ok(DoCallOutcome::Ok(s)) => s,
+        Ok(DoCallOutcome::Conflict(msg)) => return conflict(msg),
         Err(e) => {
             worker::console_error!("DO admin-plan failed: {e:?}");
             return internal_error();
@@ -900,17 +992,14 @@ pub async fn credit_account(
         Ok(u) => u,
         Err(resp) => return resp,
     };
-
-    let reason = req.reason.trim().to_string();
-    if req.points == 0
-        || req.points.unsigned_abs() > MAX_VALUE as u64
-        || reason.len() > 300
-        || reason.chars().any(char::is_control)
-    {
-        return bad_request(
-            "Points must be nonzero within bounds and reason up to 300 printable characters",
-        );
+    if user.is_merged() {
+        return conflict("Merged or suspended accounts cannot be modified");
     }
+
+    let reason = match validate_credit_input(req.points, &req.reason) {
+        Ok(r) => r,
+        Err(msg) => return bad_request(msg),
+    };
 
     let credit_type = match req.credit_type.trim().to_ascii_lowercase().as_str() {
         "" | "standard" => "standard".to_string(),
@@ -933,19 +1022,30 @@ pub async fn credit_account(
     };
 
     let receipt = match do_client::user_credit(&st.env, &user.account_do_key, &do_req).await {
-        Ok(r) => r,
+        Ok(DoCallOutcome::Ok(r)) => r,
+        Ok(DoCallOutcome::Conflict(msg)) => return conflict(msg),
         Err(e) => {
             worker::console_error!("DO credit failed: {e:?}");
             return internal_error();
         }
     };
 
+    let actual_credit_type = confirmed_credit_type(receipt.credit_type.as_deref());
+    if actual_credit_type != credit_type {
+        worker::console_warn!(
+            "DO credit receipt bucket mismatch for {}: requested={}, applied={}",
+            user.id,
+            credit_type,
+            actual_credit_type
+        );
+    }
+
     if receipt.applied {
         worker::console_log!(
             "Admin {actor} adjusted {} by {} points [type={}] (reason: {:?})",
             user.id,
             req.points,
-            credit_type,
+            actual_credit_type,
             reason
         );
     }
@@ -954,7 +1054,7 @@ pub async fn credit_account(
         user_id: user.id,
         balance: receipt.balance,
         applied: receipt.applied,
-        credit_type,
+        credit_type: actual_credit_type,
     })
     .into_response()
 }
@@ -976,28 +1076,18 @@ pub async fn ban_account(
         Err(resp) => return resp,
     };
 
-    // 1. Update authoritative ban state in UserAccount DO (also logs `ban` audit event
-    //    and revokes active sessions when `req.banned == true`).
+    // 1. Update authoritative ban state in UserAccount DO. When `req.banned == true`,
+    //    `UserAccount::ban` atomically revokes ALL active v2 sessions + legacy cookies
+    //    (advancing `revoked_all_before`) and logs the `ban` audit event in one RPC.
     if let Err(e) =
         do_client::user_ban(&st.env, &user.account_do_key, req.banned, Some(actor)).await
     {
         worker::console_error!("DO ban failed: {e:?}");
         return internal_error();
     }
+    let sessions_revoked = req.banned;
 
-    // 2. When banning, ensure ALL active v2 sessions + legacy cookies are revoked in DO.
-    let mut sessions_revoked = false;
-    if req.banned {
-        if let Err(e) =
-            do_client::user_revoke_all_sessions(&st.env, &user.account_do_key, None).await
-        {
-            worker::console_error!("DO session-revoke-all failed: {e:?}");
-            return internal_error();
-        }
-        sessions_revoked = true;
-    }
-
-    // 3. Mirror ban flag into D1 (`users_v2` + legacy `users` if present).
+    // 2. Mirror ban flag into D1 (`users_v2` + legacy `users` if present).
     let banned_num = f64::from(i32::from(req.banned));
     if let Ok(db) = st.env.d1(D1_BINDING) {
         let mut stmts = Vec::new();
@@ -1048,62 +1138,71 @@ pub async fn revoke_account_sessions(
         Err(resp) => return resp,
     };
 
+    let scope = match validate_revoke_sessions_req(&req) {
+        Ok(s) => s,
+        Err(msg) => return bad_request(msg),
+    };
+
     let user = match lookup_user_key(&st.env, &req.user_id).await {
         Ok(u) => u,
         Err(resp) => return resp,
     };
 
-    let single_sid = req
-        .sid
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_string);
+    match scope {
+        RevokeSessionScope::Single(sid) => {
+            let revoked = match do_client::user_revoke_session(
+                &st.env,
+                &user.account_do_key,
+                &sid,
+                Some(actor),
+            )
+            .await
+            {
+                Ok(n) => n,
+                Err(e) => {
+                    worker::console_error!("DO session-revoke failed: {e:?}");
+                    return internal_error();
+                }
+            };
+            worker::console_log!(
+                "Admin {actor} revoked session {sid} for {} (affected={revoked})",
+                user.id
+            );
+            Json(AdminSessionRevokeResp {
+                user_id: user.id,
+                sid: Some(sid),
+                revoked,
+            })
+            .into_response()
+        }
+        RevokeSessionScope::All => {
+            let revoked = match do_client::user_revoke_all_sessions(
+                &st.env,
+                &user.account_do_key,
+                Some(actor),
+            )
+            .await
+            {
+                Ok(n) => n,
+                Err(e) => {
+                    worker::console_error!("DO session-revoke-all failed: {e:?}");
+                    return internal_error();
+                }
+            };
 
-    if let Some(sid) = single_sid {
-        if sid.len() > 128 || sid.chars().any(char::is_control) {
-            return bad_request("Invalid session ID");
+            worker::console_log!(
+                "Admin {actor} revoked all sessions (count={revoked}) + legacy cookies for {}",
+                user.id
+            );
+
+            Json(AdminSessionRevokeResp {
+                user_id: user.id,
+                sid: None,
+                revoked,
+            })
+            .into_response()
         }
-        if let Err(e) =
-            do_client::user_revoke_session(&st.env, &user.account_do_key, &sid, Some(actor)).await
-        {
-            worker::console_error!("DO session-revoke failed: {e:?}");
-            return internal_error();
-        }
-        worker::console_log!("Admin {actor} revoked session {sid} for {}", user.id);
-        return Json(AdminSessionRevokeResp {
-            user_id: user.id,
-            sid: Some(sid),
-            revoked: 1,
-        })
-        .into_response();
     }
-
-    let revoked = match do_client::user_revoke_all_sessions(
-        &st.env,
-        &user.account_do_key,
-        Some(actor),
-    )
-    .await
-    {
-        Ok(n) => n,
-        Err(e) => {
-            worker::console_error!("DO session-revoke-all failed: {e:?}");
-            return internal_error();
-        }
-    };
-
-    worker::console_log!(
-        "Admin {actor} revoked all sessions (count={revoked}) + legacy cookies for {}",
-        user.id
-    );
-
-    Json(AdminSessionRevokeResp {
-        user_id: user.id,
-        sid: None,
-        revoked,
-    })
-    .into_response()
 }
 
 #[worker::send]
@@ -1122,6 +1221,9 @@ pub async fn set_account_billing_prefs(
         Ok(u) => u,
         Err(resp) => return resp,
     };
+    if user.is_merged() {
+        return conflict("Merged or suspended accounts cannot be modified");
+    }
 
     let resp = match do_client::user_billing_prefs(
         &st.env,
@@ -1131,7 +1233,8 @@ pub async fn set_account_billing_prefs(
     )
     .await
     {
-        Ok(r) => r,
+        Ok(DoCallOutcome::Ok(r)) => r,
+        Ok(DoCallOutcome::Conflict(msg)) => return conflict(msg),
         Err(e) => {
             worker::console_error!("DO billing-prefs failed: {e:?}");
             return internal_error();
@@ -1256,6 +1359,8 @@ pub async fn list_payments(
             return internal_error();
         }
     };
+
+    let offset = clamp_pagination_offset(offset, limit, total);
 
     let list_sql = format!(
         "SELECT p.tx_hash, p.address, u.id AS user_id, u.display_name, \

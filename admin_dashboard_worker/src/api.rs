@@ -198,8 +198,12 @@ pub struct DoAdminInspectBalanceSplit {
     pub merged_paid_in: i64,
     pub plan_paid: i64,
     pub plan_paid_real: i64,
+    #[serde(default)]
+    pub plan_paid_airdrop: i64,
     pub prorated_refund_total: i64,
     pub prorated_refund_paid: i64,
+    #[serde(default)]
+    pub prorated_refund_airdrop: i64,
     pub initialized: bool,
 }
 
@@ -305,9 +309,13 @@ pub struct DoAdminInspectResp {
     pub dedupe: DoAdminInspectDedupe,
     pub preview_budget: DoAdminInspectPreviewBudget,
     pub active_session_count: usize,
+    #[serde(default)]
+    pub total_sessions_count: Option<u64>,
     pub revoked_all_before: u64,
     pub sessions: Vec<DoAdminInspectSession>,
     pub safety_state: DoAdminInspectSafetyState,
+    #[serde(default)]
+    pub total_admin_events_count: Option<u64>,
     pub admin_events: Vec<DoAdminInspectEvent>,
 }
 
@@ -453,10 +461,12 @@ pub struct AdminBanMutationResp {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AdminSessionRevokeReq {
     pub user_id: String,
-    /// When `Some`, revokes only that single session ID; when `None`, revokes all
-    /// active v2 sessions and invalidates legacy cutover cookies without banning.
+    /// When `Some`, revokes only that single session ID (blank strings are rejected with 400).
+    /// When `None`, `revoke_all` MUST be explicitly `true` to revoke all active sessions + legacy cookies.
     #[serde(default)]
     pub sid: Option<String>,
+    #[serde(default)]
+    pub revoke_all: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

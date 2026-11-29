@@ -1543,6 +1543,7 @@ impl CompiledPolicy {
                 image_id: None,
                 outcome: None,
                 title_displayable: !self.is_enabled(),
+                authors_displayable: !self.is_enabled(),
             };
         }
 
@@ -1558,6 +1559,7 @@ impl CompiledPolicy {
                     image_id: Some(id),
                     outcome: Some(outcome),
                     title_displayable: true,
+                    authors_displayable: true,
                 };
             }
             if first_bypassable.is_none() && outcome.is_user_bypassable_or_clear() {
@@ -1572,6 +1574,7 @@ impl CompiledPolicy {
                 image_id: Some(id),
                 outcome: Some(outcome),
                 title_displayable: true,
+                authors_displayable: false,
             }
         } else {
             let (id, outcome) = first_default
@@ -1581,6 +1584,7 @@ impl CompiledPolicy {
                 image_id: Some(id),
                 outcome: Some(outcome),
                 title_displayable,
+                authors_displayable: false,
             }
         }
     }
@@ -1592,6 +1596,9 @@ pub struct SelectedPostCover {
     pub image_id: Option<i64>,
     pub outcome: Option<MediaOutcome>,
     pub title_displayable: bool,
+    /// Strictly `true` ONLY when safety is disabled or at least one image evaluates `Clear`.
+    /// Always `false` for `Blurred`, bypassable `Placeholder`, hard-blocked, and pending posts.
+    pub authors_displayable: bool,
 }
 
 struct SitemapPolicyPartition<'a> {
@@ -4146,6 +4153,7 @@ mod tests {
         let mixed_anon = compiled.select_post_cover_image(&[1, 2, 3, 4], &mixed_facts, &anon);
         assert_eq!(mixed_anon.image_id, Some(3));
         assert!(mixed_anon.title_displayable);
+        assert!(mixed_anon.authors_displayable);
         assert!(mixed_anon.outcome.as_ref().is_some_and(MediaOutcome::is_clear));
 
         // 2. Same mixed album when user has unlocked `r18@1`: image #1 is Clear -> selects #1!
@@ -4163,19 +4171,69 @@ mod tests {
             compiled.select_post_cover_image(&[1, 2, 3, 4], &mixed_facts, &r18_unlocked);
         assert_eq!(mixed_authed.image_id, Some(1));
         assert!(mixed_authed.title_displayable);
+        assert!(mixed_authed.authors_displayable);
         assert!(mixed_authed.outcome.as_ref().is_some_and(MediaOutcome::is_clear));
 
         // 3. 100% NSFW/Sensitive album (0 Clear): falls back to #1 bypassable Placeholder,
-        //    retaining real post title (`title_displayable = true`).
+        //    retaining real post title (`title_displayable = true`) while strictly withholding
+        //    restricted author metadata (`authors_displayable = false`).
         let all_nsfw = HashMap::from([(10, nsfw(10)), (11, niche(11))]);
         let all_nsfw_sel = compiled.select_post_cover_image(&[10, 11], &all_nsfw, &anon);
         assert_eq!(all_nsfw_sel.image_id, Some(10));
         assert!(all_nsfw_sel.title_displayable);
+        assert!(!all_nsfw_sel.authors_displayable);
         assert!(
             all_nsfw_sel
                 .outcome
                 .as_ref()
                 .is_some_and(|o| o.is_placeholder() && o.is_user_bypassable_or_clear())
+        );
+
+        // 3b. 100% Blurred (unrevealed sensitive) album: `title_displayable = true` but
+        //     `authors_displayable = false` so unrevealed restricted posts never leak authors!
+        let mut blur_pol = PublicSitePolicy {
+            revision: 2,
+            min_enforce_rev: 1,
+            safety_enabled: true,
+            fixed_blur_enabled: true,
+            policies: vec![ContentPolicy {
+                id: "sensitive_blur".into(),
+                grant_generation: 1,
+                enabled: true,
+                priority: 1,
+                name: "Sensitive".into(),
+                preset: PlaceholderPreset::Sensitive,
+                match_expr: "tag:questionable >= 0.50".into(),
+                except_expr: None,
+                default_tag_min: 0.50,
+                action: PolicyAction::Blur,
+                bypass: PolicyBypass {
+                    include_switcher: true,
+                    include_click: true,
+                    ..PolicyBypass::default()
+                },
+            }],
+            ..PublicSitePolicy::default()
+        };
+        blur_pol.refresh_policy_digest();
+        let compiled_blur = CompiledPolicy::compile(blur_pol).expect("blur policy compiles");
+        let blurred_img = ImageFacts {
+            image_id: 60,
+            ..ImageFacts::completed_with_floor(
+                Some(0.30),
+                HashMap::from([("questionable".into(), 0.9)]),
+            )
+        };
+        let blur_facts = HashMap::from([(60, blurred_img)]);
+        let all_blur_sel = compiled_blur.select_post_cover_image(&[60], &blur_facts, &anon);
+        assert_eq!(all_blur_sel.image_id, Some(60));
+        assert!(all_blur_sel.title_displayable);
+        assert!(!all_blur_sel.authors_displayable);
+        assert!(
+            all_blur_sel
+                .outcome
+                .as_ref()
+                .is_some_and(|o| matches!(o, MediaOutcome::Blurred { .. }))
         );
 
         // 4a. Mixed album with SFW #20, #21 and 1 hard-blocked `blood` #22:
@@ -4185,6 +4243,7 @@ mod tests {
             let sel = compiled.select_post_cover_image(&[20, 21, 22], &sfw_with_one_gore, caller);
             assert_eq!(sel.image_id, Some(20));
             assert!(sel.title_displayable);
+            assert!(sel.authors_displayable);
             assert!(sel.outcome.as_ref().is_some_and(MediaOutcome::is_clear));
         }
 
@@ -4193,20 +4252,24 @@ mod tests {
         let sel_gts = compiled.select_post_cover_image(&[23, 24], &gore_then_sfw, &anon);
         assert_eq!(sel_gts.image_id, Some(24));
         assert!(sel_gts.title_displayable);
+        assert!(sel_gts.authors_displayable);
         assert!(sel_gts.outcome.as_ref().is_some_and(MediaOutcome::is_clear));
 
-        // 4c. Hard-blocked `blood` #25 first + bypassable NSFW #26 second: prefers bypassable #26!
+        // 4c. Hard-blocked `blood` #25 first + bypassable NSFW #26 second: prefers bypassable #26
+        //     with `title_displayable = true`, `authors_displayable = false`!
         let gore_then_nsfw = HashMap::from([(25, gore(25)), (26, nsfw(26))]);
         let sel_gtn = compiled.select_post_cover_image(&[25, 26], &gore_then_nsfw, &anon);
         assert_eq!(sel_gtn.image_id, Some(26));
         assert!(sel_gtn.title_displayable);
+        assert!(!sel_gtn.authors_displayable);
 
         // 4d. 100% hard-blocked album (#27 & #28 both `blood`): falls back to #27 hard-blocked
-        //     Placeholder with `title_displayable = false`.
+        //     Placeholder with `title_displayable = false` and `authors_displayable = false`.
         let all_gore = HashMap::from([(27, gore(27)), (28, gore(28))]);
         let sel_ag = compiled.select_post_cover_image(&[27, 28], &all_gore, &anon);
         assert_eq!(sel_ag.image_id, Some(27));
         assert!(!sel_ag.title_displayable);
+        assert!(!sel_ag.authors_displayable);
         assert!(
             sel_ag
                 .outcome
@@ -4219,6 +4282,7 @@ mod tests {
         let sel_pts = compiled.select_post_cover_image(&[30, 31], &pending_then_sfw, &anon);
         assert_eq!(sel_pts.image_id, Some(31));
         assert!(sel_pts.title_displayable);
+        assert!(sel_pts.authors_displayable);
         assert!(sel_pts.outcome.as_ref().is_some_and(MediaOutcome::is_clear));
 
         // 6. Pending #40 + bypassable NSFW #41 (0 Clear): prefers #41 bypassable cover over pending!
@@ -4226,11 +4290,13 @@ mod tests {
         let sel_ptn = compiled.select_post_cover_image(&[40, 41], &pending_then_nsfw, &anon);
         assert_eq!(sel_ptn.image_id, Some(41));
         assert!(sel_ptn.title_displayable);
+        assert!(!sel_ptn.authors_displayable);
 
         // 7. 100% pending album: falls back to #50 unclassified with `title_displayable = false`.
         let all_pending = HashMap::from([(50, pending(50)), (51, pending(51))]);
         let sel_ap = compiled.select_post_cover_image(&[50, 51], &all_pending, &anon);
         assert_eq!(sel_ap.image_id, Some(50));
         assert!(!sel_ap.title_displayable);
+        assert!(!sel_ap.authors_displayable);
     }
 }

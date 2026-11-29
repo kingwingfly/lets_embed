@@ -18,6 +18,7 @@ use serde::{Deserialize, Serialize};
 //   POST /release-guest HoldReq   -> 200
 //   POST /credit        CreditReq -> 200 BalanceResp
 //   GET  /status                  -> 200 StatusResp
+//   GET  /status-readonly         -> 200 StatusResp (read-only)
 //   GET  /admin-inspect           -> 200 AdminInspectResp (read-only)
 //   POST /init          InitReq   -> 200 StatusResp
 //   POST /subscribe     SubscribeReq -> 200 StatusResp | 400 | 402
@@ -79,11 +80,18 @@ pub struct CreditReq {
     pub actor: Option<String>,
 }
 
+fn default_credit_type_str() -> String {
+    CreditType::Standard.as_str().to_string()
+}
+
 #[derive(Debug, Serialize, Deserialize)]
 pub struct BalanceResp {
     pub balance: i64,
     /// false = the idempotency key was already applied.
     pub applied: bool,
+    /// Authoritative credit bucket applied by the DO (`"standard"` or `"airdrop"`).
+    #[serde(default = "default_credit_type_str")]
+    pub credit_type: String,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -310,11 +318,11 @@ pub struct HiddenRow {
     pub created_at: i64,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Serialize, Deserialize)]
 pub struct HiddenListResp {
     pub items: Vec<HiddenRow>,
-    /// Pass back as `cursor` to fetch the next page (keyset on `created_at`).
-    pub next_cursor: Option<i64>,
+    /// Opaque composite keyset cursor `"<created_at>:<kind>:<target_id>"` for the next page.
+    pub next_cursor: Option<String>,
     pub total: i64,
 }
 
