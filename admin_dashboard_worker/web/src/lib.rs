@@ -360,7 +360,11 @@ pub fn AdminApp() -> impl IntoView {
                             <AccessTab overview=overview on_saved=on_settings_saved />
                         }.into_any(),
                         AdminTab::Accounts => view! {
-                            <AccountsTab on_mutated=on_light_refresh />
+                            <AccountsTab
+                                overview=overview
+                                safety=safety
+                                on_mutated=on_light_refresh
+                            />
                         }.into_any(),
                         AdminTab::Safety => view! {
                             <SafetyTab

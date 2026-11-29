@@ -1,16 +1,19 @@
 //! Accounts (`users_v2` + `user_identities` + live `UserAccount` DO) and payments endpoints.
 //!
 //! - `GET  /admin/api/accounts`
+//! - `GET  /admin/api/accounts/{id}` (deep D1 + DO `/admin-inspect` with 404 fallback to `/status`)
 //! - `POST /admin/api/accounts/plan`
-//! - `POST /admin/api/accounts/credit`
+//! - `POST /admin/api/accounts/credit` (`standard` | `airdrop`)
 //! - `POST /admin/api/accounts/ban` (also revokes all active v2 sessions via `/session-revoke-all`!)
+//! - `POST /admin/api/accounts/sessions/revoke` (single `sid` or all active + legacy cookies)
+//! - `POST /admin/api/accounts/billing-prefs` (`allow_paid_media`)
 //! - `GET  /admin/api/payments`
 
 use std::collections::HashMap;
 
 use axum::{
     Extension, Json,
-    extract::{Query, State},
+    extract::{Path, Query, State},
     http::HeaderMap,
     response::{IntoResponse, Response},
 };
@@ -22,11 +25,13 @@ use worker::wasm_bindgen::JsValue;
 use crate::{
     AppState, D1_BINDING,
     api::{
-        AccountEntryResp, AccountsListResp, AdminBanMutationReq, AdminBanMutationResp,
+        AccountDetailResp, AccountEntryResp, AccountMergeRecord, AccountsListResp,
+        AdminBanMutationReq, AdminBanMutationResp, AdminBillingPrefsReq, AdminBillingPrefsResp,
         AdminCreditMutationReq, AdminCreditMutationResp, AdminPlanMutationReq,
-        AdminPlanMutationResp, IdentitySummary, PaymentRecordResp, PaymentsListResp,
+        AdminPlanMutationResp, AdminSessionRevokeReq, AdminSessionRevokeResp, ContentReportItem,
+        IdentitySummary, LikesBreakdown, PaymentRecordResp, PaymentsListResp,
     },
-    do_client::{self, DoAdminPlanReq, DoCreditReq},
+    do_client::{self, DoAdminPlanReq, DoCreditReq, DoInspectOutcome},
     handlers::{
         bad_request, guard_mutation, guard_read, internal_error, not_found,
         overview::load_accounts_summary,
@@ -54,6 +59,8 @@ pub struct AccountsQuery {
 pub struct PaymentsQuery {
     pub q: Option<String>,
     pub status: Option<String>,
+    pub chain: Option<String>,
+    pub token: Option<String>,
     pub limit: Option<usize>,
     pub offset: Option<usize>,
 }
@@ -68,6 +75,8 @@ struct UserV2Row {
     last_login: i64,
     plan: Option<String>,
     banned: i64,
+    #[serde(default)]
+    merged_into: Option<String>,
     terms_version_accepted: Option<i64>,
     terms_accepted_at: Option<i64>,
     #[serde(default)]
@@ -210,7 +219,7 @@ pub async fn list_accounts(
         _ => "all",
     };
     let status = match q.status.as_deref().unwrap_or("all") {
-        "active" | "banned" => q.status.as_deref().unwrap(),
+        "active" | "banned" | "merged" => q.status.as_deref().unwrap(),
         _ => "all",
     };
     let provider = q
@@ -264,8 +273,9 @@ pub async fn list_accounts(
         _ => {}
     }
     match status {
-        "active" => clauses.push("u.banned = 0"),
+        "active" => clauses.push("u.banned = 0 AND (u.merged_into IS NULL OR u.merged_into = '')"),
         "banned" => clauses.push("u.banned != 0"),
+        "merged" => clauses.push("(u.merged_into IS NOT NULL AND u.merged_into != '')"),
         _ => {}
     }
     if let Some(prov) = provider {
@@ -327,7 +337,7 @@ pub async fn list_accounts(
     let list_sql = format!(
         "SELECT \
            u.id, u.account_do_key, u.display_name, u.email, u.created_at, u.last_login, \
-           u.plan, u.banned, u.terms_version_accepted, u.terms_accepted_at, \
+           u.plan, u.banned, u.merged_into, u.terms_version_accepted, u.terms_accepted_at, \
            COALESCE((SELECT COUNT(*) FROM payments p WHERE p.status = 'credited' AND (p.address = u.id OR p.address = u.account_do_key)), 0) AS topup_count, \
            CAST(COALESCE((SELECT SUM(p.points) FROM payments p WHERE p.status = 'credited' AND (p.address = u.id OR p.address = u.account_do_key)), 0) AS TEXT) AS topup_points, \
            COALESCE((SELECT COUNT(*) FROM likes l WHERE l.address = u.id OR l.address = u.account_do_key), 0) AS like_count \
@@ -428,6 +438,10 @@ pub async fn list_accounts(
             let live_banned = live_status
                 .as_ref()
                 .map_or(r.banned != 0, |s| s.banned);
+            let merged_into = r
+                .merged_into
+                .filter(|s| !s.trim().is_empty())
+                .or_else(|| live_status.as_ref().and_then(|s| s.merged_into.clone()));
             AccountEntryResp {
                 id: r.id,
                 account_do_key: r.account_do_key,
@@ -437,6 +451,7 @@ pub async fn list_accounts(
                 last_login: r.last_login,
                 plan: live_plan,
                 banned: live_banned,
+                merged_into,
                 terms_version_accepted: r.terms_version_accepted,
                 terms_accepted_at: r.terms_accepted_at,
                 topup_count: r.topup_count,
@@ -484,14 +499,14 @@ async fn load_single_account(
         .prepare(
             "SELECT \
                u.id, u.account_do_key, u.display_name, u.email, u.created_at, u.last_login, \
-               u.plan, u.banned, u.terms_version_accepted, u.terms_accepted_at, \
+               u.plan, u.banned, u.merged_into, u.terms_version_accepted, u.terms_accepted_at, \
                COALESCE((SELECT COUNT(*) FROM payments p WHERE p.status = 'credited' AND (p.address = u.id OR p.address = u.account_do_key)), 0) AS topup_count, \
                CAST(COALESCE((SELECT SUM(p.points) FROM payments p WHERE p.status = 'credited' AND (p.address = u.id OR p.address = u.account_do_key)), 0) AS TEXT) AS topup_points, \
                COALESCE((SELECT COUNT(*) FROM likes l WHERE l.address = u.id OR l.address = u.account_do_key), 0) AS like_count \
              FROM users_v2 u \
-             WHERE u.id = ? LIMIT 1",
+             WHERE u.id = ? OR u.account_do_key = ? LIMIT 1",
         )
-        .bind(&[user_id.into()])?
+        .bind(&[user_id.into(), user_id.into()])?
         .first::<UserV2Row>(None)
         .await?;
     let Some(r) = row else {
@@ -505,6 +520,10 @@ async fn load_single_account(
         .as_ref()
         .map_or(r.plan, |s| s.plan.clone());
     let live_banned = live_status.as_ref().map_or(r.banned != 0, |s| s.banned);
+    let merged_into = r
+        .merged_into
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| live_status.as_ref().and_then(|s| s.merged_into.clone()));
     Ok(Some(AccountEntryResp {
         id: r.id.clone(),
         account_do_key: r.account_do_key,
@@ -514,6 +533,7 @@ async fn load_single_account(
         last_login: r.last_login,
         plan: live_plan,
         banned: live_banned,
+        merged_into,
         terms_version_accepted: r.terms_version_accepted,
         terms_accepted_at: r.terms_accepted_at,
         topup_count: r.topup_count,
@@ -526,6 +546,249 @@ async fn load_single_account(
         identities: id_map.remove(&r.id).unwrap_or_default(),
         live_status,
     }))
+}
+
+#[worker::send]
+pub async fn get_account_detail(
+    State(st): State<AppState>,
+    Extension(admin): Extension<AdminIdentity>,
+    Path(raw_id): Path<String>,
+) -> Response {
+    if let Err(resp) = guard_read(&st, &admin) {
+        return resp;
+    }
+
+    let lookup = raw_id.trim();
+    if lookup.is_empty() || lookup.len() > 128 {
+        return bad_request("Invalid account id");
+    }
+
+    let db = match st.env.d1(D1_BINDING) {
+        Ok(db) => db,
+        Err(e) => {
+            worker::console_error!("d1 binding failed: {e:?}");
+            return internal_error();
+        }
+    };
+
+    let user_row = match db
+        .prepare(
+            "SELECT \
+               u.id, u.account_do_key, u.display_name, u.email, u.created_at, u.last_login, \
+               u.plan, u.banned, u.merged_into, u.terms_version_accepted, u.terms_accepted_at, \
+               COALESCE((SELECT COUNT(*) FROM payments p WHERE p.status = 'credited' AND (p.address = u.id OR p.address = u.account_do_key)), 0) AS topup_count, \
+               CAST(COALESCE((SELECT SUM(p.points) FROM payments p WHERE p.status = 'credited' AND (p.address = u.id OR p.address = u.account_do_key)), 0) AS TEXT) AS topup_points, \
+               COALESCE((SELECT COUNT(*) FROM likes l WHERE l.address = u.id OR l.address = u.account_do_key), 0) AS like_count \
+             FROM users_v2 u \
+             WHERE u.id = ? OR u.account_do_key = ? LIMIT 1",
+        )
+        .bind(&[lookup.into(), lookup.into()])
+    {
+        Ok(stmt) => match stmt.first::<UserV2Row>(None).await {
+            Ok(Some(row)) => row,
+            Ok(None) => return not_found("Account not found"),
+            Err(e) => {
+                worker::console_error!("account detail user query failed: {e:?}");
+                return internal_error();
+            }
+        },
+        Err(e) => {
+            worker::console_error!("account detail user bind failed: {e:?}");
+            return internal_error();
+        }
+    };
+
+    let uid = user_row.id.clone();
+    let do_key = user_row.account_do_key.clone();
+    let env = &st.env;
+
+    #[derive(Deserialize)]
+    struct LikeKindRow {
+        kind: String,
+        cnt: i64,
+    }
+
+    let identities_fut = load_identities_for_users(env, std::slice::from_ref(&uid));
+
+    let likes_fut = async {
+        let Ok(db) = env.d1(D1_BINDING) else {
+            return LikesBreakdown::default();
+        };
+        let Ok(stmt) = db
+            .prepare(
+                "SELECT kind, COUNT(*) AS cnt FROM likes \
+                 WHERE address = ? OR address = ? GROUP BY kind",
+            )
+            .bind(&[uid.as_str().into(), do_key.as_str().into()])
+        else {
+            return LikesBreakdown::default();
+        };
+        let rows = stmt
+            .all()
+            .await
+            .and_then(|r| r.results::<LikeKindRow>())
+            .unwrap_or_default();
+        let mut out = LikesBreakdown::default();
+        for row in rows {
+            match row.kind.as_str() {
+                "post" => out.post = row.cnt.max(0),
+                "image" => out.image = row.cnt.max(0),
+                "video" => out.video = row.cnt.max(0),
+                _ => {}
+            }
+        }
+        out.total = out.post + out.image + out.video;
+        out
+    };
+
+    let payments_fut = async {
+        let Ok(db) = env.d1(D1_BINDING) else {
+            return Vec::new();
+        };
+        let Ok(stmt) = db
+            .prepare(
+                "SELECT p.tx_hash, p.address, u.id AS user_id, u.display_name, \
+                        p.chain, p.token, p.amount, CAST(p.points AS TEXT) AS points, \
+                        p.status, p.created_at \
+                 FROM payments p \
+                 LEFT JOIN users_v2 u ON (u.id = p.address OR u.account_do_key = p.address) \
+                 WHERE p.address = ? OR p.address = ? \
+                 ORDER BY p.created_at DESC LIMIT 50",
+            )
+            .bind(&[uid.as_str().into(), do_key.as_str().into()])
+        else {
+            return Vec::new();
+        };
+        stmt.all()
+            .await
+            .and_then(|r| r.results::<PaymentRecordResp>())
+            .unwrap_or_default()
+    };
+
+    let merges_fut = async {
+        let Ok(db) = env.d1(D1_BINDING) else {
+            return Vec::new();
+        };
+        let Ok(stmt) = db
+            .prepare(
+                "SELECT merge_id, preserved_user_id, abandoned_user_id, \
+                        preserved_do_key, abandoned_do_key, favorites_mode, \
+                        paid_credits_moved, plan_refund_moved, free_credits_forfeited, \
+                        identities_moved, status, created_at, completed_at \
+                 FROM account_merges \
+                 WHERE preserved_user_id = ? OR abandoned_user_id = ? \
+                    OR preserved_do_key = ? OR abandoned_do_key = ? \
+                 ORDER BY created_at DESC LIMIT 25",
+            )
+            .bind(&[
+                uid.as_str().into(),
+                uid.as_str().into(),
+                do_key.as_str().into(),
+                do_key.as_str().into(),
+            ])
+        else {
+            return Vec::new();
+        };
+        stmt.all()
+            .await
+            .and_then(|r| r.results::<AccountMergeRecord>())
+            .unwrap_or_default()
+    };
+
+    let reports_fut = async {
+        let Ok(db) = env.d1(D1_BINDING) else {
+            return Vec::new();
+        };
+        let Ok(stmt) = db
+            .prepare(
+                "SELECT id, reporter_key, reporter_user_id, target_kind, target_id, \
+                        reason, note, status, created_at, resolved_at, resolved_by \
+                 FROM content_reports \
+                 WHERE reporter_user_id = ? OR reporter_user_id = ? \
+                 ORDER BY created_at DESC LIMIT 20",
+            )
+            .bind(&[uid.as_str().into(), do_key.as_str().into()])
+        else {
+            return Vec::new();
+        };
+        stmt.all()
+            .await
+            .and_then(|r| r.results::<ContentReportItem>())
+            .unwrap_or_default()
+    };
+
+    let inspect_fut = do_client::user_admin_inspect(env, &do_key);
+
+    let (identities_res, likes, payments, merges, reports, inspect_res) = futures::join!(
+        identities_fut,
+        likes_fut,
+        payments_fut,
+        merges_fut,
+        reports_fut,
+        inspect_fut
+    );
+
+    let identities = identities_res
+        .ok()
+        .and_then(|mut m| m.remove(&uid))
+        .unwrap_or_default();
+
+    let (inspect, live_status, inspect_fallback) = match inspect_res {
+        Ok(DoInspectOutcome::Full(ins)) => {
+            let st_clone = ins.status.clone();
+            (Some(*ins), Some(st_clone), false)
+        }
+        Ok(DoInspectOutcome::FallbackStatus(st_only)) => (None, Some(st_only), true),
+        Err(e) => {
+            worker::console_error!("user DO admin-inspect failed for {}: {e:?}", do_key);
+            (None, None, false)
+        }
+    };
+
+    let live_plan = live_status
+        .as_ref()
+        .map_or(user_row.plan, |s| s.plan.clone());
+    let live_banned = live_status
+        .as_ref()
+        .map_or(user_row.banned != 0, |s| s.banned);
+    let merged_into = user_row
+        .merged_into
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| live_status.as_ref().and_then(|s| s.merged_into.clone()));
+
+    let account = AccountEntryResp {
+        id: user_row.id,
+        account_do_key: user_row.account_do_key,
+        display_name: user_row.display_name,
+        email: user_row.email,
+        created_at: user_row.created_at,
+        last_login: user_row.last_login,
+        plan: live_plan,
+        banned: live_banned,
+        merged_into,
+        terms_version_accepted: user_row.terms_version_accepted,
+        terms_accepted_at: user_row.terms_accepted_at,
+        topup_count: user_row.topup_count,
+        topup_points: if user_row.topup_points.is_empty() {
+            "0".to_string()
+        } else {
+            user_row.topup_points
+        },
+        like_count: likes.total.max(user_row.like_count),
+        identities,
+        live_status,
+    };
+
+    Json(AccountDetailResp {
+        account,
+        inspect,
+        inspect_fallback,
+        likes,
+        payments,
+        merges,
+        reports,
+    })
+    .into_response()
 }
 
 #[worker::send]
@@ -573,6 +836,7 @@ pub async fn set_account_plan(
         plan: plan.clone(),
         days,
         token,
+        actor: Some(actor.to_string()),
     };
     let status = match do_client::user_admin_plan(&st.env, &user.account_do_key, &do_req).await {
         Ok(s) => s,
@@ -648,6 +912,12 @@ pub async fn credit_account(
         );
     }
 
+    let credit_type = match req.credit_type.trim().to_ascii_lowercase().as_str() {
+        "" | "standard" => "standard".to_string(),
+        "airdrop" => "airdrop".to_string(),
+        _ => return bad_request("Invalid credit_type (expected 'standard' or 'airdrop')"),
+    };
+
     let token = match req.token.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
         Some(t) if t.len() <= 128 && !t.chars().any(char::is_control) => t.to_string(),
         Some(_) => return bad_request("Invalid idempotency token"),
@@ -658,6 +928,8 @@ pub async fn credit_account(
         points: req.points,
         key: format!("admin:{token}"),
         reason: reason.clone(),
+        credit_type: credit_type.clone(),
+        actor: Some(actor.to_string()),
     };
 
     let receipt = match do_client::user_credit(&st.env, &user.account_do_key, &do_req).await {
@@ -670,9 +942,10 @@ pub async fn credit_account(
 
     if receipt.applied {
         worker::console_log!(
-            "Admin {actor} adjusted {} by {} points (reason: {:?})",
+            "Admin {actor} adjusted {} by {} points [type={}] (reason: {:?})",
             user.id,
             req.points,
+            credit_type,
             reason
         );
     }
@@ -681,6 +954,7 @@ pub async fn credit_account(
         user_id: user.id,
         balance: receipt.balance,
         applied: receipt.applied,
+        credit_type,
     })
     .into_response()
 }
@@ -702,16 +976,21 @@ pub async fn ban_account(
         Err(resp) => return resp,
     };
 
-    // 1. Update authoritative ban state in UserAccount DO.
-    if let Err(e) = do_client::user_ban(&st.env, &user.account_do_key, req.banned).await {
+    // 1. Update authoritative ban state in UserAccount DO (also logs `ban` audit event
+    //    and revokes active sessions when `req.banned == true`).
+    if let Err(e) =
+        do_client::user_ban(&st.env, &user.account_do_key, req.banned, Some(actor)).await
+    {
         worker::console_error!("DO ban failed: {e:?}");
         return internal_error();
     }
 
-    // 2. When banning, immediately revoke ALL active v2 sessions in the UserAccount DO!
+    // 2. When banning, ensure ALL active v2 sessions + legacy cookies are revoked in DO.
     let mut sessions_revoked = false;
     if req.banned {
-        if let Err(e) = do_client::user_revoke_all_sessions(&st.env, &user.account_do_key).await {
+        if let Err(e) =
+            do_client::user_revoke_all_sessions(&st.env, &user.account_do_key, None).await
+        {
             worker::console_error!("DO session-revoke-all failed: {e:?}");
             return internal_error();
         }
@@ -758,6 +1037,121 @@ pub async fn ban_account(
 }
 
 #[worker::send]
+pub async fn revoke_account_sessions(
+    State(st): State<AppState>,
+    Extension(admin): Extension<AdminIdentity>,
+    headers: HeaderMap,
+    Json(req): Json<AdminSessionRevokeReq>,
+) -> Response {
+    let actor = match guard_mutation(&st, &admin, &headers) {
+        Ok(a) => a,
+        Err(resp) => return resp,
+    };
+
+    let user = match lookup_user_key(&st.env, &req.user_id).await {
+        Ok(u) => u,
+        Err(resp) => return resp,
+    };
+
+    let single_sid = req
+        .sid
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+
+    if let Some(sid) = single_sid {
+        if sid.len() > 128 || sid.chars().any(char::is_control) {
+            return bad_request("Invalid session ID");
+        }
+        if let Err(e) =
+            do_client::user_revoke_session(&st.env, &user.account_do_key, &sid, Some(actor)).await
+        {
+            worker::console_error!("DO session-revoke failed: {e:?}");
+            return internal_error();
+        }
+        worker::console_log!("Admin {actor} revoked session {sid} for {}", user.id);
+        return Json(AdminSessionRevokeResp {
+            user_id: user.id,
+            sid: Some(sid),
+            revoked: 1,
+        })
+        .into_response();
+    }
+
+    let revoked = match do_client::user_revoke_all_sessions(
+        &st.env,
+        &user.account_do_key,
+        Some(actor),
+    )
+    .await
+    {
+        Ok(n) => n,
+        Err(e) => {
+            worker::console_error!("DO session-revoke-all failed: {e:?}");
+            return internal_error();
+        }
+    };
+
+    worker::console_log!(
+        "Admin {actor} revoked all sessions (count={revoked}) + legacy cookies for {}",
+        user.id
+    );
+
+    Json(AdminSessionRevokeResp {
+        user_id: user.id,
+        sid: None,
+        revoked,
+    })
+    .into_response()
+}
+
+#[worker::send]
+pub async fn set_account_billing_prefs(
+    State(st): State<AppState>,
+    Extension(admin): Extension<AdminIdentity>,
+    headers: HeaderMap,
+    Json(req): Json<AdminBillingPrefsReq>,
+) -> Response {
+    let actor = match guard_mutation(&st, &admin, &headers) {
+        Ok(a) => a,
+        Err(resp) => return resp,
+    };
+
+    let user = match lookup_user_key(&st.env, &req.user_id).await {
+        Ok(u) => u,
+        Err(resp) => return resp,
+    };
+
+    let resp = match do_client::user_billing_prefs(
+        &st.env,
+        &user.account_do_key,
+        req.allow_paid_media,
+        Some(actor),
+    )
+    .await
+    {
+        Ok(r) => r,
+        Err(e) => {
+            worker::console_error!("DO billing-prefs failed: {e:?}");
+            return internal_error();
+        }
+    };
+
+    worker::console_log!(
+        "Admin {actor} updated allow_paid_media={} for {}",
+        resp.allow_paid_media,
+        user.id
+    );
+
+    Json(AdminBillingPrefsResp {
+        user_id: user.id,
+        allow_paid_media: resp.allow_paid_media,
+    })
+    .into_response()
+}
+
+#[worker::send]
 pub async fn list_payments(
     State(st): State<AppState>,
     Extension(admin): Extension<AdminIdentity>,
@@ -773,6 +1167,28 @@ pub async fn list_payments(
         "pending" | "credited" | "rejected" => q.status.as_deref(),
         _ => None,
     };
+    let chain_filter = match q
+        .chain
+        .as_deref()
+        .map(|s| s.trim().to_ascii_lowercase())
+        .as_deref()
+    {
+        Some("ethereum") => Some("ethereum"),
+        Some("solana") => Some("solana"),
+        _ => None,
+    };
+    let token_filter = match q
+        .token
+        .as_deref()
+        .map(|s| s.trim().to_ascii_lowercase())
+        .as_deref()
+    {
+        Some("eth") => Some("eth"),
+        Some("sol") => Some("sol"),
+        Some("usdt") => Some("usdt"),
+        Some("usdc") => Some("usdc"),
+        _ => None,
+    };
     let search = q
         .q
         .as_deref()
@@ -785,16 +1201,28 @@ pub async fn list_payments(
     let mut clauses: Vec<&'static str> = Vec::new();
     let mut binds: Vec<String> = Vec::new();
     if let Some(st_val) = status_filter {
-        clauses.push("status = ?");
+        clauses.push("p.status = ?");
         binds.push(st_val.to_string());
+    }
+    if let Some(ch_val) = chain_filter {
+        clauses.push("LOWER(p.chain) = ?");
+        binds.push(ch_val.to_string());
+    }
+    if let Some(tk_val) = token_filter {
+        clauses.push("LOWER(p.token) = ?");
+        binds.push(tk_val.to_string());
     }
     if !search.is_empty() {
         let pat = format!("%{}%", escape_like(&search.to_lowercase()));
         clauses.push(
-            "(LOWER(tx_hash) LIKE ? ESCAPE '\\' OR LOWER(address) LIKE ? ESCAPE '\\')",
+            "(LOWER(p.tx_hash) LIKE ? ESCAPE '\\' \
+              OR LOWER(p.address) LIKE ? ESCAPE '\\' \
+              OR LOWER(COALESCE(u.id, '')) LIKE ? ESCAPE '\\' \
+              OR LOWER(COALESCE(u.display_name, '')) LIKE ? ESCAPE '\\')",
         );
-        binds.push(pat.clone());
-        binds.push(pat);
+        for _ in 0..4 {
+            binds.push(pat.clone());
+        }
     }
 
     let where_sql = if clauses.is_empty() {
@@ -811,7 +1239,9 @@ pub async fn list_payments(
         }
     };
 
-    let count_sql = format!("SELECT COUNT(*) AS n FROM payments {where_sql}");
+    let join_sql =
+        "FROM payments p LEFT JOIN users_v2 u ON (u.id = p.address OR u.account_do_key = p.address)";
+    let count_sql = format!("SELECT COUNT(*) AS n {join_sql} {where_sql}");
     let count_binds: Vec<JsValue> = binds.iter().map(|s| s.as_str().into()).collect();
     let total = match db.prepare(&count_sql).bind(&count_binds) {
         Ok(stmt) => match stmt.first::<CountRow>(None).await {
@@ -828,8 +1258,10 @@ pub async fn list_payments(
     };
 
     let list_sql = format!(
-        "SELECT tx_hash, address, chain, token, amount, CAST(points AS TEXT) AS points, status, created_at \
-         FROM payments {where_sql} ORDER BY created_at DESC LIMIT ? OFFSET ?"
+        "SELECT p.tx_hash, p.address, u.id AS user_id, u.display_name, \
+                p.chain, p.token, p.amount, CAST(p.points AS TEXT) AS points, \
+                p.status, p.created_at \
+         {join_sql} {where_sql} ORDER BY p.created_at DESC LIMIT ? OFFSET ?"
     );
     let mut list_binds: Vec<JsValue> = binds.iter().map(|s| s.as_str().into()).collect();
     list_binds.push((limit as f64).into());

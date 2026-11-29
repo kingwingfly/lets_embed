@@ -5,7 +5,10 @@ use serde::{Deserialize, Serialize};
 use site_access::PublicSitePolicy;
 use worker::{Env, Fetch, Method, Request, RequestInit, Response, Result};
 
-use crate::{api::DoStatusResp, security::resolve_internal_api_secret};
+use crate::{
+    api::{DoAdminInspectResp, DoStatusResp},
+    security::resolve_internal_api_secret,
+};
 
 pub const USER_ACCOUNT_DO_BINDING: &str = "USER_ACCOUNT";
 pub const SITE_POLICY_DO_BINDING: &str = "SITE_POLICY";
@@ -17,6 +20,9 @@ pub struct DoCreditReq {
     pub points: i64,
     pub key: String,
     pub reason: String,
+    pub credit_type: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub actor: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -30,11 +36,53 @@ pub struct DoAdminPlanReq {
     pub plan: String,
     pub days: u32,
     pub token: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub actor: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
 pub struct DoBanReq {
     pub banned: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub actor: Option<String>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct DoSessionRevokeReq {
+    pub sid: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub actor: Option<String>,
+}
+
+#[derive(Debug, Default, Serialize)]
+pub struct DoSessionRevokeAllReq {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub actor: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct DoSessionRevokeAllResp {
+    pub revoked: u64,
+}
+
+#[derive(Debug, Serialize)]
+pub struct DoBillingPrefsReq {
+    pub allow_paid_media: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub actor: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct DoBillingPrefsResp {
+    pub allow_paid_media: bool,
+}
+
+/// Outcome of calling `GET /admin-inspect` on `UserAccount` DO with automatic
+/// 404 fallback to `GET /status` for zero-downtime rolling deploys.
+#[derive(Debug)]
+pub enum DoInspectOutcome {
+    Full(Box<DoAdminInspectResp>),
+    FallbackStatus(DoStatusResp),
 }
 
 #[derive(Debug, Serialize)]
@@ -183,6 +231,27 @@ pub async fn user_status(env: &Env, do_key: &str) -> Result<DoStatusResp> {
     resp.json().await
 }
 
+/// Deep non-mutating inspection via `GET /admin-inspect` with automatic `404`
+/// fallback to `GET /status` when talking to an older `user_worker` deployment.
+pub async fn user_admin_inspect(env: &Env, do_key: &str) -> Result<DoInspectOutcome> {
+    let mut resp = call_named_do::<()>(
+        env,
+        USER_ACCOUNT_DO_BINDING,
+        do_key,
+        Method::Get,
+        "/admin-inspect",
+        None,
+    )
+    .await?;
+    if resp.status_code() == 404 {
+        let status = user_status(env, do_key).await?;
+        return Ok(DoInspectOutcome::FallbackStatus(status));
+    }
+    expect_ok(&resp, "user DO admin-inspect")?;
+    let inspect: DoAdminInspectResp = resp.json().await?;
+    Ok(DoInspectOutcome::Full(Box::new(inspect)))
+}
+
 pub async fn user_credit(env: &Env, do_key: &str, req: &DoCreditReq) -> Result<DoBalanceResp> {
     let mut resp = call_named_do(
         env,
@@ -215,32 +284,95 @@ pub async fn user_admin_plan(
     resp.json().await
 }
 
-pub async fn user_ban(env: &Env, do_key: &str, banned: bool) -> Result<()> {
+pub async fn user_ban(
+    env: &Env,
+    do_key: &str,
+    banned: bool,
+    actor: Option<&str>,
+) -> Result<()> {
     let resp = call_named_do(
         env,
         USER_ACCOUNT_DO_BINDING,
         do_key,
         Method::Post,
         "/ban",
-        Some(&DoBanReq { banned }),
+        Some(&DoBanReq {
+            banned,
+            actor: actor.map(str::to_string),
+        }),
     )
     .await?;
     expect_ok(&resp, "user DO ban")
 }
 
-/// Revokes all active revocable `v2` sessions inside the user's `UserAccount` DO.
-pub async fn user_revoke_all_sessions(env: &Env, do_key: &str) -> Result<()> {
-    let empty = serde_json::json!({});
+/// Revokes a single revocable `v2` session inside the user's `UserAccount` DO.
+pub async fn user_revoke_session(
+    env: &Env,
+    do_key: &str,
+    sid: &str,
+    actor: Option<&str>,
+) -> Result<()> {
+    let req = DoSessionRevokeReq {
+        sid: sid.to_string(),
+        actor: actor.map(str::to_string),
+    };
     let resp = call_named_do(
         env,
         USER_ACCOUNT_DO_BINDING,
         do_key,
         Method::Post,
-        "/session-revoke-all",
-        Some(&empty),
+        "/session-revoke",
+        Some(&req),
     )
     .await?;
-    expect_ok(&resp, "user DO session-revoke-all")
+    expect_ok(&resp, "user DO session-revoke")
+}
+
+/// Revokes ALL active revocable `v2` sessions AND legacy cutover cookies inside `UserAccount` DO.
+pub async fn user_revoke_all_sessions(
+    env: &Env,
+    do_key: &str,
+    actor: Option<&str>,
+) -> Result<u64> {
+    let req = DoSessionRevokeAllReq {
+        actor: actor.map(str::to_string),
+    };
+    let mut resp = call_named_do(
+        env,
+        USER_ACCOUNT_DO_BINDING,
+        do_key,
+        Method::Post,
+        "/session-revoke-all",
+        Some(&req),
+    )
+    .await?;
+    expect_ok(&resp, "user DO session-revoke-all")?;
+    let parsed: DoSessionRevokeAllResp = resp.json().await?;
+    Ok(parsed.revoked)
+}
+
+/// Updates `allow_paid_media` billing preference inside the user's `UserAccount` DO.
+pub async fn user_billing_prefs(
+    env: &Env,
+    do_key: &str,
+    allow_paid_media: bool,
+    actor: Option<&str>,
+) -> Result<DoBillingPrefsResp> {
+    let req = DoBillingPrefsReq {
+        allow_paid_media,
+        actor: actor.map(str::to_string),
+    };
+    let mut resp = call_named_do(
+        env,
+        USER_ACCOUNT_DO_BINDING,
+        do_key,
+        Method::Post,
+        "/billing-prefs",
+        Some(&req),
+    )
+    .await?;
+    expect_ok(&resp, "user DO billing-prefs")?;
+    resp.json().await
 }
 
 /// Activates a Policy v3 revision on the singleton `SITE_POLICY` DO and strictly

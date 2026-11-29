@@ -159,6 +159,7 @@ pub struct MergeAccountSummary {
     pub identities: Vec<IdentityView>,
     pub balance: i64,
     pub paid_balance: i64,
+    pub airdrop_balance: i64,
     pub free_balance: i64,
     pub plan: Option<String>,
     pub period_end: u64,
@@ -171,6 +172,7 @@ pub struct MergeAccountSummary {
 #[derive(Debug, Serialize)]
 pub struct MergeTransferPreview {
     pub paid_balance_moved: i64,
+    pub airdrop_balance_moved: i64,
     pub plan_refund_moved: i64,
     pub total_credits_added: i64,
     pub free_credits_forfeited: i64,
@@ -220,6 +222,7 @@ pub struct ConfirmMergeResp {
     pub preserved_user_id: String,
     pub abandoned_user_id: String,
     pub paid_balance_moved: i64,
+    pub airdrop_balance_moved: i64,
     pub plan_refund_moved: i64,
     pub total_credits_added: i64,
     pub free_credits_forfeited: i64,
@@ -353,6 +356,7 @@ fn transfer_preview(
 ) -> MergeTransferPreview {
     MergeTransferPreview {
         paid_balance_moved: abandoned_credits.paid_balance_transfer,
+        airdrop_balance_moved: abandoned_credits.airdrop_balance_transfer,
         plan_refund_moved: abandoned_credits.plan_refund_paid,
         total_credits_added: abandoned_credits.total_transferable,
         free_credits_forfeited: abandoned_credits.total_free_forfeited,
@@ -405,6 +409,7 @@ async fn load_account_preview(
         identities,
         balance: do_prev.balance,
         paid_balance: do_prev.credits.paid_balance_transfer,
+        airdrop_balance: do_prev.credits.airdrop_balance_transfer,
         free_balance: do_prev.credits.free_balance_forfeited,
         plan: do_prev.plan,
         period_end: do_prev.period_end,
@@ -971,13 +976,18 @@ pub async fn confirm(
         }
     };
 
-    // Phase 2: Idempotently credit paid points + total views into the preserved DO.
+    // Phase 2: Idempotently credit transferable paid + airdrop points + total views into the preserved DO.
+    let paid_and_plan_points = drained
+        .credits
+        .paid_balance_transfer
+        .saturating_add(drained.credits.plan_refund_paid);
     let received = match do_client::do_merge_receive(
         &st.env,
         &preserved.account_do_key,
         &MergeReceiveDoReq {
             merge_id: merge_id.clone(),
-            paid_points: drained.credits.total_transferable,
+            paid_points: paid_and_plan_points,
+            airdrop_points: drained.credits.airdrop_balance_transfer,
             total_views: drained.total_views_transferred,
         },
     )
@@ -1125,7 +1135,11 @@ pub async fn confirm(
                  WHERE merge_id = ?6",
             )
             .bind(&[
-                (drained.credits.paid_balance_transfer as f64).into(),
+                (drained
+                    .credits
+                    .paid_balance_transfer
+                    .saturating_add(drained.credits.airdrop_balance_transfer) as f64)
+                    .into(),
                 (drained.credits.plan_refund_paid as f64).into(),
                 (drained.credits.total_free_forfeited as f64).into(),
                 (abandoned_identities.len() as f64).into(),
@@ -1199,6 +1213,7 @@ pub async fn confirm(
             preserved_user_id: preserved.user_id,
             abandoned_user_id: abandoned.user_id,
             paid_balance_moved: drained.credits.paid_balance_transfer,
+            airdrop_balance_moved: drained.credits.airdrop_balance_transfer,
             plan_refund_moved: drained.credits.plan_refund_paid,
             total_credits_added: drained.credits.total_transferable,
             free_credits_forfeited: drained.credits.total_free_forfeited,

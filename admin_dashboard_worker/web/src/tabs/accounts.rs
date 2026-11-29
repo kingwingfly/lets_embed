@@ -1,27 +1,28 @@
-//! Accounts & Payments tab: filterable `users_v2` list, linked identities & age
-//! assurance badges, live `UserAccount` DO balance/plan/ban controls, and payments ledger.
-//!
-//! Uses GCP top-right toasts via `use_toast_store()` for all mutations and errors.
+//! Accounts & Payments tab: 6-card KPI strip, filterable `users_v2` list with
+//! live Quota & Usage column, accessible 4-tab `AccountManageModal`, and full-featured
+//! payments ledger with search, chain/token/status filters, formatted amounts,
+//! explorer links, click-through to accounts, and pagination.
 
-use leptos::prelude::*;
+use leptos::{ev, prelude::*};
 use lets_embed_ui::use_toast_store;
 use site_access::AuthProviderId;
 use wasm_bindgen_futures::spawn_local;
 
-use crate::api::{
-    AccountEntryResp, AccountsListResp, AdminBanMutationReq, AdminBanMutationResp,
-    AdminCreditMutationReq, AdminCreditMutationResp, AdminPlanMutationReq, AdminPlanMutationResp,
-    DoStatusResp, IdentitySummary, PaymentsListResp, format_ts_utc, get_json, post_json,
-    url_encode_component,
+use crate::{
+    api::{
+        AccountEntryResp, AccountsListResp, DoStatusResp, IdentitySummary, OverviewResp,
+        PaymentsListResp, SafetyConfigResp, copy_text_to_clipboard, format_countdown,
+        format_number, format_points_str, format_token_amount, format_ts_utc,
+        format_usd_from_points, format_usd_from_points_str, get_json, now_epoch_secs,
+        truncate_middle, tx_explorer_url, url_encode_component,
+    },
+    tabs::account_modal::{
+        AccountManageModal, account_age_badge, account_plan_label, account_status_badge,
+        assurance_badge_cls, payment_status_badge_cls,
+    },
 };
 
-fn assurance_badge_cls(level: &str) -> &'static str {
-    match level {
-        "verified_18" => "adm-badge adm-badge--ok",
-        "provider_self_reported_dob" | "self_attestation" => "adm-badge adm-badge--warn",
-        _ => "adm-badge",
-    }
-}
+const PAYMENTS_PAGE_SIZE: usize = 25;
 
 fn identity_chip_text(id: &IdentitySummary) -> String {
     if id.purpose == "payment" {
@@ -35,63 +36,57 @@ fn identity_chip_text(id: &IdentitySummary) -> String {
     }
 }
 
-fn account_age_badge(
-    identities: &[IdentitySummary],
-    live_status: Option<&DoStatusResp>,
-) -> (&'static str, &'static str) {
-    if identities
-        .iter()
-        .any(|id| id.purpose == "login" && id.assurance_level == "verified_18")
-    {
-        ("Verified 18+", "adm-badge adm-badge--ok")
-    } else if identities
-        .iter()
-        .any(|id| id.purpose == "login" && id.assurance_level == "provider_self_reported_dob")
-    {
-        ("DOB 18+", "adm-badge adm-badge--warn")
-    } else if live_status.is_some_and(|s| s.self_attested_18) {
-        ("Self-attested 18+", "adm-badge adm-badge--ok")
-    } else {
-        ("Unconfirmed", "adm-badge")
-    }
-}
-
-fn account_plan_label(plan: Option<&str>, live_status: Option<&DoStatusResp>) -> String {
-    match plan
+fn render_quota_usage_cell(plan: Option<&str>, live: Option<&DoStatusResp>) -> impl IntoView + use<> {
+    let Some(st) = live else {
+        return view! { <span class="adm-sub">"DO offline"</span> }.into_any();
+    };
+    let has_plan = plan
         .map(str::trim)
-        .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("none") && !s.eq_ignore_ascii_case("payg"))
-    {
-        Some(p) => {
-            let mut chars = p.chars();
-            match chars.next() {
-                Some(first) => format!("{}{}", first.to_uppercase(), chars.as_str()),
-                None => "Free".to_string(),
-            }
+        .is_some_and(|s| !s.is_empty() && !s.eq_ignore_ascii_case("none"));
+    let daily_total: i64 = st.daily_free_used.values().copied().filter(|&v| v > 0).sum();
+    let views_pill = has_plan.then(|| {
+        if let Some(v) = st.views_remaining {
+            format!("5h views: {}", format_number(v))
+        } else {
+            "5h views: ∞".to_string()
         }
-        None if live_status.is_some_and(|s| s.allow_paid_media) => "PAYG".to_string(),
-        None => "Free".to_string(),
-    }
-}
+    });
+    let searches_pill = has_plan
+        .then(|| st.searches_remaining.map(|s| format!("5h search: {}", format_number(s))))
+        .flatten();
 
-fn account_status_badge(
-    banned: bool,
-    live_status: Option<&DoStatusResp>,
-) -> (&'static str, &'static str) {
-    if banned {
-        ("Banned", "adm-badge adm-badge--err")
-    } else if live_status.is_some_and(|s| s.merged_into.is_some()) {
-        ("Merged", "adm-badge adm-badge--warn")
-    } else if live_status.is_some_and(|s| s.suspended) {
-        ("Suspended", "adm-badge adm-badge--warn")
-    } else {
-        ("Active", "adm-badge adm-badge--ok")
+    view! {
+        <div class="adm-quota-cell">
+            <div class="adm-chips">
+                {views_pill.map(|lbl| view! {
+                    <span class="adm-badge adm-badge--info">{lbl}</span>
+                })}
+                {searches_pill.map(|lbl| view! {
+                    <span class="adm-badge adm-badge--info">{lbl}</span>
+                })}
+                {(daily_total > 0).then(|| view! {
+                    <span class="adm-badge adm-badge--ok">
+                        {format!("Free today: {}", format_number(daily_total))}
+                    </span>
+                })}
+            </div>
+            <div class="adm-sub">
+                {format!("Total views: {}", format_number(st.total_views))}
+            </div>
+        </div>
     }
+    .into_any()
 }
 
 #[component]
-pub fn AccountsTab(on_mutated: Callback<()>) -> impl IntoView {
+pub fn AccountsTab(
+    overview: RwSignal<Option<OverviewResp>>,
+    safety: RwSignal<Option<SafetyConfigResp>>,
+    on_mutated: Callback<()>,
+) -> impl IntoView {
     let toasts = use_toast_store();
 
+    // Accounts filter state
     let search_q = RwSignal::new(String::new());
     let plan_filter = RwSignal::new("all".to_string());
     let status_filter = RwSignal::new("all".to_string());
@@ -100,17 +95,17 @@ pub fn AccountsTab(on_mutated: Callback<()>) -> impl IntoView {
     let page = RwSignal::new(1usize);
 
     let accounts_data = RwSignal::new(Option::<AccountsListResp>::None);
-    let selected_account = RwSignal::new(Option::<AccountEntryResp>::None);
-    let payments_data = RwSignal::new(Option::<PaymentsListResp>::None);
-    let payments_status = RwSignal::new("all".to_string());
+    let selected_account_id = RwSignal::new(Option::<String>::None);
     let loading = RwSignal::new(false);
 
-    // Inspector form signals
-    let credit_points = RwSignal::new(1_000i64);
-    let credit_reason = RwSignal::new(String::new());
-    let plan_choice = RwSignal::new("pro".to_string());
-    let plan_days = RwSignal::new(30u32);
-    let busy = RwSignal::new(false);
+    // Payments filter & pagination state
+    let payments_data = RwSignal::new(Option::<PaymentsListResp>::None);
+    let payments_loading = RwSignal::new(false);
+    let payments_q = RwSignal::new(String::new());
+    let payments_chain = RwSignal::new("all".to_string());
+    let payments_token = RwSignal::new("all".to_string());
+    let payments_status = RwSignal::new("all".to_string());
+    let payments_offset = RwSignal::new(0usize);
 
     let load_accounts = move || {
         let Some(q) = search_q.try_get_untracked() else {
@@ -131,15 +126,9 @@ pub fn AccountsTab(on_mutated: Callback<()>) -> impl IntoView {
         let Some(pg) = page.try_get_untracked() else {
             return;
         };
-        let sel_id = selected_account
-            .try_get_untracked()
-            .flatten()
-            .map(|a| a.id);
         let _ = loading.try_set(true);
 
-        let mut url = format!(
-            "/admin/api/accounts?plan={pl}&status={st}&sort={so}&page={pg}"
-        );
+        let mut url = format!("/admin/api/accounts?plan={pl}&status={st}&sort={so}&page={pg}");
         if !q.trim().is_empty() {
             url.push_str("&q=");
             url.push_str(&url_encode_component(q.trim()));
@@ -148,18 +137,11 @@ pub fn AccountsTab(on_mutated: Callback<()>) -> impl IntoView {
             url.push_str("&provider=");
             url.push_str(&url_encode_component(&pv));
         }
-        if let Some(uid) = sel_id {
-            url.push_str("&user_id=");
-            url.push_str(&url_encode_component(&uid));
-        }
 
         spawn_local(async move {
             match get_json::<AccountsListResp>(&url).await {
                 Ok(resp) => {
                     let _ = page.try_set(resp.page.max(1));
-                    if let Some(sel) = resp.selected.clone() {
-                        let _ = selected_account.try_set(Some(sel));
-                    }
                     let _ = accounts_data.try_set(Some(resp));
                 }
                 Err(err) => {
@@ -174,7 +156,36 @@ pub fn AccountsTab(on_mutated: Callback<()>) -> impl IntoView {
         let Some(st) = payments_status.try_get_untracked() else {
             return;
         };
-        let url = format!("/admin/api/payments?status={st}&limit=50");
+        let Some(ch) = payments_chain.try_get_untracked() else {
+            return;
+        };
+        let Some(tk) = payments_token.try_get_untracked() else {
+            return;
+        };
+        let Some(q) = payments_q.try_get_untracked() else {
+            return;
+        };
+        let Some(off) = payments_offset.try_get_untracked() else {
+            return;
+        };
+        let _ = payments_loading.try_set(true);
+
+        let mut url = format!(
+            "/admin/api/payments?status={st}&limit={PAYMENTS_PAGE_SIZE}&offset={off}"
+        );
+        if ch != "all" {
+            url.push_str("&chain=");
+            url.push_str(&url_encode_component(&ch));
+        }
+        if tk != "all" {
+            url.push_str("&token=");
+            url.push_str(&url_encode_component(&tk));
+        }
+        if !q.trim().is_empty() {
+            url.push_str("&q=");
+            url.push_str(&url_encode_component(q.trim()));
+        }
+
         spawn_local(async move {
             match get_json::<PaymentsListResp>(&url).await {
                 Ok(resp) => {
@@ -184,6 +195,7 @@ pub fn AccountsTab(on_mutated: Callback<()>) -> impl IntoView {
                     toasts.error("Failed to load payments", Some(err));
                 }
             }
+            let _ = payments_loading.try_set(false);
         });
     };
 
@@ -192,147 +204,144 @@ pub fn AccountsTab(on_mutated: Callback<()>) -> impl IntoView {
         load_payments();
     });
 
-    let on_apply_credit = move |ev: leptos::ev::SubmitEvent| {
-        ev.prevent_default();
-        let Some(acc) = selected_account.get_untracked() else {
-            return;
-        };
-        if busy.get_untracked() {
-            return;
-        }
-        busy.set(true);
-        let req = AdminCreditMutationReq {
-            user_id: acc.id,
-            points: credit_points.get_untracked(),
-            reason: credit_reason.get_untracked(),
-            token: None,
-        };
-        spawn_local(async move {
-            match post_json::<_, AdminCreditMutationResp>("/admin/api/accounts/credit", &req).await
-            {
-                Ok(resp) => {
-                    toasts.success(
-                        format!("Updated {} balance", resp.user_id),
-                        Some(format!(
-                            "New balance: {} pts (applied={})",
-                            resp.balance, resp.applied
-                        )),
-                    );
-                    let _ = credit_reason.try_set(String::new());
-                    load_accounts();
-                    on_mutated.run(());
-                }
-                Err(err) => {
-                    toasts.error("Credit adjustment failed", Some(err));
-                }
-            }
-            let _ = busy.try_set(false);
-        });
-    };
+    let has_active_account_filters = Memo::new(move |_| {
+        !search_q.get().trim().is_empty()
+            || plan_filter.get() != "all"
+            || status_filter.get() != "all"
+            || provider_filter.get() != "all"
+            || sort_by.get() != "login_desc"
+    });
 
-    let on_apply_plan = move |ev: leptos::ev::SubmitEvent| {
-        ev.prevent_default();
-        let Some(acc) = selected_account.get_untracked() else {
-            return;
-        };
-        if busy.get_untracked() {
-            return;
-        }
-        busy.set(true);
-        let pl = plan_choice.get_untracked();
-        let req = AdminPlanMutationReq {
-            user_id: acc.id,
-            days: if pl == "none" {
-                None
-            } else {
-                Some(plan_days.get_untracked())
-            },
-            plan: pl,
-            token: None,
-        };
-        spawn_local(async move {
-            match post_json::<_, AdminPlanMutationResp>("/admin/api/accounts/plan", &req).await {
-                Ok(resp) => {
-                    toasts.success(
-                        format!("Updated plan for {}", resp.user_id),
-                        Some(format!(
-                            "Plan: {} · period_end: {}",
-                            resp.plan.as_deref().unwrap_or("none"),
-                            format_ts_utc(resp.period_end as i64)
-                        )),
-                    );
-                    load_accounts();
-                    on_mutated.run(());
-                }
-                Err(err) => {
-                    toasts.error("Plan update failed", Some(err));
-                }
-            }
-            let _ = busy.try_set(false);
-        });
-    };
+    let has_active_payment_filters = Memo::new(move |_| {
+        !payments_q.get().trim().is_empty()
+            || payments_chain.get() != "all"
+            || payments_token.get() != "all"
+            || payments_status.get() != "all"
+    });
 
-    let on_toggle_ban = move |user_id: String, next_banned: bool| {
-        if busy.get_untracked() {
-            return;
-        }
-        busy.set(true);
-        let req = AdminBanMutationReq {
-            user_id,
-            banned: next_banned,
-        };
+    let cached_selected_account = Signal::derive(move || {
+        let target = selected_account_id.get()?;
+        accounts_data.get().and_then(|d| {
+            d.accounts
+                .into_iter()
+                .find(|a| a.id == target || a.account_do_key == target)
+        })
+    });
+
+    let on_modal_close = Callback::new(move |()| {
+        selected_account_id.set(None);
+    });
+
+    let on_modal_select = Callback::new(move |next_id: String| {
+        selected_account_id.set(Some(next_id));
+    });
+
+    let on_modal_mutated = Callback::new(move |()| {
+        load_accounts();
+        load_payments();
+        on_mutated.run(());
+    });
+
+    let copy_tx = move |tx: String| {
         spawn_local(async move {
-            match post_json::<_, AdminBanMutationResp>("/admin/api/accounts/ban", &req).await {
-                Ok(resp) => {
-                    let title = if resp.banned {
-                        format!("Banned {}", resp.user_id)
-                    } else {
-                        format!("Unbanned {}", resp.user_id)
-                    };
-                    let detail = if resp.sessions_revoked {
-                        "All active v2 sessions were immediately revoked.".to_string()
-                    } else {
-                        "Account access restored.".to_string()
-                    };
-                    toasts.success(title, Some(detail));
-                    load_accounts();
-                    on_mutated.run(());
+            match copy_text_to_clipboard(&tx).await {
+                Ok(()) => {
+                    toasts.success("Copied tx hash", Some(truncate_middle(&tx, 12, 8)));
                 }
                 Err(err) => {
-                    toasts.error("Ban status update failed", Some(err));
+                    toasts.error("Failed to copy tx hash", Some(err));
                 }
             }
-            let _ = busy.try_set(false);
         });
     };
 
     view! {
         <div class="adm-stack">
-            {move || accounts_data.get().map(|d| view! {
-                <div class="adm-kpi-row">
-                    <div class="adm-kpi"><span>"Total Accounts"</span><strong>{d.summary.total}</strong></div>
-                    <div class="adm-kpi"><span>"Active"</span><strong>{d.summary.active}</strong></div>
-                    <div class="adm-kpi"><span>"Banned"</span><strong>{d.summary.banned}</strong></div>
-                    <div class="adm-kpi"><span>"Basic / Pro"</span><strong>{format!("{} / {}", d.summary.basic, d.summary.pro)}</strong></div>
-                    <div class="adm-kpi"><span>"Multi-Auth / ETH / SOL"</span><strong>{format!("{} / {} / {}", d.summary.multi_auth, d.summary.eth, d.summary.sol)}</strong></div>
-                </div>
-            })}
+            // 6-card KPI Strip
+            {move || {
+                let acc_summary = accounts_data
+                    .get()
+                    .map(|d| d.summary)
+                    .or_else(|| overview.get().map(|o| o.accounts_summary));
+                let ov = overview.get();
+                acc_summary.map(|s| {
+                    let ppu = ov.as_ref().map(|o| o.access.points_per_usd).unwrap_or(10_000);
+                    let pay_sum = ov.as_ref().map(|o| o.payments_summary.clone());
+                    let topups_val = pay_sum
+                        .as_ref()
+                        .map(|p| format_number(p.credited_count))
+                        .unwrap_or_else(|| "—".to_string());
+                    let topups_sub = pay_sum.as_ref().map(|p| {
+                        let usd = format_usd_from_points_str(&p.total_points, ppu)
+                            .map(|u| format!(" ({u})"))
+                            .unwrap_or_default();
+                        format!("{} pts{usd}", format_points_str(&p.total_points))
+                    });
+                    view! {
+                        <div class="adm-kpi-row adm-kpi-row--6">
+                            <div class="adm-kpi">
+                                <span>"Total Accounts"</span>
+                                <strong>{format_number(s.total)}</strong>
+                            </div>
+                            <div class="adm-kpi">
+                                <span>"Active"</span>
+                                <strong>{format_number(s.active)}</strong>
+                                <small class="adm-kpi-sub">"Excludes banned & merged"</small>
+                            </div>
+                            <div class="adm-kpi">
+                                <span>"Banned / Merged"</span>
+                                <strong>{format!("{} / {}", format_number(s.banned), format_number(s.merged))}</strong>
+                            </div>
+                            <div class="adm-kpi">
+                                <span>"Basic / Pro"</span>
+                                <strong>{format!("{} / {}", format_number(s.basic), format_number(s.pro))}</strong>
+                            </div>
+                            <div class="adm-kpi">
+                                <span>"Multi-Auth / ETH / SOL"</span>
+                                <strong>
+                                    {format!(
+                                        "{} / {} / {}",
+                                        format_number(s.multi_auth),
+                                        format_number(s.eth),
+                                        format_number(s.sol)
+                                    )}
+                                </strong>
+                            </div>
+                            <div class="adm-kpi">
+                                <span>"Credited Top-ups"</span>
+                                <strong>{topups_val}</strong>
+                                {topups_sub.map(|sub| view! { <small class="adm-kpi-sub">{sub}</small> })}
+                            </div>
+                        </div>
+                    }
+                })
+            }}
 
+            // Accounts Table Card
             <section class="adm-card">
                 <div class="adm-card-head">
                     <div>
                         <h2>"Accounts (`users_v2`)"</h2>
-                        <p class="adm-sub">"Inspect linked auth identities, age assurance provenance, live DO balances, and ban/session revocation."</p>
+                        <p class="adm-sub">
+                            "Click any account row to inspect live quotas, 3-way balance split, sessions, merge lineage, audit history, and controls."
+                        </p>
                     </div>
                     <button type="button" class="adm-btn" on:click=move |_| load_accounts()>
                         {move || if loading.get() { "Loading…" } else { "Refresh" }}
                     </button>
                 </div>
 
-                <div class="adm-filter-bar">
+                <form
+                    class="adm-filter-bar adm-filter-bar--accounts"
+                    on:submit=move |ev: ev::SubmitEvent| {
+                        ev.prevent_default();
+                        page.set(1);
+                        load_accounts();
+                    }
+                >
                     <input
                         type="search"
-                        placeholder="Search user ID, DO key, email, identity…"
+                        placeholder="Search user ID, DO key, name, email, identity… (Enter)"
                         prop:value=move || search_q.get()
                         on:input=move |ev| search_q.set(event_target_value(&ev))
                     />
@@ -361,6 +370,7 @@ pub fn AccountsTab(on_mutated: Callback<()>) -> impl IntoView {
                         <option value="all">"All statuses"</option>
                         <option value="active">"Active"</option>
                         <option value="banned">"Banned"</option>
+                        <option value="merged">"Merged"</option>
                     </select>
                     <select
                         prop:value=move || provider_filter.get()
@@ -389,17 +399,29 @@ pub fn AccountsTab(on_mutated: Callback<()>) -> impl IntoView {
                         <option value="credits_asc">"Credits (low)"</option>
                         <option value="views_desc">"Total views"</option>
                     </select>
-                    <button
-                        type="button"
-                        class="adm-btn adm-btn--primary"
-                        on:click=move |_| {
-                            page.set(1);
-                            load_accounts();
-                        }
-                    >
-                        "Filter"
-                    </button>
-                </div>
+                    <div class="adm-filter-actions">
+                        <button type="submit" class="adm-btn adm-btn--primary">
+                            "Filter"
+                        </button>
+                        {move || has_active_account_filters.get().then(|| view! {
+                            <button
+                                type="button"
+                                class="adm-btn"
+                                on:click=move |_| {
+                                    search_q.set(String::new());
+                                    plan_filter.set("all".to_string());
+                                    status_filter.set("all".to_string());
+                                    provider_filter.set("all".to_string());
+                                    sort_by.set("login_desc".to_string());
+                                    page.set(1);
+                                    load_accounts();
+                                }
+                            >
+                                "Clear"
+                            </button>
+                        })}
+                    </div>
+                </form>
 
                 <div class="adm-table-wrap">
                     <table class="adm-table">
@@ -409,73 +431,117 @@ pub fn AccountsTab(on_mutated: Callback<()>) -> impl IntoView {
                                 <th>"Identities & Age"</th>
                                 <th>"Plan"</th>
                                 <th>"Balance"</th>
+                                <th>"Quota & Usage"</th>
                                 <th>"Status"</th>
                                 <th>"Last Login"</th>
                                 <th>"Action"</th>
                             </tr>
                         </thead>
                         <tbody>
-                            {move || accounts_data.get().map(|data| {
-                                if data.accounts.is_empty() {
-                                    view! {
-                                        <tr><td colspan="7" class="adm-empty">"No accounts match the current filters."</td></tr>
-                                    }.into_any()
-                                } else {
-                                    data.accounts.into_iter().map(|acc| {
-                                        let acc_select = acc.clone();
-                                        let balance_str = acc
-                                            .live_status
-                                            .as_ref()
-                                            .map(|s| format!("{} pts", s.balance))
-                                            .unwrap_or_else(|| "—".to_string());
-                                        let plan_str = account_plan_label(
-                                            acc.plan.as_deref(),
-                                            acc.live_status.as_ref(),
-                                        );
-                                        let (age_label, age_cls) = account_age_badge(
-                                            &acc.identities,
-                                            acc.live_status.as_ref(),
-                                        );
-                                        let (status_label, status_cls) = account_status_badge(
-                                            acc.banned,
-                                            acc.live_status.as_ref(),
-                                        );
+                            {move || {
+                                let ppu = overview
+                                    .get()
+                                    .map(|o| o.access.points_per_usd)
+                                    .unwrap_or(10_000);
+                                let now = now_epoch_secs();
+                                accounts_data.get().map(|data| {
+                                    if data.accounts.is_empty() {
                                         view! {
-                                            <tr>
-                                                <td>
-                                                    <div class="adm-mono">{acc.id.clone()}</div>
-                                                    {acc.email.clone().map(|em| view! { <div class="adm-sub">{em}</div> })}
-                                                </td>
-                                                <td>
-                                                    <div class="adm-chips">
-                                                        {acc.identities.iter().map(|id| view! {
-                                                            <span class=assurance_badge_cls(&id.assurance_level)>
-                                                                {identity_chip_text(id)}
-                                                            </span>
-                                                        }).collect_view()}
-                                                        <span class=age_cls>{age_label}</span>
-                                                    </div>
-                                                </td>
-                                                <td><span class="adm-badge">{plan_str}</span></td>
-                                                <td class="adm-mono">{balance_str}</td>
-                                                <td>
-                                                    <span class=status_cls>{status_label}</span>
-                                                </td>
-                                                <td>{format_ts_utc(acc.last_login)}</td>
-                                                <td>
-                                                    <button
-                                                        type="button"
-                                                        class="adm-btn adm-btn--sm"
-                                                        on:click=move |_| selected_account.set(Some(acc_select.clone()))
-                                                    >
-                                                        "Manage"
-                                                    </button>
-                                                </td>
-                                            </tr>
-                                        }
-                                    }).collect_view().into_any()
-                                }
-                            })}
+                                            <tr><td colspan="8" class="adm-empty">"No accounts match the current filters."</td></tr>
+                                        }.into_any()
+                                    } else {
+                                        data.accounts.into_iter().map(|acc: AccountEntryResp| {
+                                            let row_id = acc.id.clone();
+                                            let btn_id = acc.id.clone();
+                                            let live = acc.live_status.as_ref();
+                                            let balance_str = live
+                                                .map(|s| format!("{} pts", format_number(s.balance)))
+                                                .unwrap_or_else(|| "—".to_string());
+                                            let balance_usd = live
+                                                .and_then(|s| format_usd_from_points(s.balance, ppu));
+                                            let plan_str = account_plan_label(acc.plan.as_deref(), live);
+                                            let plan_cd = live
+                                                .and_then(|s| format_countdown(s.period_end, now));
+                                            let (age_label, age_cls) = account_age_badge(&acc.identities, live);
+                                            let (status_label, status_cls) = account_status_badge(
+                                                acc.banned,
+                                                acc.merged_into.as_deref(),
+                                                live,
+                                            );
+                                            let merged_note = acc
+                                                .merged_into
+                                                .as_deref()
+                                                .map(|m| format!("→ {}", truncate_middle(m, 8, 6)));
+                                            let display_name = acc
+                                                .display_name
+                                                .clone()
+                                                .filter(|s| !s.trim().is_empty());
+                                            let quota_view = render_quota_usage_cell(acc.plan.as_deref(), live);
+
+                                            view! {
+                                                <tr
+                                                    class="adm-row-clickable"
+                                                    on:click=move |_| selected_account_id.set(Some(row_id.clone()))
+                                                >
+                                                    <td>
+                                                        {display_name.map(|name| view! {
+                                                            <div class="adm-acct-name">{name}</div>
+                                                        })}
+                                                        <div class="adm-mono" title=acc.id.clone()>
+                                                            {truncate_middle(&acc.id, 14, 8)}
+                                                        </div>
+                                                        {acc.email.clone().map(|em| view! {
+                                                            <div class="adm-sub">{em}</div>
+                                                        })}
+                                                    </td>
+                                                    <td>
+                                                        <div class="adm-chips">
+                                                            {acc.identities.iter().map(|id| view! {
+                                                                <span class=assurance_badge_cls(&id.assurance_level)>
+                                                                    {identity_chip_text(id)}
+                                                                </span>
+                                                            }).collect_view()}
+                                                            <span class=age_cls>{age_label}</span>
+                                                        </div>
+                                                    </td>
+                                                    <td>
+                                                        <span class="adm-badge">{plan_str}</span>
+                                                        {plan_cd.map(|cd| view! {
+                                                            <div class="adm-sub">{format!("{cd} left")}</div>
+                                                        })}
+                                                    </td>
+                                                    <td>
+                                                        <div class="adm-mono">{balance_str}</div>
+                                                        {balance_usd.map(|u| view! {
+                                                            <div class="adm-sub">{u}</div>
+                                                        })}
+                                                    </td>
+                                                    <td>{quota_view}</td>
+                                                    <td>
+                                                        <span class=status_cls>{status_label}</span>
+                                                        {merged_note.map(|m| view! {
+                                                            <div class="adm-mono adm-sub">{m}</div>
+                                                        })}
+                                                    </td>
+                                                    <td>{format_ts_utc(acc.last_login)}</td>
+                                                    <td>
+                                                        <button
+                                                            type="button"
+                                                            class="adm-btn adm-btn--sm"
+                                                            on:click=move |ev: ev::MouseEvent| {
+                                                                ev.stop_propagation();
+                                                                selected_account_id.set(Some(btn_id.clone()));
+                                                            }
+                                                        >
+                                                            "Manage"
+                                                        </button>
+                                                    </td>
+                                                </tr>
+                                            }
+                                        }).collect_view().into_any()
+                                    }
+                                })
+                            }}
                         </tbody>
                     </table>
                 </div>
@@ -498,11 +564,9 @@ pub fn AccountsTab(on_mutated: Callback<()>) -> impl IntoView {
                         format!("Page {cur_page} of {total_pages} · {} matching accounts", data.total)
                     };
                     view! {
-                        <div class="adm-row" style="justify-content: space-between; align-items: center; margin-top: 12px;">
-                            <span class="adm-sub">
-                                {caption}
-                            </span>
-                            <div class="adm-row" style="gap: 8px;">
+                        <div class="adm-pagination-bar">
+                            <span class="adm-sub">{caption}</span>
+                            <div class="adm-pagination-btns">
                                 <button
                                     type="button"
                                     class="adm-btn adm-btn--sm"
@@ -535,159 +599,70 @@ pub fn AccountsTab(on_mutated: Callback<()>) -> impl IntoView {
                 })}
             </section>
 
-            // Selected Account Inspector
-            {move || selected_account.get().map(|acc| {
-                let uid_for_ban = acc.id.clone();
-                let next_ban = !acc.banned;
-                view! {
-                    <section class="adm-card adm-card--highlight">
-                        <div class="adm-card-head">
-                            <div>
-                                <h2>"Account Inspector"</h2>
-                                <p class="adm-mono adm-sub">{format!("id: {} · do_key: {}", acc.id, acc.account_do_key)}</p>
-                            </div>
-                            <button type="button" class="adm-btn" on:click=move |_| selected_account.set(None)>
-                                "Close"
-                            </button>
-                        </div>
-
-                        <div class="adm-grid-2">
-                            <div class="adm-subcard">
-                                <h3>"Linked Identities & Provenance"</h3>
-                                <ul class="adm-id-list">
-                                    {acc.identities.iter().map(|id| view! {
-                                        <li>
-                                            <strong>{id.provider_id.clone()}</strong>
-                                            " · "
-                                            <span class="adm-badge">{id.purpose.clone()}</span>
-                                            " · "
-                                            <span class=assurance_badge_cls(&id.assurance_level)>
-                                                {id.assurance_level.clone()}
-                                            </span>
-                                            <div class="adm-mono adm-sub">{format!("{} / {}", id.issuer, id.subject)}</div>
-                                        </li>
-                                    }).collect_view()}
-                                </ul>
-                                <p class="adm-sub">
-                                    {
-                                        let (age_label, _) = account_age_badge(
-                                            &acc.identities,
-                                            acc.live_status.as_ref(),
-                                        );
-                                        let paid_media = acc
-                                            .live_status
-                                            .as_ref()
-                                            .map(|s| if s.allow_paid_media { "On" } else { "Off" })
-                                            .unwrap_or("—");
-                                        let merged_note = acc
-                                            .live_status
-                                            .as_ref()
-                                            .and_then(|s| s.merged_into.as_deref())
-                                            .map(|m| format!(" · Merged into: {m}"))
-                                            .unwrap_or_default();
-                                        format!(
-                                            "Age: {age_label} · Paid media: {paid_media} · Terms: {} · Likes: {} · Top-ups: {} ({} pts){merged_note}",
-                                            acc.terms_version_accepted.map(|v| format!("v{v}")).unwrap_or_else(|| "Never".into()),
-                                            acc.like_count,
-                                            acc.topup_count,
-                                            acc.topup_points
-                                        )
-                                    }
-                                </p>
-                            </div>
-
-                            <div class="adm-subcard">
-                                <h3>"Live Durable Object Controls"</h3>
-                                <form class="adm-inline-form" on:submit=on_apply_credit>
-                                    <label class="adm-field">
-                                        <span>"Adjust points (negative deducts)"</span>
-                                        <input
-                                            type="number"
-                                            prop:value=move || credit_points.get().to_string()
-                                            on:input=move |ev| {
-                                                if let Ok(v) = event_target_value(&ev).parse::<i64>() {
-                                                    credit_points.set(v);
-                                                }
-                                            }
-                                        />
-                                    </label>
-                                    <label class="adm-field">
-                                        <span>"Reason"</span>
-                                        <input
-                                            type="text"
-                                            maxlength="300"
-                                            placeholder="Support adjustment…"
-                                            prop:value=move || credit_reason.get()
-                                            on:input=move |ev| credit_reason.set(event_target_value(&ev))
-                                        />
-                                    </label>
-                                    <button type="submit" class="adm-btn adm-btn--primary" disabled=move || busy.get()>
-                                        "Apply Credit"
-                                    </button>
-                                </form>
-
-                                <form class="adm-inline-form" on:submit=on_apply_plan>
-                                    <label class="adm-field">
-                                        <span>"Plan"</span>
-                                        <select
-                                            prop:value=move || plan_choice.get()
-                                            on:change=move |ev| plan_choice.set(event_target_value(&ev))
-                                        >
-                                            <option value="basic">"Basic"</option>
-                                            <option value="pro">"Pro"</option>
-                                            <option value="none">"Revoke plan (Free / PAYG)"</option>
-                                        </select>
-                                    </label>
-                                    <label class="adm-field">
-                                        <span>"Days"</span>
-                                        <input
-                                            type="number"
-                                            min="1"
-                                            max="3650"
-                                            prop:value=move || plan_days.get().to_string()
-                                            on:input=move |ev| {
-                                                if let Ok(v) = event_target_value(&ev).parse::<u32>() {
-                                                    plan_days.set(v);
-                                                }
-                                            }
-                                        />
-                                    </label>
-                                    <button type="submit" class="adm-btn" disabled=move || busy.get()>
-                                        "Update Plan"
-                                    </button>
-                                </form>
-
-                                <div class="adm-danger-row">
-                                    <p class="adm-sub">
-                                        "Banning immediately sets banned=true in UserAccount DO and calls /session-revoke-all to invalidate every active v2 session."
-                                    </p>
-                                    <button
-                                        type="button"
-                                        class=if acc.banned { "adm-btn" } else { "adm-btn adm-btn--danger" }
-                                        disabled=move || busy.get()
-                                        on:click=move |_| on_toggle_ban(uid_for_ban.clone(), next_ban)
-                                    >
-                                        {if acc.banned { "Unban Account" } else { "Ban & Revoke Sessions" }}
-                                    </button>
-                                </div>
-                            </div>
-                        </div>
-                    </section>
-                }
-            })}
-
-            // Recent Payments Table
+            // Recent Payments Ledger
             <section class="adm-card">
                 <div class="adm-card-head">
                     <div>
-                        <h2>"Recent Payments"</h2>
-                        <p class="adm-sub">"On-chain top-up ledger (`payments` table with global tx_hash replay guard)."</p>
+                        <h2>"Payments Ledger"</h2>
+                        <p class="adm-sub">
+                            "On-chain top-up ledger (`payments` with global tx_hash replay guard). Click an account to open its management modal."
+                        </p>
                     </div>
+                    <button
+                        type="button"
+                        class="adm-btn"
+                        disabled=move || payments_loading.get()
+                        on:click=move |_| load_payments()
+                    >
+                        {move || if payments_loading.get() { "Loading…" } else { "Refresh" }}
+                    </button>
+                </div>
+
+                <form
+                    class="adm-filter-bar adm-filter-bar--payments"
+                    on:submit=move |ev: ev::SubmitEvent| {
+                        ev.prevent_default();
+                        payments_offset.set(0);
+                        load_payments();
+                    }
+                >
+                    <input
+                        type="search"
+                        placeholder="Search tx hash, account ID, or display name… (Enter)"
+                        prop:value=move || payments_q.get()
+                        on:input=move |ev| payments_q.set(event_target_value(&ev))
+                    />
                     <select
-                        class="adm-select-inline"
+                        prop:value=move || payments_chain.get()
+                        on:change=move |ev| {
+                            payments_chain.set(event_target_value(&ev));
+                            payments_offset.set(0);
+                            load_payments();
+                        }
+                    >
+                        <option value="all">"All chains"</option>
+                        <option value="ethereum">"Ethereum"</option>
+                        <option value="solana">"Solana"</option>
+                    </select>
+                    <select
+                        prop:value=move || payments_token.get()
+                        on:change=move |ev| {
+                            payments_token.set(event_target_value(&ev));
+                            payments_offset.set(0);
+                            load_payments();
+                        }
+                    >
+                        <option value="all">"All tokens"</option>
+                        <option value="eth">"ETH"</option>
+                        <option value="sol">"SOL"</option>
+                        <option value="usdt">"USDT"</option>
+                        <option value="usdc">"USDC"</option>
+                    </select>
+                    <select
                         prop:value=move || payments_status.get()
                         on:change=move |ev| {
                             payments_status.set(event_target_value(&ev));
+                            payments_offset.set(0);
                             load_payments();
                         }
                     >
@@ -696,7 +671,29 @@ pub fn AccountsTab(on_mutated: Callback<()>) -> impl IntoView {
                         <option value="pending">"Pending"</option>
                         <option value="rejected">"Rejected"</option>
                     </select>
-                </div>
+                    <div class="adm-filter-actions">
+                        <button type="submit" class="adm-btn adm-btn--primary">
+                            "Filter"
+                        </button>
+                        {move || has_active_payment_filters.get().then(|| view! {
+                            <button
+                                type="button"
+                                class="adm-btn"
+                                on:click=move |_| {
+                                    payments_q.set(String::new());
+                                    payments_chain.set("all".to_string());
+                                    payments_token.set("all".to_string());
+                                    payments_status.set("all".to_string());
+                                    payments_offset.set(0);
+                                    load_payments();
+                                }
+                            >
+                                "Clear"
+                            </button>
+                        })}
+                    </div>
+                </form>
+
                 <div class="adm-table-wrap">
                     <table class="adm-table">
                         <thead>
@@ -704,6 +701,7 @@ pub fn AccountsTab(on_mutated: Callback<()>) -> impl IntoView {
                                 <th>"Tx Hash"</th>
                                 <th>"Account"</th>
                                 <th>"Asset"</th>
+                                <th>"Amount"</th>
                                 <th>"Points"</th>
                                 <th>"Status"</th>
                                 <th>"Time"</th>
@@ -713,25 +711,129 @@ pub fn AccountsTab(on_mutated: Callback<()>) -> impl IntoView {
                             {move || payments_data.get().map(|p| {
                                 if p.payments.is_empty() {
                                     view! {
-                                        <tr><td colspan="6" class="adm-empty">"No payments recorded yet."</td></tr>
+                                        <tr><td colspan="7" class="adm-empty">"No payments match the current filters."</td></tr>
                                     }.into_any()
                                 } else {
-                                    p.payments.into_iter().map(|row| view! {
-                                        <tr>
-                                            <td class="adm-mono">{row.tx_hash}</td>
-                                            <td class="adm-mono">{row.address}</td>
-                                            <td>{format!("{} / {}", row.chain, row.token.to_uppercase())}</td>
-                                            <td class="adm-mono">{row.points}</td>
-                                            <td><span class="adm-badge">{row.status}</span></td>
-                                            <td>{format_ts_utc(row.created_at)}</td>
-                                        </tr>
+                                    p.payments.into_iter().map(|row| {
+                                        let hash_copy = row.tx_hash.clone();
+                                        let explorer = tx_explorer_url(&row.chain, &row.tx_hash);
+                                        let target_account_id = row
+                                            .user_id
+                                            .clone()
+                                            .filter(|s| !s.trim().is_empty())
+                                            .unwrap_or_else(|| row.address.clone());
+                                        let click_acct_id = target_account_id.clone();
+                                        let formatted_amt = format_token_amount(&row.chain, &row.token, &row.amount);
+                                        let status_cls = payment_status_badge_cls(&row.status);
+                                        view! {
+                                            <tr>
+                                                <td>
+                                                    <div class="adm-tx-cell">
+                                                        <span class="adm-mono" title=row.tx_hash.clone()>
+                                                            {truncate_middle(&row.tx_hash, 10, 8)}
+                                                        </span>
+                                                        <button
+                                                            type="button"
+                                                            class="adm-mini-btn"
+                                                            on:click=move |_| copy_tx(hash_copy.clone())
+                                                        >
+                                                            "Copy"
+                                                        </button>
+                                                        {explorer.map(|url| view! {
+                                                            <a
+                                                                class="adm-link"
+                                                                href=url
+                                                                target="_blank"
+                                                                rel="noopener noreferrer"
+                                                            >
+                                                                "Explorer ↗"
+                                                            </a>
+                                                        })}
+                                                    </div>
+                                                </td>
+                                                <td>
+                                                    <button
+                                                        type="button"
+                                                        class="adm-link-btn adm-mono"
+                                                        title=target_account_id.clone()
+                                                        on:click=move |_| selected_account_id.set(Some(click_acct_id.clone()))
+                                                    >
+                                                        {truncate_middle(&target_account_id, 14, 8)}
+                                                    </button>
+                                                    {row.display_name.clone().filter(|s| !s.trim().is_empty()).map(|name| view! {
+                                                        <div class="adm-sub">{name}</div>
+                                                    })}
+                                                </td>
+                                                <td>
+                                                    <span class="adm-badge">
+                                                        {format!("{} / {}", row.chain, row.token.to_uppercase())}
+                                                    </span>
+                                                </td>
+                                                <td class="adm-mono">{formatted_amt}</td>
+                                                <td class="adm-mono">{format!("{} pts", format_points_str(&row.points))}</td>
+                                                <td><span class=status_cls>{row.status}</span></td>
+                                                <td>{format_ts_utc(row.created_at)}</td>
+                                            </tr>
+                                        }
                                     }).collect_view().into_any()
                                 }
                             })}
                         </tbody>
                     </table>
                 </div>
+
+                {move || payments_data.get().map(|p| {
+                    let limit = p.limit.max(1);
+                    let start = if p.total == 0 { 0 } else { p.offset + 1 };
+                    let end = (p.offset + p.payments.len()).min(p.total);
+                    let has_prev = p.offset > 0;
+                    let has_next = p.offset + limit < p.total;
+                    let prev_off = p.offset.saturating_sub(limit);
+                    let next_off = p.offset.saturating_add(limit);
+                    view! {
+                        <div class="adm-pagination-bar">
+                            <span class="adm-sub">
+                                {format!("Showing {start}–{end} of {} matching payments", format_number(p.total as i64))}
+                            </span>
+                            <div class="adm-pagination-btns">
+                                <button
+                                    type="button"
+                                    class="adm-btn adm-btn--sm"
+                                    disabled=move || payments_loading.get() || !has_prev
+                                    on:click=move |_| {
+                                        payments_offset.set(prev_off);
+                                        load_payments();
+                                    }
+                                >
+                                    "Previous"
+                                </button>
+                                <button
+                                    type="button"
+                                    class="adm-btn adm-btn--sm"
+                                    disabled=move || payments_loading.get() || !has_next
+                                    on:click=move |_| {
+                                        payments_offset.set(next_off);
+                                        load_payments();
+                                    }
+                                >
+                                    "Next"
+                                </button>
+                            </div>
+                        </div>
+                    }
+                })}
             </section>
+
+            // Accessible 4-tab Manage Account Modal
+            <AccountManageModal
+                selected_id=selected_account_id
+                cached_account=cached_selected_account
+                overview=overview
+                safety=safety
+                on_close=on_modal_close
+                on_select_account=on_modal_select
+                on_mutated=on_modal_mutated
+            />
         </div>
     }
 }

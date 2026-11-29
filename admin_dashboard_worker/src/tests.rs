@@ -23,7 +23,12 @@ use site_access::{
 };
 
 use crate::{
-    api::{ProviderUpdateItem, SaveAccessResp, SaveProvidersResp, SaveSafetyReq, SaveSafetyResp},
+    api::{
+        AccountEntryResp, AccountsSummary, AdminBillingPrefsReq, AdminCreditMutationReq,
+        AdminSessionRevokeReq, DoAdminInspectResp, DoStatusResp, PaymentRecordResp,
+        ProviderUpdateItem, SaveAccessResp, SaveProvidersResp, SaveSafetyReq, SaveSafetyResp,
+        format_token_amount, tx_explorer_url,
+    },
     crypto::{CryptoError, KeyRing, SecretKey},
     do_client::verify_do_activation_ack,
     security::{
@@ -1615,4 +1620,297 @@ fn compact_admin_safety_presets_use_single_tag_in_expr_and_validate_v3() {
     assert_eq!(blood.id, "blood");
     assert_eq!(blood.action, PolicyAction::Block);
     assert!(!blood.bypass.has_any_include());
+}
+
+// ---------------------------------------------------------------------------
+// Accounts & Payments Upgrades: DTO Backwards Compat, Guards, Formatting & Explorers
+// ---------------------------------------------------------------------------
+
+#[test]
+fn do_status_and_account_dtos_deserialize_backwards_compatibly() {
+    // Legacy DoStatusResp JSON without daily_free_used / daily_free_reset / merged_into.
+    let legacy_status: DoStatusResp = serde_json::from_str(
+        r#"{"address":"0xabc","balance":5000,"plan":"basic","period_end":1800000000,"views_remaining":1500,"searches_remaining":8,"window_reset":1750018000,"banned":false,"total_views":42}"#,
+    )
+    .expect("legacy DoStatusResp");
+    assert_eq!(legacy_status.balance, 5_000);
+    assert!(legacy_status.daily_free_used.is_empty());
+    assert_eq!(legacy_status.daily_free_reset, 0);
+    assert!(!legacy_status.allow_paid_media);
+    assert_eq!(legacy_status.merged_into, None);
+
+    // Enriched DoStatusResp JSON with daily_free_used & daily_free_reset.
+    let full_status: DoStatusResp = serde_json::from_str(
+        r#"{"address":"usr:1","balance":9000,"plan":"pro","period_end":1800000000,"views_remaining":null,"searches_remaining":45,"window_reset":1750018000,"banned":false,"total_views":99,"allow_paid_media":true,"daily_free_used":{"image":12,"video":3},"daily_free_reset":1750032000,"self_attested_18":true,"suspended":false,"merged_into":null}"#,
+    )
+    .expect("full DoStatusResp");
+    assert_eq!(full_status.daily_free_used.get("image"), Some(&12));
+    assert_eq!(full_status.daily_free_used.get("video"), Some(&3));
+    assert_eq!(full_status.daily_free_reset, 1_750_032_000);
+    assert!(full_status.allow_paid_media);
+
+    // Legacy AccountsSummary without `merged` defaults to 0.
+    let summary: AccountsSummary = serde_json::from_str(
+        r#"{"total":10,"active":8,"banned":2,"basic":3,"pro":1,"eth":5,"sol":2,"multi_auth":3}"#,
+    )
+    .expect("legacy AccountsSummary");
+    assert_eq!(summary.merged, 0);
+
+    // Legacy AccountEntryResp without `merged_into` defaults to None.
+    let entry: AccountEntryResp = serde_json::from_str(
+        r#"{"id":"u1","account_do_key":"usr:u1","display_name":null,"email":null,"created_at":1,"last_login":2,"plan":null,"banned":false,"terms_version_accepted":null,"terms_accepted_at":null,"topup_count":0,"topup_points":"0","like_count":0,"identities":[],"live_status":null}"#,
+    )
+    .expect("legacy AccountEntryResp");
+    assert_eq!(entry.merged_into, None);
+
+    // Legacy PaymentRecordResp without `user_id` / `display_name`.
+    let pay: PaymentRecordResp = serde_json::from_str(
+        r#"{"tx_hash":"0x1234","address":"0xabcd","chain":"ethereum","token":"eth","amount":"1000000000000000000","points":"25000","status":"credited","created_at":1750000000}"#,
+    )
+    .expect("legacy PaymentRecordResp");
+    assert_eq!(pay.user_id, None);
+    assert_eq!(pay.display_name, None);
+
+    // Legacy AdminCreditMutationReq without `credit_type` defaults to "".
+    let cred: AdminCreditMutationReq =
+        serde_json::from_str(r#"{"user_id":"u1","points":1000}"#).expect("legacy credit req");
+    assert_eq!(cred.credit_type, "");
+
+    // DoAdminInspectResp full JSON deserialization.
+    let inspect: DoAdminInspectResp = serde_json::from_str(
+        r#"{
+            "status":{"address":"usr:u1","balance":8000,"plan":"basic","period_end":1800000000,"views_remaining":1900,"searches_remaining":9,"window_reset":1750018000,"banned":false,"total_views":5,"allow_paid_media":true,"daily_free_used":{"image":2},"daily_free_reset":1750032000},
+            "window":{"views_per_window":2000,"searches_per_window":10,"win_start":1750000000,"win_views_used":100,"win_searches_used":1},
+            "credits":{"balance":8000,"paid_balance":2000,"airdrop_balance":3000,"free_balance":3000,"merged_paid_in":0,"plan_paid":20000,"plan_paid_real":20000,"prorated_refund_total":10000,"prorated_refund_paid":10000,"initialized":true},
+            "daily_free":[{"kind":"image","label":"Image views","used":2,"limit":10,"price":1}],
+            "daily_free_reset":1750032000,
+            "holds":{"active_count":0,"reserved_points":0,"items":[]},
+            "dedupe":{"today_count":3,"yesterday_count":1,"total_24h":4},
+            "preview_budget":{"unique_used":5,"max_unique":240,"total_hits":7,"max_total_hits":480,"retry_after_secs":120},
+            "active_session_count":1,
+            "revoked_all_before":0,
+            "sessions":[{"sid":"s1","auth_method":"google","identity_key":"google:1","assurance_level":"none","strict_age_ok":false,"created_at":1750000000,"expires_at":1750600000,"revoked_at":null,"active":true}],
+            "safety_state":{"enabled_switchers":[{"id":"r18","grant_generation":2}],"pref_version":2,"terms_version":1,"terms_digest":"abc","terms_accepted_at":1750000000,"self_attested_18":true,"revoked_all_before":0},
+            "admin_events":[{"id":1,"action":"credit","actor":"ops@example.com","detail_json":"{\"credit_type\":\"airdrop\",\"points\":3000}","created_at":1750000100}]
+        }"#,
+    )
+    .expect("DoAdminInspectResp");
+    assert_eq!(inspect.credits.airdrop_balance, 3_000);
+    assert_eq!(inspect.credits.paid_balance, 2_000);
+    assert_eq!(inspect.credits.free_balance, 3_000);
+    assert_eq!(inspect.sessions.len(), 1);
+    assert_eq!(inspect.admin_events.len(), 1);
+}
+
+#[test]
+fn new_account_routes_enforce_admin_assertion_v2_and_csrf_guards() {
+    let secret = resolve_admin_assertion_secret(
+        None,
+        Some("test-master-site-secret-32-bytes-minimum!!"),
+    )
+    .unwrap();
+    let now = 1_750_000_000u64;
+
+    // 1. GET /admin/api/accounts/{id} requires exact path-bound aa2. assertion.
+    let detail_target = "/admin/api/accounts/usr_abc123";
+    let get_claims = AdminAssertionClaims {
+        v: ADMIN_ASSERTION_VERSION,
+        aud: ADMIN_ASSERTION_AUDIENCE.to_string(),
+        email: "ops@example.com".to_string(),
+        m: "GET".to_string(),
+        p: detail_target.to_string(),
+        bh: sha256_hex(b""),
+        jti: "jti_detail_1".to_string(),
+        exp: now + 20,
+    };
+    let get_tok = sign_admin_assertion(&get_claims, &secret).unwrap();
+    let mut get_headers = HeaderMap::new();
+    get_headers.insert(ADMIN_HEADER, HeaderValue::from_static("ops@example.com"));
+    get_headers.insert(ADMIN_ASSERTION_HEADER, HeaderValue::from_str(&get_tok).unwrap());
+
+    assert!(
+        verify_admin_request(true, Some(&secret), &get_headers, "GET", detail_target, b"", now)
+            .is_some()
+    );
+    // Replaying the assertion against a different account ID MUST fail.
+    assert!(
+        verify_admin_request(
+            true,
+            Some(&secret),
+            &get_headers,
+            "GET",
+            "/admin/api/accounts/usr_other",
+            b"",
+            now
+        )
+        .is_none()
+    );
+
+    // 2. POST /admin/api/accounts/sessions/revoke and /billing-prefs require body-bound aa2 + CSRF.
+    let revoke_body = serde_json::to_vec(&AdminSessionRevokeReq {
+        user_id: "usr_abc123".into(),
+        sid: Some("sid-1".into()),
+    })
+    .unwrap();
+    let billing_body = serde_json::to_vec(&AdminBillingPrefsReq {
+        user_id: "usr_abc123".into(),
+        allow_paid_media: true,
+    })
+    .unwrap();
+
+    for (path, body) in [
+        ("/admin/api/accounts/sessions/revoke", revoke_body.as_slice()),
+        ("/admin/api/accounts/billing-prefs", billing_body.as_slice()),
+    ] {
+        let claims = AdminAssertionClaims {
+            v: ADMIN_ASSERTION_VERSION,
+            aud: ADMIN_ASSERTION_AUDIENCE.to_string(),
+            email: "ops@example.com".to_string(),
+            m: "POST".to_string(),
+            p: path.to_string(),
+            bh: sha256_hex(body),
+            jti: format!("jti_{path}"),
+            exp: now + 20,
+        };
+        let tok = sign_admin_assertion(&claims, &secret).unwrap();
+        let mut h = HeaderMap::new();
+        h.insert(ADMIN_HEADER, HeaderValue::from_static("ops@example.com"));
+        h.insert(ADMIN_ASSERTION_HEADER, HeaderValue::from_str(&tok).unwrap());
+        h.insert(header::ORIGIN, HeaderValue::from_static("https://gallery.example"));
+        h.insert("sec-fetch-site", HeaderValue::from_static("same-origin"));
+        h.insert(ADMIN_CSRF_HEADER, HeaderValue::from_static("1"));
+
+        assert!(
+            verify_admin_request(true, Some(&secret), &h, "POST", path, body, now).is_some(),
+            "valid assertion should pass for {path}"
+        );
+        assert!(
+            verify_admin_mutation(true, &h, None, Some("https://gallery.example"), "gallery.example")
+                .is_ok(),
+            "valid CSRF headers should pass for {path}"
+        );
+
+        // Tampered body hash rejected.
+        assert!(
+            verify_admin_request(true, Some(&secret), &h, "POST", path, b"{}", now).is_none(),
+            "tampered body must fail for {path}"
+        );
+
+        // Missing X-Admin-CSRF header rejected.
+        let mut no_csrf = h.clone();
+        no_csrf.remove(ADMIN_CSRF_HEADER);
+        assert!(
+            verify_admin_mutation(
+                true,
+                &no_csrf,
+                None,
+                Some("https://gallery.example"),
+                "gallery.example"
+            )
+            .is_err(),
+            "missing CSRF header must fail for {path}"
+        );
+
+        // Cross-origin request rejected.
+        let mut bad_origin = h.clone();
+        bad_origin.insert(header::ORIGIN, HeaderValue::from_static("https://evil.example"));
+        assert!(
+            verify_admin_mutation(
+                true,
+                &bad_origin,
+                None,
+                Some("https://gallery.example"),
+                "gallery.example"
+            )
+            .is_err(),
+            "cross-origin must fail for {path}"
+        );
+    }
+}
+
+#[test]
+fn token_amount_formatting_handles_eth_sol_stablecoins_and_edge_cases() {
+    // Ethereum native ETH (18 decimals)
+    assert_eq!(format_token_amount("ethereum", "eth", "0"), "0 ETH");
+    assert_eq!(
+        format_token_amount("ethereum", "eth", "1500000000000000000"),
+        "1.5 ETH"
+    );
+    assert_eq!(
+        format_token_amount("ethereum", "eth", "50000000000000000"),
+        "0.05 ETH"
+    );
+    assert_eq!(
+        format_token_amount("ethereum", "eth", "1"),
+        "<0.000001 ETH"
+    );
+    assert_eq!(
+        format_token_amount("ethereum", "eth", "1234500000000000000000"),
+        "1,234.5 ETH"
+    );
+
+    // Solana native SOL (9 decimals)
+    assert_eq!(format_token_amount("solana", "sol", "0"), "0 SOL");
+    assert_eq!(format_token_amount("solana", "sol", "250000000"), "0.25 SOL");
+    assert_eq!(
+        format_token_amount("solana", "sol", "12500000000"),
+        "12.5 SOL"
+    );
+
+    // Stablecoins USDT / USDC (6 decimals, at least 2 decimals shown)
+    assert_eq!(format_token_amount("ethereum", "usdc", "0"), "0.00 USDC");
+    assert_eq!(
+        format_token_amount("ethereum", "usdc", "2500000"),
+        "2.50 USDC"
+    );
+    assert_eq!(
+        format_token_amount("solana", "usdt", "1000000000"),
+        "1,000.00 USDT"
+    );
+    assert_eq!(
+        format_token_amount("solana", "usdc", "5000"),
+        "0.005 USDC"
+    );
+    assert_eq!(
+        format_token_amount("ethereum", "usdt", "1234567"),
+        "1.234567 USDT"
+    );
+
+    // Non-numeric fallback stays safe
+    assert_eq!(format_token_amount("ethereum", "eth", "N/A"), "N/A ETH");
+}
+
+#[test]
+fn tx_explorer_url_validates_hashes_and_rejects_malformed_or_xss_inputs() {
+    let valid_eth = format!("0x{}", "ab".repeat(32));
+    assert_eq!(
+        tx_explorer_url("ethereum", &valid_eth).as_deref(),
+        Some(format!("https://etherscan.io/tx/{valid_eth}").as_str())
+    );
+    assert_eq!(tx_explorer_url("ethereum", "0x1234"), None);
+    assert_eq!(
+        tx_explorer_url("ethereum", &format!("0x{}zz", "ab".repeat(31))),
+        None
+    );
+    assert_eq!(
+        tx_explorer_url("ethereum", "javascript:alert(1)"),
+        None
+    );
+
+    let valid_sol = "5eykt4UsFv8P8NJdTREpY1vzqKqZKvdpKuc147dw2N9d87654321ABCDEFGHJKLMNPQR";
+    assert_eq!(
+        tx_explorer_url("solana", valid_sol).as_deref(),
+        Some(format!("https://solscan.io/tx/{valid_sol}").as_str())
+    );
+    // Contains invalid base58 char '0' or '/' or too short
+    assert_eq!(tx_explorer_url("solana", "short"), None);
+    assert_eq!(
+        tx_explorer_url("solana", "5eykt4UsFv8P8NJdTREpY1vzqKqZKvdp0000000000"),
+        None
+    );
+    assert_eq!(
+        tx_explorer_url("solana", "5eykt4UsFv8P8NJdTREpY1vzqKqZKvdp/../../evil"),
+        None
+    );
+    assert_eq!(tx_explorer_url("bitcoin", &valid_eth), None);
 }

@@ -159,6 +159,10 @@ fn api_router(state: AppState) -> Router {
         )
         .route("/admin/api/accounts", get(handlers::accounts::list_accounts))
         .route(
+            "/admin/api/accounts/{id}",
+            get(handlers::accounts::get_account_detail),
+        )
+        .route(
             "/admin/api/accounts/plan",
             post(handlers::accounts::set_account_plan),
         )
@@ -169,6 +173,14 @@ fn api_router(state: AppState) -> Router {
         .route(
             "/admin/api/accounts/ban",
             post(handlers::accounts::ban_account),
+        )
+        .route(
+            "/admin/api/accounts/sessions/revoke",
+            post(handlers::accounts::revoke_account_sessions),
+        )
+        .route(
+            "/admin/api/accounts/billing-prefs",
+            post(handlers::accounts::set_account_billing_prefs),
         )
         .route("/admin/api/payments", get(handlers::accounts::list_payments))
         .route(

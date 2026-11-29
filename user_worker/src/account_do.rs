@@ -8,18 +8,20 @@ use serde::de::DeserializeOwned;
 use worker::{Date, DurableObject, Env, Method, Request, Response, Result, State, durable_object};
 
 use crate::types::{
-    BalanceResp, BanReq, ChargeKind, ChargeReq, ChargeResp, CreditReq, HoldReq, HoldResp, InitReq,
-    StatusResp, SubscribeReq,
+    BalanceResp, BanReq, ChargeKind, ChargeReq, ChargeResp, CreditReq, CreditType, HoldReq,
+    HoldResp, InitReq, StatusResp, SubscribeReq,
 };
 use crate::{
     config,
     do_client::{
-        AgeConfirmReq, BillingPrefsReq, BillingPrefsResp, DoPrefsConflictResp,
-        MergeCreditBreakdown, MergeDrainDoReq, MergeDrainDoResp, MergePreviewDoReq,
-        MergePreviewDoResp, MergeReceiveDoReq, MergeReceiveDoResp, PrefsUpdateReq,
-        PreviewBudgetReq, PreviewBudgetResp, SessionContextReq, SessionInfoResp, SessionIssueReq,
-        SessionIssueResp, SessionRevokeAllReq, SessionRevokeAllResp, SessionRevokeReq,
-        TermsAcceptReq,
+        AdminInspectBalanceSplit, AdminInspectDailyFreeItem, AdminInspectDedupe, AdminInspectEvent,
+        AdminInspectHoldSummary, AdminInspectHolds, AdminInspectPreviewBudget, AdminInspectResp,
+        AdminInspectSafetyState, AdminInspectSession, AdminInspectWindow, AgeConfirmReq,
+        BillingPrefsReq, BillingPrefsResp, DoPrefsConflictResp, MergeCreditBreakdown,
+        MergeDrainDoReq, MergeDrainDoResp, MergePreviewDoReq, MergePreviewDoResp,
+        MergeReceiveDoReq, MergeReceiveDoResp, PrefsUpdateReq, PreviewBudgetReq, PreviewBudgetResp,
+        SessionContextReq, SessionInfoResp, SessionIssueReq, SessionIssueResp, SessionRevokeAllReq,
+        SessionRevokeAllResp, SessionRevokeReq, TermsAcceptReq,
     },
     identity::{assurance_from_str, assurance_to_str},
     settings::{self, Policy},
@@ -156,57 +158,147 @@ fn next_utc_day_reset(now: u64) -> u64 {
     (now / 86_400).saturating_add(1).saturating_mul(86_400)
 }
 
-/// Deduct `cost` from `balance`, consuming `free_balance` first so genuinely paid
-/// credits remain preserved for account merges while free signup points cannot be farmed.
-fn spend_free_first(balance: i64, free_balance: i64, cost: i64) -> (i64, i64) {
+/// Enforce the 3-way balance split invariants:
+/// `free_balance >= 0`, `airdrop_balance >= 0`, `free_balance + airdrop_balance <= balance`,
+/// and `paid_balance + airdrop_balance + free_balance == balance`.
+/// Returns `(paid_balance, airdrop_balance, free_balance)`.
+fn compute_balance_split(balance: i64, free_balance: i64, airdrop_balance: i64) -> (i64, i64, i64) {
+    let bal = balance.max(0);
+    let free = free_balance.clamp(0, bal);
+    let airdrop = airdrop_balance.clamp(0, bal.saturating_sub(free));
+    let paid = bal.saturating_sub(free).saturating_sub(airdrop);
+    (paid, airdrop, free)
+}
+
+/// Deduct `cost` from `balance`, consuming non-transferable `free_balance` first,
+/// then promotional `airdrop_balance`, then `paid_balance`.
+/// Returns `(new_balance, new_free_balance, new_airdrop_balance)`.
+fn spend_free_first(
+    balance: i64,
+    free_balance: i64,
+    airdrop_balance: i64,
+    cost: i64,
+) -> (i64, i64, i64) {
     let cost = cost.max(0);
-    let clamped_free = free_balance.clamp(0, balance.max(0));
-    let new_balance = balance.saturating_sub(cost).max(0);
-    let new_free = clamped_free.saturating_sub(cost).min(new_balance);
-    (new_balance, new_free)
+    let bal = balance.max(0);
+    let (_, clamped_airdrop, clamped_free) =
+        compute_balance_split(bal, free_balance, airdrop_balance);
+
+    let from_free = cost.min(clamped_free);
+    let rem_after_free = cost.saturating_sub(from_free);
+    let from_airdrop = rem_after_free.min(clamped_airdrop);
+
+    let new_balance = bal.saturating_sub(cost).max(0);
+    let new_free = clamped_free.saturating_sub(from_free).min(new_balance);
+    let new_airdrop = clamped_airdrop
+        .saturating_sub(from_airdrop)
+        .min(new_balance.saturating_sub(new_free));
+    (new_balance, new_free, new_airdrop)
+}
+
+/// Apply a positive or negative credit adjustment (`Standard` or `Airdrop`) while
+/// maintaining `free >= 0`, `airdrop >= 0`, `free + airdrop <= balance`.
+/// Returns `(new_balance, new_free_balance, new_airdrop_balance)`.
+fn apply_credit_adjustment(
+    balance: i64,
+    free_balance: i64,
+    airdrop_balance: i64,
+    delta: i64,
+    credit_type: CreditType,
+) -> (i64, i64, i64) {
+    let bal = balance.max(0);
+    let (paid, airdrop, free) = compute_balance_split(bal, free_balance, airdrop_balance);
+    if delta >= 0 {
+        let new_balance = bal.saturating_add(delta);
+        let new_free = free.min(new_balance);
+        let new_airdrop = match credit_type {
+            CreditType::Standard => airdrop.min(new_balance.saturating_sub(new_free)),
+            CreditType::Airdrop => airdrop
+                .saturating_add(delta)
+                .min(new_balance.saturating_sub(new_free)),
+        };
+        (new_balance, new_free, new_airdrop)
+    } else {
+        let deduct = delta.unsigned_abs().min(i64::MAX as u64) as i64;
+        let new_balance = bal.saturating_sub(deduct).max(0);
+        match credit_type {
+            CreditType::Airdrop => {
+                // Deduct from airdrop_balance first, then clamp free_balance only if needed.
+                let new_airdrop = airdrop.saturating_sub(deduct).max(0).min(new_balance);
+                let new_free = free.min(new_balance.saturating_sub(new_airdrop)).max(0);
+                (new_balance, new_free, new_airdrop)
+            }
+            CreditType::Standard => {
+                // Standard deduction consumes paid first, then airdrop, then free so
+                // invariants hold without eroding paid or airdrop unnecessarily.
+                let excess = deduct.saturating_sub(paid).max(0);
+                let from_airdrop = excess.min(airdrop);
+                let rem = excess.saturating_sub(from_airdrop).max(0);
+                let new_airdrop = airdrop.saturating_sub(from_airdrop).max(0).min(new_balance);
+                let new_free = free
+                    .saturating_sub(rem)
+                    .max(0)
+                    .min(new_balance.saturating_sub(new_airdrop));
+                (new_balance, new_free, new_airdrop)
+            }
+        }
+    }
 }
 
 /// Split funding for a subscription purchase/switch of `target_price` given existing
-/// `(balance, free_balance)` and an incoming prorated plan refund `(prev_refund_total, prev_refund_paid)`.
-/// Uses paid funds first so free signup credits can NEVER be laundered into transferable
-/// paid subscription refunds during account merges.
-/// Returns `(new_balance, new_free_balance, new_plan_paid_real)`.
+/// `(balance, free_balance, airdrop_balance)` and an incoming prorated plan refund
+/// `(prev_refund_total, prev_refund_paid)`.
+/// Draws transferable buckets (`paid_balance` -> `airdrop_balance`) before non-transferable
+/// `free_balance` so plans purchased with paid or airdrop credits preserve transferable
+/// prorated refunds on merge while signup grants can never be laundered.
+/// Returns `(new_balance, new_free_balance, new_airdrop_balance, new_plan_paid_real)`.
 fn subscribe_split_funding(
     balance: i64,
     free_balance: i64,
+    airdrop_balance: i64,
     prev_refund_total: i64,
     prev_refund_paid: i64,
     target_price: i64,
-) -> (i64, i64, i64) {
+) -> (i64, i64, i64, i64) {
     let target = target_price.max(0);
     let prev_total = prev_refund_total.max(0);
     let prev_paid = prev_refund_paid.clamp(0, prev_total);
     let prev_free = prev_total.saturating_sub(prev_paid);
 
-    let clamped_free = free_balance.clamp(0, balance.max(0));
-    let paid_bal = balance.saturating_sub(clamped_free).max(0);
+    let (paid_bal, clamped_airdrop, clamped_free) =
+        compute_balance_split(balance, free_balance, airdrop_balance);
 
     let total_paid_avail = paid_bal.saturating_add(prev_paid);
+    let total_airdrop_avail = clamped_airdrop;
     let total_free_avail = clamped_free.saturating_add(prev_free);
 
-    let plan_paid_real = target.min(total_paid_avail);
-    let plan_free_used = target.saturating_sub(plan_paid_real).min(total_free_avail);
+    let paid_used = target.min(total_paid_avail);
+    let rem1 = target.saturating_sub(paid_used);
+    let airdrop_used = rem1.min(total_airdrop_avail);
+    let rem2 = rem1.saturating_sub(airdrop_used);
+    let free_used = rem2.min(total_free_avail);
 
-    let new_paid_bal = total_paid_avail.saturating_sub(plan_paid_real);
-    let new_free_bal = total_free_avail.saturating_sub(plan_free_used);
-    let new_balance = new_paid_bal.saturating_add(new_free_bal);
-    (new_balance, new_free_bal, plan_paid_real)
+    let plan_paid_real = paid_used.saturating_add(airdrop_used);
+
+    let new_paid_bal = total_paid_avail.saturating_sub(paid_used);
+    let new_airdrop_bal = total_airdrop_avail.saturating_sub(airdrop_used);
+    let new_free_bal = total_free_avail.saturating_sub(free_used);
+    let new_balance = new_paid_bal
+        .saturating_add(new_airdrop_bal)
+        .saturating_add(new_free_bal);
+    (new_balance, new_free_bal, new_airdrop_bal, plan_paid_real)
 }
 
-/// Pure, host-testable computation of paid vs. free credit breakdown for merging/abandoning
-/// an account. Handles BOTH tracked accounts (`tracked_free_balance: Some(...)`) AND legacy
-/// pre-upgrade accounts (`tracked_free_balance: None`) capped against D1 `legacy_paid_deposits`
-/// plus any prior `merged_paid_in`.
+/// Pure, host-testable computation of paid vs. airdrop vs. free credit breakdown for
+/// merging/abandoning an account. Handles BOTH tracked accounts (`tracked_free_balance: Some(...)`)
+/// AND legacy pre-upgrade accounts (`tracked_free_balance: None`) capped against D1
+/// `legacy_paid_deposits` plus any prior `merged_paid_in`.
 #[allow(clippy::too_many_arguments)]
 fn compute_merge_credit_breakdown(
     initialized: bool,
     balance: i64,
     tracked_free_balance: Option<i64>,
+    airdrop_balance: i64,
     signup_points: i64,
     legacy_paid_in: i64,
     plan_active: bool,
@@ -225,37 +317,41 @@ fn compute_merge_credit_breakdown(
         0
     };
 
-    let (paid_balance_transfer, plan_paid_real) = match tracked_free_balance {
-        Some(fb) => {
-            let clamped_free = fb.clamp(0, balance);
-            let paid_bal = balance.saturating_sub(clamped_free);
-            let real_plan = if plan_active {
-                tracked_plan_paid_real
-                    .unwrap_or_else(|| plan_paid.min(legacy_paid_in))
-                    .clamp(0, plan_paid)
-            } else {
-                0
-            };
-            (paid_bal, real_plan)
-        }
-        None => {
-            if legacy_paid_in == 0 {
-                (0, 0)
-            } else {
-                let free_grant = if initialized { signup_points } else { 0 };
-                let current_assets = balance.saturating_add(plan_paid);
-                let total_in = free_grant.saturating_add(legacy_paid_in);
-                let spent = total_in.saturating_sub(current_assets);
-                let est_free_remaining = free_grant.saturating_sub(spent).clamp(0, balance);
-                let paid_bal = balance
-                    .saturating_sub(est_free_remaining)
-                    .min(legacy_paid_in);
-                let remaining_paid_cap = legacy_paid_in.saturating_sub(paid_bal);
-                let real_plan = plan_paid.min(remaining_paid_cap);
-                (paid_bal, real_plan)
+    let (paid_balance_transfer, airdrop_balance_transfer, plan_paid_real) =
+        match tracked_free_balance {
+            Some(fb) => {
+                let (paid_bal, airdrop_bal, _clamped_free) =
+                    compute_balance_split(balance, fb, airdrop_balance);
+                let real_plan = if plan_active {
+                    tracked_plan_paid_real
+                        .unwrap_or_else(|| plan_paid.min(legacy_paid_in))
+                        .clamp(0, plan_paid)
+                } else {
+                    0
+                };
+                (paid_bal, airdrop_bal, real_plan)
             }
-        }
-    };
+            None => {
+                let airdrop_bal = airdrop_balance.clamp(0, balance);
+                let non_airdrop_bal = balance.saturating_sub(airdrop_bal);
+                if legacy_paid_in == 0 {
+                    (0, airdrop_bal, 0)
+                } else {
+                    let free_grant = if initialized { signup_points } else { 0 };
+                    let current_assets = non_airdrop_bal.saturating_add(plan_paid);
+                    let total_in = free_grant.saturating_add(legacy_paid_in);
+                    let spent = total_in.saturating_sub(current_assets);
+                    let est_free_remaining =
+                        free_grant.saturating_sub(spent).clamp(0, non_airdrop_bal);
+                    let paid_bal = non_airdrop_bal
+                        .saturating_sub(est_free_remaining)
+                        .min(legacy_paid_in);
+                    let remaining_paid_cap = legacy_paid_in.saturating_sub(paid_bal);
+                    let real_plan = plan_paid.min(remaining_paid_cap);
+                    (paid_bal, airdrop_bal, real_plan)
+                }
+            }
+        };
 
     let plan_refund_paid = if plan_active {
         prorated_refund(plan_paid_real, plan_period_secs, plan_remaining_secs)
@@ -263,14 +359,19 @@ fn compute_merge_credit_breakdown(
     } else {
         0
     };
-    let free_balance_forfeited = balance.saturating_sub(paid_balance_transfer);
+    let free_balance_forfeited = balance
+        .saturating_sub(paid_balance_transfer)
+        .saturating_sub(airdrop_balance_transfer);
     let plan_free_forfeited = plan_refund_total.saturating_sub(plan_refund_paid);
-    let total_transferable = paid_balance_transfer.saturating_add(plan_refund_paid);
+    let total_transferable = paid_balance_transfer
+        .saturating_add(airdrop_balance_transfer)
+        .saturating_add(plan_refund_paid);
     let total_free_forfeited = free_balance_forfeited.saturating_add(plan_free_forfeited);
 
     MergeCreditBreakdown {
         balance,
         paid_balance_transfer,
+        airdrop_balance_transfer,
         free_balance_forfeited,
         plan_refund_total,
         plan_refund_paid,
@@ -278,6 +379,257 @@ fn compute_merge_credit_breakdown(
         total_transferable,
         total_free_forfeited,
     }
+}
+
+/// Pure helper normalizing an admin actor string for DO `admin_events` audit logs.
+fn normalize_admin_actor(actor: Option<&str>) -> String {
+    actor
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("admin")
+        .chars()
+        .take(128)
+        .collect()
+}
+
+/// Pure helper returning `Some(actor)` only when an explicit non-empty admin actor is supplied.
+fn explicit_admin_actor(actor: Option<&str>) -> Option<String> {
+    actor
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| s.chars().take(128).collect())
+}
+
+/// Pure snapshot input for assembling `AdminInspectResp` without side effects (host-testable).
+#[derive(Debug, Default)]
+struct AdminInspectSnapshot {
+    initialized: bool,
+    address: String,
+    balance: i64,
+    tracked_free_balance: Option<i64>,
+    airdrop_balance: i64,
+    merged_paid_in: i64,
+    plan_id: Option<String>,
+    period_end: u64,
+    plan_paid: Option<i64>,
+    plan_paid_real: Option<i64>,
+    win_start: Option<u64>,
+    win_views: i64,
+    win_search: i64,
+    banned: bool,
+    total_views: i64,
+    allow_paid_media: bool,
+    suspended: bool,
+    merged_into: Option<String>,
+    daily_free_used: HashMap<String, i64>,
+    holds: AdminInspectHolds,
+    dedupe_today: usize,
+    dedupe_yesterday: usize,
+    preview_unique_used: u32,
+    preview_total_hits: u32,
+    active_session_count: usize,
+    sessions: Vec<AdminInspectSession>,
+    safety_state: AdminInspectSafetyState,
+    admin_events: Vec<AdminInspectEvent>,
+}
+
+/// Pure, non-mutating assembly of `AdminInspectResp` from a read-only storage snapshot.
+fn build_admin_inspect_resp(
+    snap: AdminInspectSnapshot,
+    policy: &Policy,
+    now: u64,
+) -> AdminInspectResp {
+    let active = snap.plan_id.is_some() && snap.period_end > now;
+    let plan_cfg = snap.plan_id.as_deref().and_then(|id| policy.plan(id));
+    let window_open = active && !should_roll(snap.win_start, now);
+    let (win_views_used, win_searches_used, effective_win_start) = if window_open {
+        (snap.win_views, snap.win_search, snap.win_start.unwrap_or(0))
+    } else {
+        (0, 0, 0)
+    };
+    let views_rem = views_remaining(plan_cfg.as_ref(), active, win_views_used);
+    let searches_rem = searches_remaining(plan_cfg.as_ref(), active, win_searches_used);
+    let win_reset = window_reset(active, snap.win_start, now);
+    let daily_free_reset = next_utc_day_reset(now);
+
+    let (paid_balance, airdrop_balance, free_balance) = compute_balance_split(
+        snap.balance,
+        snap.tracked_free_balance.unwrap_or(0),
+        snap.airdrop_balance,
+    );
+
+    let (plan_paid, plan_paid_real, prorated_refund_total, prorated_refund_paid) =
+        if active && let Some(plan_const) = snap.plan_id.as_deref().and_then(config::plan) {
+            let paid = snap.plan_paid.unwrap_or(plan_const.price_points).max(0);
+            let paid_real = snap.plan_paid_real.unwrap_or(paid).clamp(0, paid);
+            let rem = snap.period_end.saturating_sub(now);
+            let refund_total = prorated_refund(paid, plan_const.period_secs, rem);
+            let refund_paid =
+                prorated_refund(paid_real, plan_const.period_secs, rem).min(refund_total);
+            (paid, paid_real, refund_total, refund_paid)
+        } else {
+            (0, 0, 0, 0)
+        };
+
+    let daily_free = ChargeKind::ALL
+        .into_iter()
+        .map(|kind| {
+            let item = policy.item(kind);
+            let key = kind.name().to_string();
+            let used = snap.daily_free_used.get(&key).copied().unwrap_or(0).max(0);
+            AdminInspectDailyFreeItem {
+                kind: key,
+                label: kind.label().to_string(),
+                used,
+                limit: item.daily_free,
+                price: item.price,
+            }
+        })
+        .collect();
+
+    let preview_window = (now as i64) / PREVIEW_BUDGET_WINDOW_SECS;
+    let preview_retry =
+        ((preview_window + 1) * PREVIEW_BUDGET_WINDOW_SECS - (now as i64)).max(1) as u64;
+
+    let status = StatusResp {
+        address: snap.address,
+        balance: snap.balance.max(0),
+        plan: snap.plan_id.filter(|_| active),
+        period_end: if active { snap.period_end } else { 0 },
+        views_remaining: views_rem,
+        searches_remaining: searches_rem,
+        window_reset: win_reset,
+        banned: snap.banned,
+        total_views: snap.total_views.max(0),
+        allow_paid_media: snap.allow_paid_media,
+        daily_free_used: snap.daily_free_used,
+        daily_free_reset,
+        self_attested_18: snap.safety_state.self_attested_18,
+        suspended: snap.suspended,
+        merged_into: snap.merged_into,
+    };
+
+    AdminInspectResp {
+        status,
+        window: AdminInspectWindow {
+            views_per_window: if active {
+                plan_cfg.as_ref().and_then(|p| p.views_per_window)
+            } else {
+                None
+            },
+            searches_per_window: if active {
+                plan_cfg.as_ref().map(|p| p.searches_per_window)
+            } else {
+                None
+            },
+            win_start: effective_win_start,
+            win_views_used,
+            win_searches_used,
+        },
+        credits: AdminInspectBalanceSplit {
+            balance: snap.balance.max(0),
+            paid_balance,
+            airdrop_balance,
+            free_balance,
+            merged_paid_in: snap.merged_paid_in.max(0),
+            plan_paid,
+            plan_paid_real,
+            prorated_refund_total,
+            prorated_refund_paid,
+            initialized: snap.initialized,
+        },
+        daily_free,
+        daily_free_reset,
+        holds: snap.holds,
+        dedupe: AdminInspectDedupe {
+            today_count: snap.dedupe_today,
+            yesterday_count: snap.dedupe_yesterday,
+            total_24h: snap.dedupe_today.saturating_add(snap.dedupe_yesterday),
+        },
+        preview_budget: AdminInspectPreviewBudget {
+            unique_used: snap.preview_unique_used,
+            max_unique: PREVIEW_BUDGET_MAX_PER_WINDOW,
+            total_hits: snap.preview_total_hits,
+            max_total_hits: PREVIEW_BUDGET_MAX_PER_WINDOW.saturating_mul(2),
+            retry_after_secs: preview_retry,
+        },
+        active_session_count: snap.active_session_count,
+        revoked_all_before: snap.safety_state.revoked_all_before,
+        sessions: snap.sessions,
+        safety_state: snap.safety_state,
+        admin_events: snap.admin_events,
+    }
+}
+
+/// Maximum number of per-user `admin_events` audit rows retained in DO SQLite.
+const MAX_ADMIN_EVENTS: i64 = 200;
+
+/// Build deterministic JSON detail payloads for DO `admin_events` audit entries.
+fn admin_event_detail_credit(
+    points: i64,
+    credit_type: CreditType,
+    new_balance: i64,
+    new_airdrop_balance: i64,
+    reason: &str,
+    actor: &str,
+) -> serde_json::Value {
+    serde_json::json!({
+        "points": points,
+        "credit_type": credit_type.as_str(),
+        "new_balance": new_balance,
+        "new_airdrop_balance": new_airdrop_balance,
+        "reason": reason,
+        "actor": actor,
+    })
+}
+
+fn admin_event_detail_plan(
+    plan: Option<&str>,
+    days: u32,
+    period_end: u64,
+    refund: i64,
+    actor: &str,
+) -> serde_json::Value {
+    serde_json::json!({
+        "plan": plan,
+        "days": days,
+        "period_end": period_end,
+        "refund": refund,
+        "actor": actor,
+    })
+}
+
+fn admin_event_detail_ban(banned: bool, actor: &str) -> serde_json::Value {
+    serde_json::json!({
+        "banned": banned,
+        "actor": actor,
+    })
+}
+
+fn admin_event_detail_session_revoke(sid: &str, actor: &str) -> serde_json::Value {
+    serde_json::json!({
+        "sid": sid,
+        "actor": actor,
+    })
+}
+
+fn admin_event_detail_session_revoke_all(
+    revoked: u64,
+    invalidate_legacy: bool,
+    actor: &str,
+) -> serde_json::Value {
+    serde_json::json!({
+        "revoked": revoked,
+        "invalidate_legacy": invalidate_legacy,
+        "actor": actor,
+    })
+}
+
+fn admin_event_detail_billing_prefs(allow_paid_media: bool, actor: &str) -> serde_json::Value {
+    serde_json::json!({
+        "allow_paid_media": allow_paid_media,
+        "actor": actor,
+    })
 }
 
 /// Pure refund math for a released `Window`-sourced hold.
@@ -679,6 +1031,7 @@ pub struct UserAccount {
     refunding_holds: std::cell::RefCell<HashSet<String>>,
     sessions_schema_ready: std::cell::Cell<bool>,
     sessions_last_purge: std::cell::Cell<i64>,
+    admin_events_schema_ready: std::cell::Cell<bool>,
     settings_cache: SettingsCache,
 }
 
@@ -694,6 +1047,7 @@ impl DurableObject for UserAccount {
             refunding_holds: std::cell::RefCell::new(HashSet::new()),
             sessions_schema_ready: std::cell::Cell::new(false),
             sessions_last_purge: std::cell::Cell::new(0),
+            admin_events_schema_ready: std::cell::Cell::new(false),
             settings_cache: SettingsCache::new(SETTINGS_CACHE_TTL_MS),
         }
     }
@@ -839,6 +1193,10 @@ impl DurableObject for UserAccount {
             (Method::Get, "/status") => {
                 let policy = self.load_policy_cached().await?;
                 json(&self.status_resp(&policy).await?, 200)
+            }
+            (Method::Get, "/admin-inspect") => {
+                let policy = self.load_policy_cached().await?;
+                json(&self.admin_inspect(&policy).await?, 200)
             }
             (Method::Post, "/init") => {
                 let body = req.json().await?;
@@ -1738,12 +2096,39 @@ impl UserAccount {
         let current: Option<String> = storage.get("plan").await?;
         let previous_end = self.get_or("period_end", 0).await?;
         let refund = self.refund(current.as_deref(), previous_end, now).await?;
+        let refund_paid = self
+            .refund_paid_only(current.as_deref(), previous_end, now)
+            .await?;
         let balance: i64 = self.get_or("balance", 0).await?;
-        self.write_plan(
-            serde_json::json!({"plan":id,"plan_paid":0,"plan_paid_real":0,"balance":balance.saturating_add(refund),(marker):true}),
-            end, now,
-        )
-        .await?;
+        let new_balance = balance.saturating_add(refund);
+        let mut fields = serde_json::json!({
+            "plan": id,
+            "plan_paid": 0,
+            "plan_paid_real": 0,
+            "balance": new_balance,
+            (marker): true,
+        });
+        if let Some(fb) = storage.get::<i64>("free_balance").await? {
+            let refund_free = refund.saturating_sub(refund_paid).max(0);
+            let next_fb = fb.saturating_add(refund_free).min(new_balance);
+            fields["free_balance"] = next_fb.into();
+            if let Some(ab) = storage.get::<i64>("airdrop_balance").await? {
+                fields["airdrop_balance"] = ab
+                    .clamp(0, new_balance.saturating_sub(next_fb))
+                    .into();
+            }
+        }
+        self.write_plan(fields, end, now).await?;
+        let actor = normalize_admin_actor(req.actor.as_deref());
+        let granted_days = if id.is_empty() { 0 } else { req.days };
+        let detail = admin_event_detail_plan(
+            (!id.is_empty()).then_some(id),
+            granted_days,
+            end,
+            refund,
+            &actor,
+        );
+        self.record_admin_event("admin_plan", &actor, &detail, now as i64);
         json(&self.status_resp(policy).await?, 200)
     }
 
@@ -1804,12 +2189,405 @@ impl UserAccount {
             .storage()
             .put("allow_paid_media", req.allow_paid_media)
             .await?;
+        if let Some(actor) = explicit_admin_actor(req.actor.as_deref()) {
+            let detail = admin_event_detail_billing_prefs(req.allow_paid_media, &actor);
+            self.record_admin_event("billing_prefs", &actor, &detail, now_secs() as i64);
+        }
         json(
             &BillingPrefsResp {
                 allow_paid_media: req.allow_paid_media,
             },
             200,
         )
+    }
+
+    /// Create `admin_events` table on demand during admin mutations ONLY (never on read paths).
+    fn ensure_admin_events_table(&self) -> Result<worker::SqlStorage> {
+        let db = self.state.storage().sql();
+        if !self.admin_events_schema_ready.get() {
+            db.exec(
+                "CREATE TABLE IF NOT EXISTS admin_events (\
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,\
+                    action TEXT NOT NULL,\
+                    actor TEXT NOT NULL,\
+                    detail_json TEXT NOT NULL,\
+                    created_at INTEGER NOT NULL\
+                )",
+                None,
+            )?;
+            db.exec(
+                "CREATE INDEX IF NOT EXISTS idx_admin_events_created ON admin_events(created_at DESC, id DESC)",
+                None,
+            )?;
+            self.admin_events_schema_ready.set(true);
+        }
+        Ok(db)
+    }
+
+    /// Append a per-user admin audit row and prune retention to the latest 200 entries.
+    fn record_admin_event(
+        &self,
+        action: &str,
+        actor: &str,
+        detail: &serde_json::Value,
+        now: i64,
+    ) {
+        let Ok(db) = self.ensure_admin_events_table() else {
+            worker::console_error!("admin_events table init failed for action={action}");
+            return;
+        };
+        let detail_json = serde_json::to_string(detail).unwrap_or_else(|_| "{}".to_string());
+        if let Err(e) = db.exec(
+            "INSERT INTO admin_events (action, actor, detail_json, created_at) VALUES (?1, ?2, ?3, ?4)",
+            vec![
+                action.into(),
+                actor.into(),
+                detail_json.into(),
+                now.into(),
+            ],
+        ) {
+            worker::console_error!("admin_events insert failed for action={action}: {e:?}");
+            return;
+        }
+        let _ = db.exec(
+            "DELETE FROM admin_events \
+             WHERE id NOT IN (SELECT id FROM admin_events ORDER BY id DESC LIMIT ?1)",
+            vec![MAX_ADMIN_EVENTS.into()],
+        );
+    }
+
+    /// Strictly read-only `charge_holds` inspection (never creates tables or reclaims holds).
+    fn read_holds_readonly(&self) -> AdminInspectHolds {
+        #[derive(serde::Deserialize)]
+        struct SummaryRow {
+            cnt: i64,
+            reserved_points: i64,
+        }
+        #[derive(serde::Deserialize)]
+        struct HoldRow {
+            hold_id: String,
+            kind: String,
+            source: String,
+            cost: i64,
+            path: String,
+            created_at: i64,
+        }
+        let db = self.state.storage().sql();
+        let Ok(cursor) = db.exec(
+            "SELECT COUNT(*) AS cnt, \
+                    COALESCE(SUM(CASE WHEN source = 'balance' THEN cost ELSE 0 END), 0) AS reserved_points \
+             FROM charge_holds WHERE is_guest = 0",
+            None,
+        ) else {
+            return AdminInspectHolds::default();
+        };
+        let Ok(summary_rows) = cursor.to_array::<SummaryRow>() else {
+            return AdminInspectHolds::default();
+        };
+        let (active_count, reserved_points) = summary_rows
+            .first()
+            .map_or((0, 0), |r| (r.cnt.max(0) as usize, r.reserved_points.max(0)));
+        if active_count == 0 {
+            return AdminInspectHolds::default();
+        }
+        let items = db
+            .exec(
+                "SELECT hold_id, kind, source, cost, path, created_at \
+                 FROM charge_holds WHERE is_guest = 0 ORDER BY created_at DESC LIMIT 10",
+                None,
+            )
+            .and_then(|c| c.to_array::<HoldRow>())
+            .unwrap_or_default()
+            .into_iter()
+            .map(|r| AdminInspectHoldSummary {
+                hold_id: r.hold_id,
+                kind: r.kind,
+                source: r.source,
+                cost: r.cost,
+                path: r.path,
+                created_at: r.created_at,
+            })
+            .collect();
+        AdminInspectHolds {
+            active_count,
+            reserved_points,
+            items,
+        }
+    }
+
+    /// Strictly read-only 5-minute `preview_budget` inspection (never creates tables).
+    fn read_preview_budget_readonly(&self, now: u64) -> (u32, u32) {
+        #[derive(serde::Deserialize)]
+        struct Row {
+            unique_used: i64,
+            total_hits: i64,
+        }
+        let db = self.state.storage().sql();
+        let window_start = (now as i64) / PREVIEW_BUDGET_WINDOW_SECS;
+        let rows = db
+            .exec(
+                "SELECT COUNT(*) AS unique_used, COALESCE(SUM(hits), 0) AS total_hits \
+                 FROM preview_budget WHERE window_start = ?1",
+                vec![window_start.into()],
+            )
+            .and_then(|c| c.to_array::<Row>())
+            .or_else(|_| {
+                db.exec(
+                    "SELECT COUNT(*) AS unique_used, COUNT(*) AS total_hits \
+                     FROM preview_budget WHERE window_start = ?1",
+                    vec![window_start.into()],
+                )
+                .and_then(|c| c.to_array::<Row>())
+            });
+        match rows {
+            Ok(list) => list.first().map_or((0, 0), |r| {
+                (r.unique_used.max(0) as u32, r.total_hits.max(0) as u32)
+            }),
+            Err(_) => (0, 0),
+        }
+    }
+
+    /// Strictly read-only `sessions` inspection (up to 25 recent rows + active count).
+    fn read_sessions_readonly(&self, now: u64) -> (usize, Vec<AdminInspectSession>) {
+        #[derive(serde::Deserialize)]
+        struct CountRow {
+            n: i64,
+        }
+        #[derive(serde::Deserialize)]
+        struct SRow {
+            sid: String,
+            auth_method: String,
+            identity_key: String,
+            assurance_level: String,
+            strict_age_ok: i64,
+            created_at: i64,
+            expires_at: i64,
+            revoked_at: Option<i64>,
+        }
+        let db = self.state.storage().sql();
+        let Ok(cnt_cursor) = db.exec(
+            "SELECT COUNT(*) AS n FROM sessions WHERE revoked_at IS NULL AND expires_at > ?1",
+            vec![(now as i64).into()],
+        ) else {
+            return (0, Vec::new());
+        };
+        let active_count = cnt_cursor
+            .to_array::<CountRow>()
+            .ok()
+            .and_then(|rows| rows.first().map(|r| r.n.max(0) as usize))
+            .unwrap_or(0);
+        let sessions = db
+            .exec(
+                "SELECT sid, auth_method, identity_key, assurance_level, strict_age_ok, \
+                        created_at, expires_at, revoked_at \
+                 FROM sessions ORDER BY created_at DESC LIMIT 25",
+                None,
+            )
+            .and_then(|c| c.to_array::<SRow>())
+            .unwrap_or_default()
+            .into_iter()
+            .map(|r| {
+                let expires_at = r.expires_at.max(0) as u64;
+                let revoked_at = r.revoked_at.map(|v| v.max(0) as u64);
+                let active = revoked_at.is_none() && expires_at > now;
+                AdminInspectSession {
+                    sid: r.sid,
+                    auth_method: r.auth_method,
+                    identity_key: r.identity_key,
+                    assurance_level: r.assurance_level,
+                    strict_age_ok: r.strict_age_ok != 0,
+                    created_at: r.created_at.max(0) as u64,
+                    expires_at,
+                    revoked_at,
+                    active,
+                }
+            })
+            .collect();
+        (active_count, sessions)
+    }
+
+    /// Strictly read-only `user_safety_state` inspection (never creates tables or persists migrations).
+    fn read_safety_state_readonly(&self) -> AdminInspectSafetyState {
+        #[derive(serde::Deserialize)]
+        struct RowV3 {
+            enabled_switchers_json: String,
+            safe_mode: i64,
+            pref_version: i64,
+            terms_version: Option<i64>,
+            terms_digest: Option<String>,
+            terms_accepted_at: Option<i64>,
+            self_attested_18: i64,
+            revoked_all_before: i64,
+        }
+        #[derive(serde::Deserialize)]
+        struct RowLegacy {
+            enabled_switchers_json: String,
+            safe_mode: i64,
+            terms_version: Option<i64>,
+            terms_digest: Option<String>,
+            terms_accepted_at: Option<i64>,
+            self_attested_18: i64,
+            revoked_all_before: i64,
+        }
+        let db = self.state.storage().sql();
+        let parsed = db
+            .exec(
+                "SELECT enabled_switchers_json, safe_mode, pref_version, terms_version, \
+                        terms_digest, terms_accepted_at, self_attested_18, revoked_all_before \
+                 FROM user_safety_state WHERE id = 1",
+                None,
+            )
+            .and_then(|c| c.to_array::<RowV3>())
+            .ok()
+            .and_then(|rows| rows.into_iter().next())
+            .map(|r| {
+                (
+                    RawStoredSafetyRow {
+                        enabled_switchers: parse_stored_policy_refs(&r.enabled_switchers_json),
+                        legacy_safe_mode: r.safe_mode != 0,
+                        pref_version: r.pref_version.max(1) as u64,
+                        terms_version: r.terms_version.and_then(|v| u32::try_from(v).ok()),
+                        terms_digest: r.terms_digest,
+                        self_attested_18: r.self_attested_18 != 0,
+                        revoked_all_before: r.revoked_all_before.max(0) as u64,
+                    },
+                    r.terms_accepted_at.map(|v| v.max(0) as u64),
+                )
+            })
+            .or_else(|| {
+                db.exec(
+                    "SELECT enabled_switchers_json, safe_mode, terms_version, terms_digest, \
+                            terms_accepted_at, self_attested_18, revoked_all_before \
+                     FROM user_safety_state WHERE id = 1",
+                    None,
+                )
+                .and_then(|c| c.to_array::<RowLegacy>())
+                .ok()
+                .and_then(|rows| rows.into_iter().next())
+                .map(|r| {
+                    (
+                        RawStoredSafetyRow {
+                            enabled_switchers: parse_stored_policy_refs(&r.enabled_switchers_json),
+                            legacy_safe_mode: r.safe_mode != 0,
+                            pref_version: 1,
+                            terms_version: r.terms_version.and_then(|v| u32::try_from(v).ok()),
+                            terms_digest: r.terms_digest,
+                            self_attested_18: r.self_attested_18 != 0,
+                            revoked_all_before: r.revoked_all_before.max(0) as u64,
+                        },
+                        r.terms_accepted_at.map(|v| v.max(0) as u64),
+                    )
+                })
+            });
+
+        let Some((raw, terms_accepted_at)) = parsed else {
+            return AdminInspectSafetyState {
+                pref_version: 1,
+                ..AdminInspectSafetyState::default()
+            };
+        };
+        let (effective, _) = migrate_legacy_safe_mode_on_load(raw);
+        AdminInspectSafetyState {
+            enabled_switchers: effective.enabled_switchers,
+            pref_version: effective.pref_version,
+            terms_version: effective.terms_version,
+            terms_digest: effective.terms_digest,
+            terms_accepted_at,
+            self_attested_18: effective.self_attested_18,
+            revoked_all_before: effective.revoked_all_before,
+        }
+    }
+
+    /// Strictly read-only `admin_events` inspection (latest 30 rows, never creates tables).
+    fn read_admin_events_readonly(&self) -> Vec<AdminInspectEvent> {
+        let db = self.state.storage().sql();
+        let Ok(cursor) = db.exec(
+            "SELECT id, action, actor, detail_json, created_at \
+             FROM admin_events ORDER BY id DESC LIMIT 30",
+            None,
+        ) else {
+            return Vec::new();
+        };
+        cursor.to_array::<AdminInspectEvent>().unwrap_or_default()
+    }
+
+    /// Strictly non-mutating deep inspection route (`GET /admin-inspect`).
+    /// NEVER calls `ensure_init`, NEVER reclaims holds, NEVER rolls windows, and NEVER
+    /// creates or mutates any KV entry or SQLite table on cold/uninitialized accounts.
+    async fn admin_inspect(&self, policy: &Policy) -> Result<AdminInspectResp> {
+        let storage = self.state.storage();
+        let now = now_secs();
+        let day = now / 86_400;
+
+        let initialized = storage.get::<bool>("init").await?.is_some();
+        let address = self.get_or("address", String::new()).await?;
+        let balance: i64 = self.get_or("balance", 0).await?;
+        let tracked_free_balance: Option<i64> = storage.get("free_balance").await?;
+        let airdrop_balance: i64 = self.get_or("airdrop_balance", 0).await?;
+        let merged_paid_in: i64 = self.get_or("merged_paid_in", 0).await?;
+        let plan_id: Option<String> = storage.get("plan").await?;
+        let period_end: u64 = self.get_or("period_end", 0).await?;
+        let plan_paid: Option<i64> = storage.get("plan_paid").await?;
+        let plan_paid_real: Option<i64> = storage.get("plan_paid_real").await?;
+        let win_start: Option<u64> = storage.get("win_start").await?;
+        let win_views: i64 = self.get_or("win_views", 0).await?;
+        let win_search: i64 = self.get_or("win_search", 0).await?;
+        let banned: bool = self.get_or("banned", false).await?;
+        let total_views: i64 = self.get_or("total_views", 0).await?;
+        let allow_paid_media: bool = self.get_or("allow_paid_media", false).await?;
+        let suspended: bool = self.get_or("suspended", false).await?;
+        let merged_into: Option<String> = storage.get("merged_into").await?;
+
+        let dedupe_today = storage
+            .get::<HashMap<String, u64>>(&format!("seen:{day}"))
+            .await?
+            .map_or(0, |m| m.len());
+        let dedupe_yesterday = storage
+            .get::<HashMap<String, u64>>(&format!("seen:{}", day.saturating_sub(1)))
+            .await?
+            .map_or(0, |m| m.len());
+
+        let daily_free_used = self.daily_free_usage(day);
+        let holds = self.read_holds_readonly();
+        let (preview_unique_used, preview_total_hits) = self.read_preview_budget_readonly(now);
+        let (active_session_count, sessions) = self.read_sessions_readonly(now);
+        let safety_state = self.read_safety_state_readonly();
+        let admin_events = self.read_admin_events_readonly();
+
+        Ok(build_admin_inspect_resp(
+            AdminInspectSnapshot {
+                initialized,
+                address,
+                balance,
+                tracked_free_balance,
+                airdrop_balance,
+                merged_paid_in,
+                plan_id,
+                period_end,
+                plan_paid,
+                plan_paid_real,
+                win_start,
+                win_views,
+                win_search,
+                banned,
+                total_views,
+                allow_paid_media,
+                suspended,
+                merged_into,
+                daily_free_used,
+                holds,
+                dedupe_today,
+                dedupe_yesterday,
+                preview_unique_used,
+                preview_total_hits,
+                active_session_count,
+                sessions,
+                safety_state,
+                admin_events,
+            },
+            policy,
+            now,
+        ))
     }
 
     async fn status_resp(&self, policy: &Policy) -> Result<StatusResp> {
@@ -2001,6 +2779,7 @@ impl UserAccount {
             return Response::ok("");
         }
         let mut next_free_balance: Option<i64> = None;
+        let mut next_airdrop_balance: Option<i64> = None;
         match source {
             ChargeSource::FreeUnlimited => {} // pro media view: deduct nothing
             ChargeSource::Window => {
@@ -2013,10 +2792,22 @@ impl UserAccount {
                 window_dirty = true;
             }
             ChargeSource::Balance => {
-                if let Some(fb) = storage.get::<i64>("free_balance").await? {
-                    let (nb, nf) = spend_free_first(balance, fb, cost);
+                let tracked_fb = storage.get::<i64>("free_balance").await?;
+                let tracked_ab = storage.get::<i64>("airdrop_balance").await?;
+                if tracked_fb.is_some() || tracked_ab.is_some() {
+                    let (nb, nf, na) = spend_free_first(
+                        balance,
+                        tracked_fb.unwrap_or(0),
+                        tracked_ab.unwrap_or(0),
+                        cost,
+                    );
                     balance = nb;
-                    next_free_balance = Some(nf);
+                    if tracked_fb.is_some() {
+                        next_free_balance = Some(nf);
+                    }
+                    if tracked_ab.is_some() {
+                        next_airdrop_balance = Some(na);
+                    }
                 } else {
                     balance -= cost;
                 }
@@ -2033,6 +2824,9 @@ impl UserAccount {
         let mut fields = serde_json::json!({(today_key): today_map, "balance":balance, "total_views":total_views});
         if let Some(nf) = next_free_balance {
             fields["free_balance"] = nf.into();
+        }
+        if let Some(na) = next_airdrop_balance {
+            fields["airdrop_balance"] = na.into();
         }
         if window_dirty {
             fields["win_start"] = win_start.expect("active window has a start").into();
@@ -2332,13 +3126,30 @@ impl UserAccount {
             (day_key): day_map,
             "total_views": total_views,
         });
-        if hold.source == "balance"
-            && hold.cost > 0
-            && let Some(fb) = storage.get::<i64>("free_balance").await?
-        {
-            let cur_bal: i64 = self.get_or("balance", 0).await?;
-            let next_fb = fb.saturating_sub(hold.cost).clamp(0, cur_bal.max(0));
-            fields["free_balance"] = next_fb.into();
+        if hold.source == "balance" && hold.cost > 0 {
+            let tracked_fb = storage.get::<i64>("free_balance").await?;
+            let tracked_ab = storage.get::<i64>("airdrop_balance").await?;
+            if tracked_fb.is_some() || tracked_ab.is_some() {
+                let cur_bal: i64 = self.get_or("balance", 0).await?.max(0);
+                // `reserve` already deducted `hold.cost` from `balance`; reconstruct pre-hold
+                // balance so PAYG spend order `free_balance -> airdrop_balance -> paid_balance`
+                // matches `charge()` identically.
+                let pre_bal = cur_bal.saturating_add(hold.cost);
+                let (_, next_fb, next_ab) = spend_free_first(
+                    pre_bal,
+                    tracked_fb.unwrap_or(0),
+                    tracked_ab.unwrap_or(0),
+                    hold.cost,
+                );
+                let clamped_fb = next_fb.min(cur_bal);
+                let clamped_ab = next_ab.min(cur_bal.saturating_sub(clamped_fb));
+                if tracked_fb.is_some() {
+                    fields["free_balance"] = clamped_fb.into();
+                }
+                if tracked_ab.is_some() {
+                    fields["airdrop_balance"] = clamped_ab.into();
+                }
+            }
         }
         self.write_fields(fields).await?;
         let _ = self.reclaim_expired_holds(now as i64, false).await;
@@ -2395,12 +3206,41 @@ impl UserAccount {
                 200,
             );
         }
-        let balance = balance.saturating_add(req.points).max(0);
-        self.write_fields(serde_json::json!({"balance":balance, (marker):true}))
-            .await?;
+        let tracked_fb = storage.get::<i64>("free_balance").await?;
+        let tracked_ab = storage.get::<i64>("airdrop_balance").await?;
+        let (new_balance, new_free, new_airdrop) = apply_credit_adjustment(
+            balance,
+            tracked_fb.unwrap_or(0),
+            tracked_ab.unwrap_or(0),
+            req.points,
+            req.credit_type,
+        );
+        let mut fields = serde_json::json!({
+            "balance": new_balance,
+            (marker): true,
+        });
+        if tracked_fb.is_some() {
+            fields["free_balance"] = new_free.into();
+        }
+        if tracked_ab.is_some() || req.credit_type == CreditType::Airdrop || new_airdrop > 0 {
+            fields["airdrop_balance"] = new_airdrop.into();
+        }
+        self.write_fields(fields).await?;
+        if req.key.starts_with("admin:") {
+            let actor = normalize_admin_actor(req.actor.as_deref());
+            let detail = admin_event_detail_credit(
+                req.points,
+                req.credit_type,
+                new_balance,
+                new_airdrop,
+                &req.reason,
+                &actor,
+            );
+            self.record_admin_event("credit", &actor, &detail, now_secs() as i64);
+        }
         json(
             &BalanceResp {
-                balance,
+                balance: new_balance,
                 applied: true,
             },
             200,
@@ -2450,14 +3290,26 @@ impl UserAccount {
             return Response::error("insufficient balance", 402);
         }
         let tracked_free: Option<i64> = storage.get("free_balance").await?;
-        let (new_balance, next_free, new_plan_paid_real) = match tracked_free {
-            Some(fb) => {
-                let (nb, nf, pr) =
-                    subscribe_split_funding(balance, fb, refund, refund_paid, target.price_points);
-                (nb, Some(nf), Some(pr))
-            }
-            None => (balance.saturating_sub(net_cost).max(0), None, None),
-        };
+        let tracked_airdrop: Option<i64> = storage.get("airdrop_balance").await?;
+        let (new_balance, next_free, next_airdrop, new_plan_paid_real) =
+            if tracked_free.is_some() || tracked_airdrop.is_some() {
+                let (nb, nf, na, pr) = subscribe_split_funding(
+                    balance,
+                    tracked_free.unwrap_or(0),
+                    tracked_airdrop.unwrap_or(0),
+                    refund,
+                    refund_paid,
+                    target.price_points,
+                );
+                (
+                    nb,
+                    tracked_free.map(|_| nf),
+                    tracked_airdrop.map(|_| na),
+                    Some(pr),
+                )
+            } else {
+                (balance.saturating_sub(net_cost).max(0), None, None, None)
+            };
         // Always a fresh full period from now — never stacks past one period.
         let new_end = now + target.period_secs;
 
@@ -2468,6 +3320,9 @@ impl UserAccount {
         });
         if let Some(nf) = next_free {
             fields["free_balance"] = nf.into();
+        }
+        if let Some(na) = next_airdrop {
+            fields["airdrop_balance"] = na.into();
         }
         if let Some(pr) = new_plan_paid_real {
             fields["plan_paid_real"] = pr.into();
@@ -2501,9 +3356,17 @@ impl UserAccount {
             "plan_paid": 0,
             "plan_paid_real": 0,
         });
-        if let Some(fb) = storage.get::<i64>("free_balance").await? {
+        let tracked_fb = storage.get::<i64>("free_balance").await?;
+        let next_fb = if let Some(fb) = tracked_fb {
             let refund_free = refund.saturating_sub(refund_paid).max(0);
-            fields["free_balance"] = fb.saturating_add(refund_free).min(new_balance).into();
+            let nf = fb.saturating_add(refund_free).min(new_balance);
+            fields["free_balance"] = nf.into();
+            nf
+        } else {
+            0
+        };
+        if let Some(ab) = storage.get::<i64>("airdrop_balance").await? {
+            fields["airdrop_balance"] = ab.clamp(0, new_balance.saturating_sub(next_fb)).into();
         }
         self.write_plan(fields, 0, now).await?;
         json(&self.status_resp(policy).await?, 200)
@@ -2519,6 +3382,7 @@ impl UserAccount {
         let initialized = storage.get::<bool>("init").await?.is_some();
         let balance: i64 = self.get_or("balance", 0).await?;
         let tracked_free: Option<i64> = storage.get("free_balance").await?;
+        let airdrop_balance: i64 = self.get_or("airdrop_balance", 0).await?;
         let merged_paid_in: i64 = self.get_or("merged_paid_in", 0).await?;
         let plan_id: Option<String> = storage.get("plan").await?;
         let period_end: u64 = self.get_or("period_end", 0).await?;
@@ -2545,6 +3409,7 @@ impl UserAccount {
             initialized,
             balance,
             tracked_free,
+            airdrop_balance,
             policy.signup_points,
             legacy_paid_total,
             plan_active,
@@ -2619,6 +3484,7 @@ impl UserAccount {
         self.write_fields(serde_json::json!({
             "balance": 0,
             "free_balance": 0,
+            "airdrop_balance": 0,
             "period_end": 0,
             "plan_paid": 0,
             "plan_paid_real": 0,
@@ -2630,14 +3496,11 @@ impl UserAccount {
         let _ = storage.delete("plan").await;
         let _ = storage.delete_alarm().await;
         // Immediately revoke ALL active revocable sessions AND legacy cutover cookies.
-        let _ = self.revoke_all_sessions_internal(&SessionRevokeAllReq {
-            invalidate_legacy: true,
-            ..SessionRevokeAllReq::default()
-        })?;
+        let _ = self.revoke_all_sessions_internal(&SessionRevokeAllReq::default())?;
         json(&resp, 200)
     }
 
-    /// Idempotently credit paid points + total views from a drained account into the preserved account.
+    /// Idempotently credit paid + airdrop points + total views from a drained account into the preserved account.
     async fn merge_receive(&self, req: MergeReceiveDoReq, policy: &Policy) -> Result<Response> {
         if self.get_or("banned", false).await? || self.get_or("suspended", false).await? {
             return Response::error("preserved account is banned or suspended", 403);
@@ -2657,18 +3520,30 @@ impl UserAccount {
                 200,
             );
         }
-        let add_points = req.paid_points.max(0);
+        let add_paid = req.paid_points.max(0);
+        let add_airdrop = req.airdrop_points.max(0);
+        let add_total = add_paid.saturating_add(add_airdrop);
         let add_views = req.total_views.max(0);
-        let next_balance = balance.saturating_add(add_points);
+        let next_balance = balance.saturating_add(add_total);
         let next_views = total_views.saturating_add(add_views);
         let merged_paid_in: i64 = self.get_or("merged_paid_in", 0).await?;
-        self.write_fields(serde_json::json!({
+        let tracked_ab = storage.get::<i64>("airdrop_balance").await?;
+        let tracked_fb = storage.get::<i64>("free_balance").await?.unwrap_or(0).clamp(0, next_balance);
+        let mut fields = serde_json::json!({
             "balance": next_balance,
             "total_views": next_views,
-            "merged_paid_in": merged_paid_in.saturating_add(add_points),
+            "merged_paid_in": merged_paid_in.saturating_add(add_paid),
             (marker): true,
-        }))
-        .await?;
+        });
+        if tracked_ab.is_some() || add_airdrop > 0 {
+            let next_airdrop = tracked_ab
+                .unwrap_or(0)
+                .max(0)
+                .saturating_add(add_airdrop)
+                .min(next_balance.saturating_sub(tracked_fb));
+            fields["airdrop_balance"] = next_airdrop.into();
+        }
+        self.write_fields(fields).await?;
         json(
             &MergeReceiveDoResp {
                 balance: next_balance,
@@ -2682,9 +3557,12 @@ impl UserAccount {
     async fn ban(&self, req: BanReq, policy: &Policy) -> Result<Response> {
         self.state.storage().put("banned", req.banned).await?;
         if req.banned {
-            // Immediately revoke ALL active revocable `v2` sessions on ban (H8).
+            // Immediately revoke ALL active revocable `v2` sessions + legacy cookies on ban (H8).
             let _ = self.revoke_all_sessions_internal(&SessionRevokeAllReq::default())?;
         }
+        let actor = normalize_admin_actor(req.actor.as_deref());
+        let detail = admin_event_detail_ban(req.banned, &actor);
+        self.record_admin_event("ban", &actor, &detail, now_secs() as i64);
         json(&self.status_resp(policy).await?, 200)
     }
 
@@ -2909,8 +3787,12 @@ impl UserAccount {
         let db = self.ensure_session_tables(now)?;
         db.exec(
             "UPDATE sessions SET revoked_at = ?1 WHERE sid = ?2 AND revoked_at IS NULL",
-            vec![now.into(), req.sid.into()],
+            vec![now.into(), req.sid.clone().into()],
         )?;
+        if let Some(actor) = explicit_admin_actor(req.actor.as_deref()) {
+            let detail = admin_event_detail_session_revoke(&req.sid, &actor);
+            self.record_admin_event("session_revoke", &actor, &detail, now);
+        }
         Response::ok("")
     }
 
@@ -3027,6 +3909,12 @@ impl UserAccount {
 
     fn session_revoke_all(&self, req: SessionRevokeAllReq) -> Result<Response> {
         let revoked = self.revoke_all_sessions_internal(&req)?;
+        if let Some(actor) = explicit_admin_actor(req.actor.as_deref()) {
+            let invalidated_legacy = !is_selective_revoke(&req) || req.invalidate_legacy;
+            let detail =
+                admin_event_detail_session_revoke_all(revoked, invalidated_legacy, &actor);
+            self.record_admin_event("session_revoke_all", &actor, &detail, now_secs() as i64);
+        }
         json(&SessionRevokeAllResp { revoked }, 200)
     }
 
@@ -4371,6 +5259,7 @@ mod tests {
             true,
             3_000,
             Some(3_000),
+            0,
             3_000,
             0,
             false,
@@ -4387,6 +5276,7 @@ mod tests {
             true,
             23_000,
             Some(3_000),
+            0,
             3_000,
             20_000,
             false,
@@ -4396,16 +5286,18 @@ mod tests {
             0,
         );
         assert_eq!(paid_untouched.paid_balance_transfer, 20_000);
+        assert_eq!(paid_untouched.airdrop_balance_transfer, 0);
         assert_eq!(paid_untouched.total_free_forfeited, 3_000);
         assert_eq!(paid_untouched.total_transferable, 20_000);
 
         // 3. PAYG spending consumes free balance first.
-        let (bal_after, free_after) = spend_free_first(23_000, 3_000, 2_000);
-        assert_eq!((bal_after, free_after), (21_000, 1_000));
+        let (bal_after, free_after, airdrop_after) = spend_free_first(23_000, 3_000, 0, 2_000);
+        assert_eq!((bal_after, free_after, airdrop_after), (21_000, 1_000, 0));
         let after_payg = compute_merge_credit_breakdown(
             true,
             bal_after,
             Some(free_after),
+            airdrop_after,
             3_000,
             20_000,
             false,
@@ -4418,13 +5310,17 @@ mod tests {
         assert_eq!(after_payg.total_free_forfeited, 1_000);
 
         // 4. Subscription uses paid funds first so free signup credits cannot be laundered!
-        let (sub_bal, sub_free, sub_plan_real) =
-            subscribe_split_funding(23_000, 3_000, 0, 0, 20_000);
-        assert_eq!((sub_bal, sub_free, sub_plan_real), (3_000, 3_000, 20_000));
+        let (sub_bal, sub_free, sub_airdrop, sub_plan_real) =
+            subscribe_split_funding(23_000, 3_000, 0, 0, 0, 20_000);
+        assert_eq!(
+            (sub_bal, sub_free, sub_airdrop, sub_plan_real),
+            (3_000, 3_000, 0, 20_000)
+        );
         let sub_half = compute_merge_credit_breakdown(
             true,
             sub_bal,
             Some(sub_free),
+            sub_airdrop,
             3_000,
             20_000,
             true,
@@ -4439,13 +5335,17 @@ mod tests {
         assert_eq!(sub_half.total_free_forfeited, 3_000);
 
         // 5. Subscription funded with mix of 17,000 paid + 3,000 free -> only paid portion prorates!
-        let (mix_bal, mix_free, mix_plan_real) =
-            subscribe_split_funding(20_000, 3_000, 0, 0, 20_000);
-        assert_eq!((mix_bal, mix_free, mix_plan_real), (0, 0, 17_000));
+        let (mix_bal, mix_free, mix_airdrop, mix_plan_real) =
+            subscribe_split_funding(20_000, 3_000, 0, 0, 0, 20_000);
+        assert_eq!(
+            (mix_bal, mix_free, mix_airdrop, mix_plan_real),
+            (0, 0, 0, 17_000)
+        );
         let mix_half = compute_merge_credit_breakdown(
             true,
             mix_bal,
             Some(mix_free),
+            mix_airdrop,
             3_000,
             17_000,
             true,
@@ -4464,6 +5364,7 @@ mod tests {
             true,
             3_000,
             Some(3_000),
+            0,
             3_000,
             0,
             true,
@@ -4476,20 +5377,370 @@ mod tests {
 
         // 7. Legacy untracked accounts (`tracked_free_balance: None`) with D1 deposit history.
         let legacy_free = compute_merge_credit_breakdown(
-            true, 3_000, None, 3_000, 0, false, 0, None, 0, 0,
+            true, 3_000, None, 0, 3_000, 0, false, 0, None, 0, 0,
         );
         assert_eq!(legacy_free.total_transferable, 0);
         let legacy_paid_spent = compute_merge_credit_breakdown(
-            true, 18_000, None, 3_000, 20_000, false, 0, None, 0, 0,
+            true, 18_000, None, 0, 3_000, 20_000, false, 0, None, 0, 0,
         );
         assert_eq!(legacy_paid_spent.total_transferable, 18_000);
         let legacy_sub = compute_merge_credit_breakdown(
-            true, 3_000, None, 3_000, 20_000, true, 20_000, None, PERIOD, HALF,
+            true, 3_000, None, 0, 3_000, 20_000, true, 20_000, None, PERIOD, HALF,
         );
         assert_eq!(legacy_sub.paid_balance_transfer, 0);
         assert_eq!(legacy_sub.plan_refund_paid, 10_000);
         assert_eq!(legacy_sub.total_transferable, 10_000);
         assert_eq!(legacy_sub.total_free_forfeited, 3_000);
+    }
+
+    #[test]
+    fn airdrop_credit_type_spend_order_adjustments_subscription_and_merge() {
+        const PERIOD: u64 = 30 * 86_400;
+        const HALF: u64 = 15 * 86_400;
+
+        // 1. 3-way split enforces invariants: free >= 0, airdrop >= 0, free + airdrop <= balance.
+        assert_eq!(compute_balance_split(10_000, 3_000, 2_000), (5_000, 2_000, 3_000));
+        assert_eq!(compute_balance_split(4_000, 3_000, 5_000), (0, 1_000, 3_000));
+        assert_eq!(compute_balance_split(-10, -5, 500), (0, 0, 0));
+
+        // 2. PAYG spend order: free_balance -> airdrop_balance -> paid_balance.
+        // Start: paid=5_000, airdrop=2_000, free=3_000 (total=10_000).
+        let (b1, f1, a1) = spend_free_first(10_000, 3_000, 2_000, 2_000);
+        assert_eq!((b1, f1, a1), (8_000, 1_000, 2_000));
+        assert_eq!(compute_balance_split(b1, f1, a1), (5_000, 2_000, 1_000));
+
+        let (b2, f2, a2) = spend_free_first(b1, f1, a1, 2_500);
+        assert_eq!((b2, f2, a2), (5_500, 0, 500));
+        assert_eq!(compute_balance_split(b2, f2, a2), (5_000, 500, 0));
+
+        let (b3, f3, a3) = spend_free_first(b2, f2, a2, 1_500);
+        assert_eq!((b3, f3, a3), (4_000, 0, 0));
+        assert_eq!(compute_balance_split(b3, f3, a3), (4_000, 0, 0));
+
+        // 3. Admin credit/deduction adjustments preserve invariants for both Standard and Airdrop.
+        // Grant +5,000 airdrop on fresh account (bal=3,000, free=3,000, airdrop=0).
+        let (b, f, a) = apply_credit_adjustment(3_000, 3_000, 0, 5_000, CreditType::Airdrop);
+        assert_eq!((b, f, a), (8_000, 3_000, 5_000));
+        assert_eq!(compute_balance_split(b, f, a), (0, 5_000, 3_000));
+
+        // Grant +2,000 standard paid credit.
+        let (b, f, a) = apply_credit_adjustment(b, f, a, 2_000, CreditType::Standard);
+        assert_eq!((b, f, a), (10_000, 3_000, 5_000));
+        assert_eq!(compute_balance_split(b, f, a), (2_000, 5_000, 3_000));
+
+        // Deduct -3,000 with CreditType::Airdrop -> deducts airdrop first (5,000 -> 2,000).
+        let (b_ad, f_ad, a_ad) =
+            apply_credit_adjustment(b, f, a, -3_000, CreditType::Airdrop);
+        assert_eq!((b_ad, f_ad, a_ad), (7_000, 3_000, 2_000));
+        assert_eq!(compute_balance_split(b_ad, f_ad, a_ad), (2_000, 2_000, 3_000));
+
+        // Over-deduct -9,000 with CreditType::Airdrop -> clamps cleanly at >= 0, free+airdrop <= bal.
+        let (b_ad2, f_ad2, a_ad2) =
+            apply_credit_adjustment(b, f, a, -9_000, CreditType::Airdrop);
+        assert_eq!((b_ad2, f_ad2, a_ad2), (1_000, 1_000, 0));
+        assert!(f_ad2 >= 0 && a_ad2 >= 0 && f_ad2 + a_ad2 <= b_ad2);
+
+        // Standard deduction -4,000 draws paid (2,000) then excess from airdrop (2,000).
+        let (b_st, f_st, a_st) =
+            apply_credit_adjustment(b, f, a, -4_000, CreditType::Standard);
+        assert_eq!((b_st, f_st, a_st), (6_000, 3_000, 3_000));
+        assert_eq!(compute_balance_split(b_st, f_st, a_st), (0, 3_000, 3_000));
+
+        // Extreme negative deduction clamps cleanly to (0, 0, 0).
+        assert_eq!(
+            apply_credit_adjustment(b, f, a, i64::MIN, CreditType::Standard),
+            (0, 0, 0)
+        );
+
+        // 4. Subscription funding draws transferable buckets (paid + airdrop) BEFORE free_balance.
+        // Account has paid=5_000, airdrop=15_000, free=3_000 (total=23_000), buys Basic (20_000).
+        let (sb, sf, sa, sp_real) = subscribe_split_funding(23_000, 3_000, 15_000, 0, 0, 20_000);
+        assert_eq!((sb, sf, sa, sp_real), (3_000, 3_000, 0, 20_000));
+        // Halfway merge: full 10,000 prorated refund is transferable; 3,000 signup free forfeited.
+        let sub_merge = compute_merge_credit_breakdown(
+            true,
+            sb,
+            Some(sf),
+            sa,
+            3_000,
+            5_000,
+            true,
+            20_000,
+            Some(sp_real),
+            PERIOD,
+            HALF,
+        );
+        assert_eq!(sub_merge.plan_refund_paid, 10_000);
+        assert_eq!(sub_merge.total_transferable, 10_000);
+        assert_eq!(sub_merge.total_free_forfeited, 3_000);
+
+        // Account funded purely by airdrop (17_000) + signup free (3_000) buys Basic (20_000):
+        // 17,000 transferable airdrop funds plan_paid_real; 3,000 signup free never laundered!
+        let (sb2, sf2, sa2, sp_real2) =
+            subscribe_split_funding(20_000, 3_000, 17_000, 0, 0, 20_000);
+        assert_eq!((sb2, sf2, sa2, sp_real2), (0, 0, 0, 17_000));
+        let sub_merge2 = compute_merge_credit_breakdown(
+            true,
+            sb2,
+            Some(sf2),
+            sa2,
+            3_000,
+            0,
+            true,
+            20_000,
+            Some(sp_real2),
+            PERIOD,
+            HALF,
+        );
+        assert_eq!(sub_merge2.plan_refund_total, 10_000);
+        assert_eq!(sub_merge2.plan_refund_paid, 8_500);
+        assert_eq!(sub_merge2.plan_free_forfeited, 1_500);
+        assert_eq!(sub_merge2.total_transferable, 8_500);
+
+        // 5. Merge breakdown exposes paid_balance_transfer & airdrop_balance_transfer separately
+        // and sums both into total_transferable while forfeiting signup free_balance.
+        let merge_both = compute_merge_credit_breakdown(
+            true,
+            10_000,
+            Some(3_000),
+            5_000,
+            3_000,
+            2_000,
+            false,
+            0,
+            None,
+            0,
+            0,
+        );
+        assert_eq!(merge_both.paid_balance_transfer, 2_000);
+        assert_eq!(merge_both.airdrop_balance_transfer, 5_000);
+        assert_eq!(merge_both.free_balance_forfeited, 3_000);
+        assert_eq!(merge_both.total_transferable, 7_000);
+        assert_eq!(merge_both.total_free_forfeited, 3_000);
+
+        // 6. Legacy untracked account (`tracked_free_balance: None`) that received an airdrop.
+        let legacy_airdrop = compute_merge_credit_breakdown(
+            true, 5_000, None, 2_000, 3_000, 0, false, 0, None, 0, 0,
+        );
+        assert_eq!(legacy_airdrop.paid_balance_transfer, 0);
+        assert_eq!(legacy_airdrop.airdrop_balance_transfer, 2_000);
+        assert_eq!(legacy_airdrop.free_balance_forfeited, 3_000);
+        assert_eq!(legacy_airdrop.total_transferable, 2_000);
+    }
+
+    #[test]
+    fn wire_dtos_are_backwards_compatible_for_airdrop_and_actor() {
+        // Legacy CreditReq JSON without credit_type or actor defaults cleanly.
+        let legacy_credit: CreditReq =
+            serde_json::from_str(r#"{"points":1000,"key":"admin:1","reason":"gift"}"#).unwrap();
+        assert_eq!(legacy_credit.credit_type, CreditType::Standard);
+        assert_eq!(legacy_credit.actor, None);
+
+        // Explicit airdrop CreditReq JSON.
+        let airdrop_credit: CreditReq = serde_json::from_str(
+            r#"{"points":5000,"key":"admin:2","reason":"promo","credit_type":"airdrop","actor":"ops@example.com"}"#,
+        )
+        .unwrap();
+        assert_eq!(airdrop_credit.credit_type, CreditType::Airdrop);
+        assert_eq!(airdrop_credit.actor.as_deref(), Some("ops@example.com"));
+
+        // Legacy MergeCreditBreakdown & MergeReceiveDoReq without airdrop fields default to 0.
+        let legacy_mcb: MergeCreditBreakdown = serde_json::from_str(
+            r#"{"balance":1000,"paid_balance_transfer":1000,"free_balance_forfeited":0,"plan_refund_total":0,"plan_refund_paid":0,"plan_free_forfeited":0,"total_transferable":1000,"total_free_forfeited":0}"#,
+        )
+        .unwrap();
+        assert_eq!(legacy_mcb.airdrop_balance_transfer, 0);
+
+        let legacy_recv: MergeReceiveDoReq =
+            serde_json::from_str(r#"{"merge_id":"m1","paid_points":1000,"total_views":5}"#)
+                .unwrap();
+        assert_eq!(legacy_recv.airdrop_points, 0);
+
+        // Supplying `actor` on SessionRevokeAllReq MUST NOT make a full revoke look selective.
+        assert!(!is_selective_revoke(&SessionRevokeAllReq {
+            actor: Some("admin@example.com".into()),
+            ..SessionRevokeAllReq::default()
+        }));
+    }
+
+    #[test]
+    fn cold_and_populated_admin_inspect_snapshots_never_mutate_and_report_full_diagnostics() {
+        let mut policy = Policy::default();
+        policy.items[ChargeKind::Image as usize].daily_free = 20;
+        policy.items[ChargeKind::Video as usize].daily_free = -1; // unlimited
+        policy.items[ChargeKind::Search as usize].daily_free = 0; // disabled
+
+        // 1. Cold / uninitialized account: initialized == false, balance == 0 (never applies signup grant!)
+        let cold = build_admin_inspect_resp(AdminInspectSnapshot::default(), &policy, NOW);
+        assert!(!cold.credits.initialized);
+        assert_eq!(cold.credits.balance, 0);
+        assert_eq!(cold.credits.paid_balance, 0);
+        assert_eq!(cold.credits.airdrop_balance, 0);
+        assert_eq!(cold.credits.free_balance, 0);
+        assert_eq!(cold.status.balance, 0);
+        assert!(cold.status.plan.is_none());
+        assert_eq!(cold.window.views_per_window, None);
+        assert_eq!(cold.window.searches_per_window, None);
+        assert_eq!(cold.window.win_start, 0);
+        assert_eq!(cold.daily_free.len(), 5);
+        assert_eq!(cold.daily_free[0].kind, "image");
+        assert_eq!(cold.daily_free[0].limit, 20);
+        assert_eq!(cold.daily_free[0].used, 0);
+        assert_eq!(cold.daily_free[1].kind, "video");
+        assert_eq!(cold.daily_free[1].limit, -1);
+        assert_eq!(cold.holds.active_count, 0);
+        assert_eq!(cold.dedupe.total_24h, 0);
+        assert_eq!(cold.preview_budget.max_unique, 240);
+        assert_eq!(cold.preview_budget.max_total_hits, 480);
+        assert_eq!(cold.active_session_count, 0);
+        assert!(cold.sessions.is_empty());
+        assert!(cold.admin_events.is_empty());
+
+        // 2. Populated account with active Basic plan, 3-way balance split, open window, holds, dedupe, sessions, events.
+        let mut daily_used = HashMap::new();
+        daily_used.insert("image".to_string(), 15);
+        let snap = AdminInspectSnapshot {
+            initialized: true,
+            address: "usr:test-1".into(),
+            balance: 15_000,
+            tracked_free_balance: Some(3_000),
+            airdrop_balance: 5_000,
+            merged_paid_in: 2_000,
+            plan_id: Some("basic".into()),
+            period_end: NOW + 15 * 86_400,
+            plan_paid: Some(20_000),
+            plan_paid_real: Some(18_000),
+            win_start: Some(NOW - 600),
+            win_views: 400,
+            win_search: 3,
+            banned: false,
+            total_views: 123,
+            allow_paid_media: true,
+            suspended: false,
+            merged_into: None,
+            daily_free_used: daily_used,
+            holds: AdminInspectHolds {
+                active_count: 1,
+                reserved_points: 100,
+                items: vec![AdminInspectHoldSummary {
+                    hold_id: "h1".into(),
+                    kind: "upload".into(),
+                    source: "balance".into(),
+                    cost: 100,
+                    path: "/search".into(),
+                    created_at: NOW as i64 - 5,
+                }],
+            },
+            dedupe_today: 12,
+            dedupe_yesterday: 8,
+            preview_unique_used: 42,
+            preview_total_hits: 77,
+            active_session_count: 2,
+            sessions: vec![AdminInspectSession {
+                sid: "s1".into(),
+                auth_method: "google".into(),
+                identity_key: "google:sub".into(),
+                assurance_level: "self_attestation".into(),
+                strict_age_ok: false,
+                created_at: NOW - 100,
+                expires_at: NOW + 3600,
+                revoked_at: None,
+                active: true,
+            }],
+            safety_state: AdminInspectSafetyState {
+                enabled_switchers: vec![PolicyRef::new("r18", 2)],
+                pref_version: 4,
+                terms_version: Some(2),
+                terms_digest: Some("deadbeef".into()),
+                terms_accepted_at: Some(NOW - 1000),
+                self_attested_18: true,
+                revoked_all_before: NOW - 500,
+            },
+            admin_events: vec![AdminInspectEvent {
+                id: 1,
+                action: "credit".into(),
+                actor: "ops@example.com".into(),
+                detail_json: admin_event_detail_credit(
+                    5_000,
+                    CreditType::Airdrop,
+                    15_000,
+                    5_000,
+                    "launch promo",
+                    "ops@example.com",
+                )
+                .to_string(),
+                created_at: NOW as i64 - 60,
+            }],
+        };
+        let full = build_admin_inspect_resp(snap, &policy, NOW);
+        assert!(full.credits.initialized);
+        assert_eq!(full.credits.paid_balance, 7_000);
+        assert_eq!(full.credits.airdrop_balance, 5_000);
+        assert_eq!(full.credits.free_balance, 3_000);
+        assert_eq!(full.credits.prorated_refund_total, 10_000);
+        assert_eq!(full.credits.prorated_refund_paid, 9_000);
+        assert_eq!(full.window.views_per_window, Some(2_000));
+        assert_eq!(full.window.searches_per_window, Some(10));
+        assert_eq!(full.window.win_views_used, 400);
+        assert_eq!(full.window.win_searches_used, 3);
+        assert_eq!(full.status.views_remaining, Some(1_600));
+        assert_eq!(full.status.searches_remaining, Some(7));
+        assert_eq!(full.daily_free[0].used, 15);
+        assert_eq!(full.dedupe.total_24h, 20);
+        assert_eq!(full.holds.reserved_points, 100);
+        assert_eq!(full.preview_budget.unique_used, 42);
+        assert_eq!(full.preview_budget.total_hits, 77);
+        assert_eq!(full.revoked_all_before, NOW - 500);
+        assert_eq!(full.active_session_count, 2);
+        assert_eq!(full.admin_events.len(), 1);
+    }
+
+    #[test]
+    fn admin_events_helpers_format_all_mutation_payloads_and_actors() {
+        assert_eq!(normalize_admin_actor(None), "admin");
+        assert_eq!(normalize_admin_actor(Some("   ")), "admin");
+        assert_eq!(
+            normalize_admin_actor(Some(" staff@example.com ")),
+            "staff@example.com"
+        );
+        assert_eq!(explicit_admin_actor(None), None);
+        assert_eq!(explicit_admin_actor(Some("  ")), None);
+        assert_eq!(
+            explicit_admin_actor(Some("ops@example.com")),
+            Some("ops@example.com".to_string())
+        );
+
+        let cr = admin_event_detail_credit(
+            5_000,
+            CreditType::Airdrop,
+            8_000,
+            5_000,
+            "promo",
+            "ops@example.com",
+        );
+        assert_eq!(cr["credit_type"], "airdrop");
+        assert_eq!(cr["points"], 5_000);
+        assert_eq!(cr["new_balance"], 8_000);
+        assert_eq!(cr["reason"], "promo");
+        assert_eq!(cr["actor"], "ops@example.com");
+
+        let pl = admin_event_detail_plan(Some("pro"), 30, NOW + 30 * 86_400, 10_000, "ops@example.com");
+        assert_eq!(pl["plan"], "pro");
+        assert_eq!(pl["days"], 30);
+        assert_eq!(pl["refund"], 10_000);
+
+        let bn = admin_event_detail_ban(true, "ops@example.com");
+        assert_eq!(bn["banned"], true);
+
+        let sr = admin_event_detail_session_revoke("sid-99", "ops@example.com");
+        assert_eq!(sr["sid"], "sid-99");
+
+        let sra = admin_event_detail_session_revoke_all(3, true, "ops@example.com");
+        assert_eq!(sra["revoked"], 3);
+        assert_eq!(sra["invalidate_legacy"], true);
+
+        let bp = admin_event_detail_billing_prefs(true, "ops@example.com");
+        assert_eq!(bp["allow_paid_media"], true);
     }
 
     #[test]

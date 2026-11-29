@@ -1117,6 +1117,7 @@ pub async fn unlink_identity(
                     None
                 },
                 invalidate_legacy: subject == active.do_key,
+                actor: None,
             },
         )
         .await
@@ -1252,6 +1253,7 @@ pub async fn unlink_identity(
                 strict_only: revoke_strict,
                 revoke_sid: revoke_caller_sid,
                 invalidate_legacy,
+                actor: None,
             },
         )
         .await
