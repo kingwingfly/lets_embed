@@ -1161,7 +1161,7 @@ try {
       `document.body.innerText.includes('Hidden / Blurred Items') && document.querySelector('.u-hidden-card') !== null`
     );
     const hiddenTabCheck = await evalJs(`
-      const activeTabText = document.querySelector('.u-account-tab.is-active')?.innerText?.trim() || '';
+      const activeTabText = document.querySelector('.le-floating-header-row .u-account-tab.is-active')?.innerText?.trim() || '';
       const cardsBefore = [...document.querySelectorAll('.u-hidden-card')];
       const firstCard = cardsBefore[0];
       const cardText = firstCard?.innerText || '';

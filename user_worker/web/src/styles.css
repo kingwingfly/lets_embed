@@ -586,11 +586,16 @@ a:hover { text-decoration: underline; }
 
 .u-tabs {
   display: flex;
+  align-items: center;
+  justify-content: center;
   gap: 6px;
   flex-wrap: wrap;
 }
 
 .u-tab {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
   padding: 6px 12px;
   border-radius: 999px;
   border: 1px solid rgba(14, 165, 233, 0.28);
@@ -599,12 +604,37 @@ a:hover { text-decoration: underline; }
   font-size: 0.84rem;
   font-weight: 600;
   cursor: pointer;
+  transition: background 140ms ease, color 140ms ease, border-color 140ms ease;
+}
+
+.u-tab:hover {
+  background: rgba(14, 165, 233, 0.08);
 }
 
 .u-tab.is-active {
   background: var(--u-accent);
   color: #ffffff;
   border-color: var(--u-accent);
+}
+
+.u-tab-badge {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 20px;
+  height: 18px;
+  padding: 0 6px;
+  border-radius: 999px;
+  font-size: 0.72rem;
+  font-weight: 700;
+  font-variant-numeric: tabular-nums;
+  background: #e0f2fe;
+  color: #0369a1;
+}
+
+.u-tab.is-active .u-tab-badge {
+  background: rgba(255, 255, 255, 0.22);
+  color: #ffffff;
 }
 
 .u-check-label {
@@ -2176,68 +2206,8 @@ a:hover { text-decoration: underline; }
 }
 
 /* ============================================================================
- * Account Top-Level Tabs + Hidden / Blurred Items Manager (`#hidden`)
+ * Hidden / Blurred Items Manager (`#hidden`)
  * ========================================================================== */
-
-.u-account-tabs {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  flex-wrap: wrap;
-  margin-top: 16px;
-  padding: 6px;
-  border-radius: 14px;
-  background: rgba(255, 255, 255, 0.78);
-  border: 1px solid var(--u-border);
-  box-shadow: 0 4px 14px rgba(12, 74, 110, 0.05);
-}
-
-.u-account-tab {
-  display: inline-flex;
-  align-items: center;
-  gap: 8px;
-  padding: 9px 16px;
-  border-radius: 10px;
-  border: 1px solid transparent;
-  background: transparent;
-  color: var(--u-muted);
-  font-size: 0.92rem;
-  font-weight: 700;
-  cursor: pointer;
-  transition: background 140ms ease, color 140ms ease, border-color 140ms ease;
-}
-
-.u-account-tab:hover {
-  color: var(--u-text);
-  background: rgba(14, 165, 233, 0.08);
-}
-
-.u-account-tab.is-active {
-  background: var(--u-accent);
-  color: #ffffff;
-  border-color: var(--u-accent);
-  box-shadow: 0 3px 10px rgba(2, 132, 199, 0.25);
-}
-
-.u-tab-badge {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  min-width: 22px;
-  height: 20px;
-  padding: 0 7px;
-  border-radius: 999px;
-  font-size: 0.74rem;
-  font-weight: 800;
-  font-variant-numeric: tabular-nums;
-  background: #e0f2fe;
-  color: #0369a1;
-}
-
-.u-account-tab.is-active .u-tab-badge {
-  background: rgba(255, 255, 255, 0.22);
-  color: #ffffff;
-}
 
 .u-hidden-header-card {
   display: flex;
