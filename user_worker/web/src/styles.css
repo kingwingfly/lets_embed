@@ -637,6 +637,11 @@ a:hover { text-decoration: underline; }
   color: #ffffff;
 }
 
+.u-nav-link.is-active .u-tab-badge {
+  background: rgba(2, 132, 199, 0.16);
+  color: #0369a1;
+}
+
 .u-check-label {
   display: flex;
   align-items: flex-start;
@@ -2206,7 +2211,7 @@ a:hover { text-decoration: underline; }
 }
 
 /* ============================================================================
- * Hidden / Blurred Items Manager (`#hidden`)
+ * Hidden / Blurred Items Manager (`/user/hidden`)
  * ========================================================================== */
 
 .u-hidden-header-card {

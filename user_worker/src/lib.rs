@@ -341,6 +341,7 @@ async fn router(env: Env, _ctx: Context) -> Result<Router> {
         .route(site_access::UPGRADE_PATH, get(pages::upgrade_page))
         .route("/user/account", get(pages::account_page))
         .route("/user/favorites", get(pages::favorites_page))
+        .route("/user/hidden", get(pages::hidden_page))
         .route("/user/assets/{*path}", get(pages::serve_asset))
         // Pluggable Multi-Provider Auth (OAuth2, OIDC Age Assurance, Email OTP, Telegram)
         .route("/user/auth/email/start", post(providers::email::start))

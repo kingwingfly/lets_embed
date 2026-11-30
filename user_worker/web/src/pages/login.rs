@@ -163,6 +163,12 @@ fn login_reason_callout(
                     "Sign in to view favorites",
                     "Sign in below to access and manage your saved favorites.",
                 ))
+            } else if next_url.starts_with("/user/hidden") {
+                Some((
+                    LoginCalloutTone::Info,
+                    "Sign in to view hidden items",
+                    "Sign in below to search and manage your hidden or blurred items.",
+                ))
             } else if next_url.starts_with("/user/account") {
                 Some((
                     LoginCalloutTone::Info,

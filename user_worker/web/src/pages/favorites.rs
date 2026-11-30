@@ -953,7 +953,7 @@ fn dispatch_hide_toggle(
                     toasts.info_with_action(
                         format!("{kind_lbl} hidden"),
                         Some(
-                            "Blurred across your gallery. Manage in Account \u{2192} Hidden Items."
+                            "Blurred across your gallery. Manage in Hidden Items."
                                 .to_string(),
                         ),
                         "Undo",
@@ -2136,6 +2136,7 @@ pub fn FavoritesPage() -> impl IntoView {
                         <a class="u-nav-link" href="/">"Gallery"</a>
                         <a class="u-nav-link" href="/user/account">"Account"</a>
                         <a class="u-nav-link is-active" href="/user/favorites">"Favorites"</a>
+                        <a class="u-nav-link" href="/user/hidden">"Hidden"</a>
                     </nav>
                 }.into_any()
                 center=move || view! {

@@ -156,6 +156,7 @@ pub async fn approve_page(State(st): State<AppState>) -> Response {
 const SIGNED_IN_UPGRADE_REDIRECT: &str = "/user/account?reason=quota#topup";
 const ACCOUNT_LOGIN_REDIRECT: &str = "/user/login?next=/user/account&reason=auth_required";
 const FAVORITES_LOGIN_REDIRECT: &str = "/user/login?next=/user/favorites&reason=auth_required";
+const HIDDEN_LOGIN_REDIRECT: &str = "/user/login?next=/user/hidden&reason=auth_required";
 
 #[worker::send]
 pub async fn upgrade_page(State(st): State<AppState>, cookies: Cookies) -> Response {
@@ -186,6 +187,17 @@ pub async fn favorites_page(State(st): State<AppState>, cookies: Cookies) -> Res
         .is_none()
     {
         return redirect_no_store(FAVORITES_LOGIN_REDIRECT);
+    }
+    serve_spa_shell(&st).await
+}
+
+#[worker::send]
+pub async fn hidden_page(State(st): State<AppState>, cookies: Cookies) -> Response {
+    if identity::optional_active_session(&st, &cookies)
+        .await
+        .is_none()
+    {
+        return redirect_no_store(HIDDEN_LOGIN_REDIRECT);
     }
     serve_spa_shell(&st).await
 }
@@ -330,6 +342,10 @@ mod tests {
         assert_eq!(
             FAVORITES_LOGIN_REDIRECT,
             "/user/login?next=/user/favorites&reason=auth_required"
+        );
+        assert_eq!(
+            HIDDEN_LOGIN_REDIRECT,
+            "/user/login?next=/user/hidden&reason=auth_required"
         );
     }
 }

@@ -1547,7 +1547,7 @@ impl HideStore {
                                     let toast_id = t.info_with_action(
                                         format!("{title_kind} hidden"),
                                         Some(
-                                            "Blurred across your gallery. Manage in Account \u{2192} Hidden Items."
+                                            "Blurred across your gallery. Manage in Hidden Items."
                                                 .to_string(),
                                         ),
                                         "Undo",

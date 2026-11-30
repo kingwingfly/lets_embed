@@ -18,6 +18,7 @@ fn UserApp() -> impl IntoView {
         "/user/login/approve" => view! { <pages::approve::ApprovePage /> }.into_any(),
         "/user/account" => view! { <pages::account::AccountPage /> }.into_any(),
         "/user/favorites" => view! { <pages::favorites::FavoritesPage /> }.into_any(),
+        "/user/hidden" => view! { <pages::hidden::HiddenPage /> }.into_any(),
         "/user/upgrade" => view! { <pages::upgrade::UpgradePage /> }.into_any(),
         _ => view! { <pages::login::LoginPage /> }.into_any(),
     };

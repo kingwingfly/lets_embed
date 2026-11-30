@@ -14,7 +14,7 @@ Identity, session, billing, and safety-preference Cloudflare Worker for lets_emb
 - **Likes**: post/image/video favorites stored in D1, surfaced as like buttons
   on the Leptos details page and a `/user/favorites` page.
 - **Hidden / disliked items**: per-user blurred posts/images/videos stored in D1
-  (`user_hidden_items`), managed from gallery controls and `/user/account#hidden`.
+  (`user_hidden_items`), managed from gallery controls and `/user/hidden`.
 - **Storage**: balance/plan/window/dedupe/sessions/prefs live in Durable Object SQLite; D1
   holds `users_v2`, `user_identities`, `payments`, `likes`, `user_hidden_items`, `site_settings`,
   `content_reports`, `account_merges`, and revision-scoped `provider_secret_versions`
@@ -26,8 +26,9 @@ Identity, session, billing, and safety-preference Cloudflare Worker for lets_emb
 | --- | --- | --- |
 | `/user/login` | GET | sign-in SPA (`?next=` redirect target) |
 | `/user/upgrade` | GET | sign in after reaching a free limit, then open the account top-up form. Signed-in visitors go directly to top-up. |
-| `/user/account` | GET | balance, plan, linked sign-in methods, safety preferences, hidden items, wallet payments, transfer recovery and payment history |
+| `/user/account` | GET | balance, plan, linked sign-in methods, safety preferences, wallet payments, transfer recovery and payment history |
 | `/user/favorites` | GET | liked posts/images/videos |
+| `/user/hidden` | GET | hidden / blurred posts, images, and videos |
 | `/user/api/nonce` | GET | issue a purpose-scoped SIWE / SIWS / link nonce (`AuthChallengeDO`, 300s, single-use) |
 | `/user/api/verify` | POST | verify SIWE message + signature, set `__Host-ue_session` |
 | `/user/api/verify_solana` | POST | verify SIWS message + ed25519 signature, set `__Host-ue_session` |

@@ -994,7 +994,7 @@ pub fn AccountWidget() -> impl IntoView {
                                 </a>
 
                                 <a
-                                    href="/user/account#hidden"
+                                    href="/user/hidden"
                                     rel="external"
                                     on:click=move |_| open.set(false)
                                     class="web-account-action web-account-action--hidden group flex items-center gap-2.5 px-2.5 py-2 rounded-xl

@@ -11,7 +11,7 @@
  *    Age 18+ auto-JustInTime, RTA meta SSR hydration, Notice Banner default fallback
  *  - Logged-out placeholder search -> real Ed25519 SIWS login -> in-page <AgeGateModal> ->
  *    /user/account clear switcher cards & read-only Terms -> unlocked clear images
- *  - Per-user Dislike / Hide (blur) on `/` -> `/user/account#hidden` Peek/Re-blur & Unhide (#79)
+ *  - Per-user Dislike / Hide (blur) on `/` -> `/user/hidden` Peek/Re-blur & Unhide (#79)
  *  - Admin `/admin#accounts` 4-tab Manage Account modal + Airdrop credit (#78)
  *  - Blur + Fixed Server-Side Blurred Preview + Guest Click-to-Reveal (`POST /api/safety/reveal`)
  *    with `__Host-ue_admin_view` strictly cleared before guest checks
@@ -1126,7 +1126,7 @@ try {
       JSON.stringify({ toggleRes, unlockedMaid })
     );
 
-    // 5h. Per-user Dislike / Hide (blur) on `/` -> `/user/account#hidden` Peek/Re-blur & Unhide (#79)
+    // 5h. Per-user Dislike / Hide (blur) on `/` -> `/user/hidden` Peek/Re-blur & Unhide (#79)
     await waitFor(
       `document.querySelector('button.web-hide-btn[aria-pressed="false"]') !== null`,
       15000,
@@ -1157,11 +1157,13 @@ try {
     await screenshot('e2e_hide_blur_cover.png');
 
     await navigate(
-      `${ORIGIN}/user/account#hidden`,
+      `${ORIGIN}/user/hidden`,
       `document.body.innerText.includes('Hidden / Blurred Items') && document.querySelector('.u-hidden-card') !== null`
     );
     const hiddenTabCheck = await evalJs(`
-      const activeTabText = document.querySelector('.le-floating-header-row .u-account-tab.is-active')?.innerText?.trim() || '';
+      const navLabels = [...document.querySelectorAll('.le-floating-header-row .u-nav-links .u-nav-link')]
+        .map(a => a.innerText.replace(/\\s+/g, ' ').trim());
+      const activeNavText = document.querySelector('.le-floating-header-row .u-nav-link.is-active')?.innerText?.trim() || '';
       const cardsBefore = [...document.querySelectorAll('.u-hidden-card')];
       const firstCard = cardsBefore[0];
       const cardText = firstCard?.innerText || '';
@@ -1185,20 +1187,21 @@ try {
           restoredLbl === 'Peek';
       }
       return {
-        activeTabText,
+        navLabels,
+        activeNavText,
         cardCount: cardsBefore.length,
         hasExpectedId: cardText.includes('#' + ${JSON.stringify(String(hideResult.hiddenItem).split(':')[1] || '')}),
         hasPeekBtn: Boolean(peekBtn),
         peekToggled,
       };
     `);
-    await screenshot('e2e_account_hidden_tab.png');
+    await screenshot('e2e_user_hidden_page.png');
 
     const unhideCheck = await evalJs(`
       const unhideBtn = [...document.querySelectorAll('.u-hidden-card button')].find(
         b => b.textContent.includes('Unhide')
       );
-      if (!unhideBtn) throw new Error('Cancel blur / Unhide button not found on #hidden');
+      if (!unhideBtn) throw new Error('Cancel blur / Unhide button not found on /user/hidden');
       unhideBtn.click();
       const deadline = Date.now() + 10000;
       while (Date.now() < deadline) {
@@ -1217,10 +1220,13 @@ try {
     await sleep(500);
     const coversAfterUnhide = await evalJs(`return document.querySelectorAll('.web-hidden-cover').length;`);
     check(
-      '5h. Hide / blur card on `/` persists to /user/account#hidden, supports Peek & Unhide cleanly',
+      '5h. Hide / blur card on `/` persists to /user/hidden, supports Peek & Unhide cleanly',
       Boolean(hideResult.hiddenItem) &&
         hideResult.hasInlineUnhide &&
-        hiddenTabCheck.activeTabText.includes('Hidden / Blurred Items') &&
+        hiddenTabCheck.activeNavText.includes('Hidden') &&
+        hiddenTabCheck.navLabels.length === 4 &&
+        hiddenTabCheck.navLabels[2] === 'Favorites' &&
+        hiddenTabCheck.navLabels[3].startsWith('Hidden') &&
         hiddenTabCheck.cardCount >= 1 &&
         hiddenTabCheck.hasExpectedId &&
         hiddenTabCheck.hasPeekBtn &&
