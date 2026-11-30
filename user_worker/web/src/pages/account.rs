@@ -1638,6 +1638,39 @@ pub fn AccountPage() -> impl IntoView {
                         <a class="u-nav-link" href="/user/favorites">"Favorites"</a>
                     </nav>
                 }.into_any()
+                center=move || view! {
+                    <div class="u-tabs" role="tablist" aria-label="Account sections">
+                        <button
+                            type="button"
+                            role="tab"
+                            id="tab-account-settings"
+                            aria-selected=move || if active_tab.get() == AccountTab::Settings { "true" } else { "false" }
+                            class=move || if active_tab.get() == AccountTab::Settings { "u-tab u-account-tab is-active" } else { "u-tab u-account-tab" }
+                            on:click=move |_| {
+                                active_tab.set(AccountTab::Settings);
+                                api::clear_hash_if_matches("#hidden");
+                            }
+                        >
+                            <span>"Account & Settings"</span>
+                        </button>
+                        <button
+                            type="button"
+                            role="tab"
+                            id="tab-hidden-items"
+                            aria-selected=move || if active_tab.get() == AccountTab::Hidden { "true" } else { "false" }
+                            class=move || if active_tab.get() == AccountTab::Hidden { "u-tab u-account-tab is-active" } else { "u-tab u-account-tab" }
+                            on:click=move |_| {
+                                switch_to_hidden_tab.run(());
+                                api::set_hash("#hidden");
+                            }
+                        >
+                            <span>"Hidden / Blurred Items"</span>
+                            {move || hidden_total.get().map(|n| view! {
+                                <span class="u-tab-badge">{api::format_number(n)}</span>
+                            })}
+                        </button>
+                    </div>
+                }.into_any()
                 right=move || view! {
                     <div class="u-row">
                         <button
@@ -1651,38 +1684,6 @@ pub fn AccountPage() -> impl IntoView {
                     </div>
                 }.into_any()
             />
-
-            <div class="u-account-tabs" role="tablist" aria-label="Account sections">
-                <button
-                    type="button"
-                    role="tab"
-                    id="tab-account-settings"
-                    aria-selected=move || if active_tab.get() == AccountTab::Settings { "true" } else { "false" }
-                    class=move || if active_tab.get() == AccountTab::Settings { "u-account-tab is-active" } else { "u-account-tab" }
-                    on:click=move |_| {
-                        active_tab.set(AccountTab::Settings);
-                        api::clear_hash_if_matches("#hidden");
-                    }
-                >
-                    <span>"Account & Settings"</span>
-                </button>
-                <button
-                    type="button"
-                    role="tab"
-                    id="tab-hidden-items"
-                    aria-selected=move || if active_tab.get() == AccountTab::Hidden { "true" } else { "false" }
-                    class=move || if active_tab.get() == AccountTab::Hidden { "u-account-tab is-active" } else { "u-account-tab" }
-                    on:click=move |_| {
-                        switch_to_hidden_tab.run(());
-                        api::set_hash("#hidden");
-                    }
-                >
-                    <span>"Hidden / Blurred Items"</span>
-                    {move || hidden_total.get().map(|n| view! {
-                        <span class="u-tab-badge">{api::format_number(n)}</span>
-                    })}
-                </button>
-            </div>
 
             {move || match active_tab.get() {
                 AccountTab::Hidden => view! {
