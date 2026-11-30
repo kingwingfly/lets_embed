@@ -1205,8 +1205,14 @@ pub async fn identity_link_wallet(
                 assurance_verified_at: None,
                 assurance_expires_at: None,
             };
-            if let Err(r) =
-                identity::link_identity_atomic(&st, &active.user_id, &ident, purpose).await
+            if let Err(r) = identity::link_identity_atomic(
+                &st,
+                &active.user_id,
+                &ident,
+                purpose,
+                active.sid.as_deref(),
+            )
+            .await
             {
                 return r;
             }
@@ -1270,8 +1276,14 @@ pub async fn identity_link_wallet(
                 assurance_verified_at: None,
                 assurance_expires_at: None,
             };
-            if let Err(r) =
-                identity::link_identity_atomic(&st, &active.user_id, &ident, purpose).await
+            if let Err(r) = identity::link_identity_atomic(
+                &st,
+                &active.user_id,
+                &ident,
+                purpose,
+                active.sid.as_deref(),
+            )
+            .await
             {
                 return r;
             }

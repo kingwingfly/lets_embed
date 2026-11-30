@@ -863,13 +863,79 @@ pub async fn require_recent_auth(
     Ok(())
 }
 
+/// Complete and acknowledge any pending unlink revocation in `pending_unlink_revocations`
+/// before accepting a relink of `(user_id, provider_id, issuer, subject)`, and ALWAYS
+/// re-verify the caller's live session context (`v2` sid OR legacy cookie) in `UserAccount` DO
+/// BEFORE allowing the relink commit (preventing committing a relink under a session revoked
+/// either by this replay or by a concurrent request that already completed the outbox row).
+pub(crate) async fn complete_pending_unlink_revocation_for_identity(
+    st: &AppState,
+    db: &worker::D1Database,
+    user_id: &str,
+    do_key: &str,
+    provider_id: &str,
+    issuer: &str,
+    subject: &str,
+    caller_sid: Option<&str>,
+) -> Result<(), Response> {
+    if let Some(pending) =
+        load_pending_unlink_revocation(db, user_id, provider_id, issuer, subject).await?
+        && pending.is_pending()
+    {
+        let pending_op_id = pending.op_id.clone();
+        let pending_req = pending.into_revoke_req();
+        do_client::do_session_revoke_all(&st.env, do_key, &pending_req)
+            .await
+            .map_err(|e| {
+                worker::console_error!("relink pending DO session revoke failed: {e:?}");
+                api_err(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "completing prior session revocation before relinking failed; please retry",
+                )
+            })?;
+        mark_pending_unlink_revocation_completed(
+            db,
+            user_id,
+            provider_id,
+            issuer,
+            subject,
+            &pending_op_id,
+        )
+        .await;
+    }
+
+    // Unconditionally re-verify live caller session context (covers BOTH revocable v2 `sid`
+    // and legacy payment-wallet cookies whose invalidation cutoff was updated by an unlink).
+    let ctx = do_client::do_session_context(&st.env, do_key, caller_sid)
+        .await
+        .map_err(|e| {
+            worker::console_error!("relink live session-context check failed: {e:?}");
+            api_err(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "account service unavailable; please retry",
+            )
+        })?;
+    if !ctx.active || ctx.banned || ctx.suspended {
+        return Err(api_err(StatusCode::FORBIDDEN, "account banned or suspended"));
+    }
+    if !ctx.sid_valid {
+        return Err(api_err(
+            StatusCode::UNAUTHORIZED,
+            "session revoked or expired; please sign in again",
+        ));
+    }
+    Ok(())
+}
+
 /// Atomically link an additional identity (`purpose = 'login'` or `'payment'`) to `user_id`.
-/// NEVER steals ownership from another account (UNIQUE PK conflict -> `409 Conflict`).
+/// NEVER steals ownership from another account (UNIQUE PK conflict -> `409 Conflict`) and
+/// refuses to commit while a pending unlink revocation exists for the same identity tuple.
 pub async fn link_identity_atomic(
     st: &AppState,
     user_id: &str,
     ident: &VerifiedExternalIdentity,
     purpose: &str,
+    caller_sid: Option<&str>,
 ) -> Result<(), Response> {
     if !matches!(purpose, "login" | "payment") {
         return Err(api_err(StatusCode::BAD_REQUEST, "invalid identity purpose"));
@@ -884,6 +950,24 @@ pub async fn link_identity_atomic(
     let db = st.env.d1(crate::D1_BINDING).map_err(|_| internal_err())?;
     let now = session::now_secs();
 
+    // If a prior unlink of this exact identity still has an unacknowledged DO session
+    // revocation in `pending_unlink_revocations`, complete and acknowledge it in DO and
+    // verify the caller's session is still active BEFORE inserting into `user_identities`.
+    let account = load_account_by_id(st, user_id)
+        .await?
+        .ok_or_else(|| api_err(StatusCode::NOT_FOUND, "account not found"))?;
+    complete_pending_unlink_revocation_for_identity(
+        st,
+        &db,
+        user_id,
+        &account.account_do_key,
+        ident.provider_id.as_str(),
+        &ident.issuer,
+        &ident.subject,
+        caller_sid,
+    )
+    .await?;
+
     // Payment wallets NEVER store age assurance claims.
     let (assurance_str, assurance_method, verified_at, expires_at) = if purpose == "payment" {
         ("none", None, None, None)
@@ -896,12 +980,19 @@ pub async fn link_identity_atomic(
         )
     };
 
-    let res = db
+    // Guard the INSERT atomically against a concurrent unlink creating a pending outbox row
+    // between the pre-check above and this commit.
+    let guarded_res = db
         .prepare(
             "INSERT INTO user_identities \
              (provider_id, issuer, subject, user_id, purpose, label, verified_email, \
               assurance_level, assurance_method, assurance_verified_at, assurance_expires_at, created_at) \
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+             SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12 \
+             WHERE NOT EXISTS ( \
+               SELECT 1 FROM pending_unlink_revocations \
+               WHERE user_id = ?4 AND provider_id = ?1 AND issuer = ?2 AND subject = ?3 \
+                 AND completed_at IS NULL \
+             )",
         )
         .bind(&[
             ident.provider_id.as_str().into(),
@@ -920,6 +1011,46 @@ pub async fn link_identity_atomic(
         .map_err(|_| internal_err())?
         .run()
         .await;
+
+    let res = match guarded_res {
+        Ok(r) => {
+            let inserted = r.meta().ok().flatten().and_then(|m| m.changes).unwrap_or(0);
+            if inserted == 0 {
+                return Err(api_err(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "a concurrent unlink revocation is pending for this identity; please retry",
+                ));
+            }
+            Ok(r)
+        }
+        Err(e) if is_missing_pending_unlink_table_err(&format!("{e:?}")) => {
+            // Rolling deploy pre-0008 fallback (no outbox table exists yet).
+            db.prepare(
+                "INSERT INTO user_identities \
+                 (provider_id, issuer, subject, user_id, purpose, label, verified_email, \
+                  assurance_level, assurance_method, assurance_verified_at, assurance_expires_at, created_at) \
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+            )
+            .bind(&[
+                ident.provider_id.as_str().into(),
+                ident.issuer.as_str().into(),
+                ident.subject.as_str().into(),
+                user_id.into(),
+                purpose.into(),
+                opt_str_js(ident.label.as_deref()),
+                opt_str_js(ident.verified_email.as_deref()),
+                assurance_str.into(),
+                opt_str_js(assurance_method),
+                opt_u64_js(verified_at),
+                opt_u64_js(expires_at),
+                (now as f64).into(),
+            ])
+            .map_err(|_| internal_err())?
+            .run()
+            .await
+        }
+        Err(e) => Err(e),
+    };
 
     if let Err(e) = res {
         let msg = format!("{e:?}").to_lowercase();
@@ -1153,9 +1284,10 @@ pub async fn rotate_session_on_identity_link(
 }
 
 /// Unlink an identity from `user_id`, atomically refusing to remove the last remaining
-/// login identity (F14). Requires acknowledged DO session revocation (F10 — retryable if
-/// a prior attempt deleted the D1 row before DO failed), and rotates the caller's session
-/// ONLY onto a remaining login identity without ever promoting session assurance (F6).
+/// login identity (F14). Records a durable D1 `pending_unlink_revocations` outbox row
+/// atomically with the `DELETE FROM user_identities` so retries remain exact even across
+/// lost DO acknowledgements or nonzero `revoked_all_before` cutoffs (F10), and rotates the
+/// caller's session ONLY onto a remaining login identity without ever promoting assurance (F6).
 pub async fn unlink_identity(
     st: &AppState,
     cookies: &Cookies,
@@ -1166,27 +1298,83 @@ pub async fn unlink_identity(
 ) -> Result<bool, Response> {
     let identities = list_user_identities(st, &active.user_id).await?;
     let unlinked_key = format!("{provider_id}|{issuer}|{subject}");
+    let db = st.env.d1(crate::D1_BINDING).map_err(|_| internal_err())?;
 
     let Some(target) = identities.iter().find(|i| {
         i.provider_id == provider_id && i.issuer == issuer && i.subject == subject
     }) else {
-        // Retryable revocation path (F10): if an earlier unlink deleted the D1 row
-        // and then failed to reach `UserAccount` DO, repeating the unlink completes
-        // revoking any lingering active sessions bound to `unlinked_key` atomically!
-        let is_oidc_strict = provider_id == AuthProviderId::OidcAgeAssurance.as_str();
+        // Retryable revocation path (F10):
+        // 1) First check `pending_unlink_revocations` (written atomically with the D1 delete).
+        //    - If pending (`completed_at IS NULL`): replay the EXACT stored DO revocation
+        //      request via `op_id`, verify caller session liveness (propagating DO errors as
+        //      `503` without clearing the cookie or acknowledging), and ONLY THEN mark the
+        //      outbox row completed by exact `op_id`.
+        //    - If already completed (`completed_at IS NOT NULL`): a prior unlink (or concurrent
+        //      relink) already acknowledged DO revocation via `op_id`. NEVER fall through to
+        //      the un-idempotent `op_id: None` pre-0008 fallback (which could revoke newly
+        //      issued sessions after a relink!). Only clear the cookie if caller's own session
+        //      was revoked by that completed unlink; otherwise return `404 Not Found`.
+        if let Some(pending) =
+            load_pending_unlink_revocation(&db, &active.user_id, provider_id, issuer, subject)
+                .await?
+        {
+            if pending.is_pending() {
+                let pending_op_id = pending.op_id.clone();
+                let pending_req = pending.into_revoke_req();
+                do_client::do_session_revoke_all(&st.env, &active.do_key, &pending_req)
+                    .await
+                    .map_err(|e| {
+                        worker::console_error!(
+                            "unlink pending-outbox DO session revoke failed: {e:?}"
+                        );
+                        api_err(
+                            StatusCode::SERVICE_UNAVAILABLE,
+                            "could not revoke sessions for unlinked identity; please retry",
+                        )
+                    })?;
+                let cleared = finalize_unlink_retry_caller_session(st, cookies, active).await?;
+                mark_pending_unlink_revocation_completed(
+                    &db,
+                    &active.user_id,
+                    provider_id,
+                    issuer,
+                    subject,
+                    &pending_op_id,
+                )
+                .await;
+                return Ok(cleared);
+            }
+            let cleared = finalize_unlink_retry_caller_session(st, cookies, active).await?;
+            if cleared {
+                return Ok(true);
+            }
+            return Err(api_err(StatusCode::NOT_FOUND, "linked identity not found"));
+        }
+
+        // 2) Historical pre-0008 fallback retry path when no outbox row exists:
+        //    - Never invalidate legacy cookies if `active.do_key` is still linked or if
+        //      `(provider_id, issuer)` does not match the configured or historical legacy
+        //      wallet format.
+        //    - Never revoke `strict_only` / caller's `active.sid` for an unknown unrecorded OIDC
+        //      subject; only revoke active v2 sessions actually bound to `unlinked_key`.
+        let fallback_invalidate_legacy = can_fallback_invalidate_legacy(
+            provider_id,
+            issuer,
+            subject,
+            &active.do_key,
+            st.chain_id,
+            &identities,
+        );
         let rev = do_client::do_session_revoke_all(
             &st.env,
             &active.do_key,
             &SessionRevokeAllReq {
                 identity_key: Some(unlinked_key.clone()),
-                strict_only: is_oidc_strict,
-                revoke_sid: if is_oidc_strict {
-                    active.sid.clone()
-                } else {
-                    None
-                },
-                invalidate_legacy: subject == active.do_key,
+                strict_only: false,
+                revoke_sid: None,
+                invalidate_legacy: fallback_invalidate_legacy,
                 actor: None,
+                op_id: None,
             },
         )
         .await
@@ -1197,18 +1385,12 @@ pub async fn unlink_identity(
                 "could not revoke sessions for unlinked identity; please retry",
             )
         })?;
-        if rev.revoked > 0 {
-            if let Some(sid) = active.sid.as_deref()
-                && do_client::do_session_info(&st.env, &active.do_key, sid)
-                    .await
-                    .ok()
-                    .flatten()
-                    .is_none_or(|info| !info.active)
-            {
-                cookies.add(session::clear_session_cookie());
-                return Ok(true);
-            }
-            return Ok(false);
+        if unlink_retry_had_effect(
+            false,
+            rev.revoked,
+            fallback_invalidate_legacy && rev.legacy_invalidated,
+        ) {
+            return finalize_unlink_retry_caller_session(st, cookies, active).await;
         }
         return Err(api_err(StatusCode::NOT_FOUND, "linked identity not found"));
     };
@@ -1239,37 +1421,123 @@ pub async fn unlink_identity(
         None
     };
 
-    // Atomic guarded DELETE (F14): concurrent unlinks can NEVER delete the final login identity!
-    let db = st.env.d1(crate::D1_BINDING).map_err(|_| internal_err())?;
-    let del_res = db
-        .prepare(
-            "DELETE FROM user_identities \
-             WHERE user_id = ?1 AND provider_id = ?2 AND issuer = ?3 AND subject = ?4 \
-               AND ( \
-                 purpose != 'login' \
-                 OR (SELECT COUNT(*) FROM user_identities WHERE user_id = ?1 AND purpose = 'login') > 1 \
-               )",
-        )
-        .bind(&[
-            active.user_id.as_str().into(),
-            provider_id.into(),
-            issuer.into(),
-            subject.into(),
-        ])
-        .map_err(|_| internal_err())?
-        .run()
-        .await
-        .map_err(|e| {
-            worker::console_error!("unlink_identity delete failed: {e:?}");
-            internal_err()
-        })?;
+    let needs_rotation = unlink_requires_strict_revocation(
+        target.assurance_level,
+        &unlinked_key,
+        cur_info.as_ref().map(|i| i.identity_key.as_str()),
+    );
+    let revoke_identity_key = (target.purpose == "login").then(|| unlinked_key.clone());
+    let revoke_strict = needs_rotation && target.assurance_level == AssuranceLevel::Verified18;
+    let revoke_caller_sid = if needs_rotation {
+        active.sid.clone()
+    } else {
+        None
+    };
+    let invalidate_legacy = target.purpose == "login" && subject == active.do_key;
+    let needs_do_revoke = revoke_identity_key.is_some()
+        || revoke_strict
+        || revoke_caller_sid.is_some()
+        || invalidate_legacy;
 
-    let deleted_rows = del_res
-        .meta()
-        .ok()
-        .flatten()
-        .and_then(|m| m.changes)
-        .unwrap_or(0);
+    // Atomic guarded DELETE (F14) + durable outbox record (F10): concurrent unlinks can NEVER
+    // delete the final login identity, and `pending_unlink_revocations` is inserted IF AND ONLY
+    // IF the guarded row exists and passes the >1-login check in the same SQLite transaction.
+    // If `0008_pending_unlink_revocations.sql` is not yet applied, fail closed with `503` BEFORE
+    // deleting a known identity so partial unrecorded revocations can never occur.
+    let now_ts = session::now_secs() as i64;
+    let revoke_op_id = needs_do_revoke.then(|| uuid::Uuid::new_v4().to_string());
+    let deleted_rows = if let Some(op_id) = revoke_op_id.as_deref() {
+        let stmt_pending = db
+            .prepare(
+                "INSERT OR REPLACE INTO pending_unlink_revocations \
+                 (user_id, provider_id, issuer, subject, op_id, identity_key, strict_only, revoke_sid, invalidate_legacy, created_at, completed_at) \
+                 SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, NULL \
+                 FROM user_identities \
+                 WHERE user_id = ?1 AND provider_id = ?2 AND issuer = ?3 AND subject = ?4 \
+                   AND ( \
+                     purpose != 'login' \
+                     OR (SELECT COUNT(*) FROM user_identities WHERE user_id = ?1 AND purpose = 'login') > 1 \
+                   )",
+            )
+            .bind(&[
+                active.user_id.as_str().into(),
+                provider_id.into(),
+                issuer.into(),
+                subject.into(),
+                op_id.into(),
+                opt_str_js(revoke_identity_key.as_deref()),
+                (if revoke_strict { 1.0 } else { 0.0 }).into(),
+                opt_str_js(revoke_caller_sid.as_deref()),
+                (if invalidate_legacy { 1.0 } else { 0.0 }).into(),
+                (now_ts as f64).into(),
+            ])
+            .map_err(|_| internal_err())?;
+        let stmt_delete = db
+            .prepare(
+                "DELETE FROM user_identities \
+                 WHERE user_id = ?1 AND provider_id = ?2 AND issuer = ?3 AND subject = ?4 \
+                   AND ( \
+                     purpose != 'login' \
+                     OR (SELECT COUNT(*) FROM user_identities WHERE user_id = ?1 AND purpose = 'login') > 1 \
+                   )",
+            )
+            .bind(&[
+                active.user_id.as_str().into(),
+                provider_id.into(),
+                issuer.into(),
+                subject.into(),
+            ])
+            .map_err(|_| internal_err())?;
+        match db.batch(vec![stmt_pending, stmt_delete]).await {
+            Ok(results) => results
+                .get(1)
+                .and_then(|r| r.meta().ok().flatten())
+                .and_then(|m| m.changes)
+                .unwrap_or(0),
+            Err(e) if is_missing_pending_unlink_table_err(&format!("{e:?}")) => {
+                worker::console_error!(
+                    "unlink_identity blocked: migration 0008 (pending_unlink_revocations) not applied"
+                );
+                return Err(api_err(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "identity unlinking is temporarily unavailable pending database migration; please retry shortly",
+                ));
+            }
+            Err(e) => {
+                worker::console_error!("unlink_identity batch delete failed: {e:?}");
+                return Err(internal_err());
+            }
+        }
+    } else {
+        // Payment-only delete path: MUST assert `purpose = 'payment'` atomically so a
+        // concurrent wallet promotion (`payment` -> `login`) can NEVER delete a login
+        // identity without recording its durable revocation outbox row.
+        let del_res = db
+            .prepare(
+                "DELETE FROM user_identities \
+                 WHERE user_id = ?1 AND provider_id = ?2 AND issuer = ?3 AND subject = ?4 \
+                   AND purpose = 'payment'",
+            )
+            .bind(&[
+                active.user_id.as_str().into(),
+                provider_id.into(),
+                issuer.into(),
+                subject.into(),
+            ])
+            .map_err(|_| internal_err())?
+            .run()
+            .await
+            .map_err(|e| {
+                worker::console_error!("unlink_identity delete failed: {e:?}");
+                internal_err()
+            })?;
+        del_res
+            .meta()
+            .ok()
+            .flatten()
+            .and_then(|m| m.changes)
+            .unwrap_or(0)
+    };
     if deleted_rows == 0 {
         if target.purpose == "login" {
             return Err(api_err(
@@ -1292,28 +1560,10 @@ pub async fn unlink_identity(
         let _ = stmt.run().await;
     }
 
-    let needs_rotation = unlink_requires_strict_revocation(
-        target.assurance_level,
-        &unlinked_key,
-        cur_info.as_ref().map(|i| i.identity_key.as_str()),
-    );
-    let revoke_identity_key = (target.purpose == "login").then(|| unlinked_key.clone());
-    let revoke_strict = needs_rotation && target.assurance_level == AssuranceLevel::Verified18;
-    let revoke_caller_sid = if needs_rotation {
-        active.sid.clone()
-    } else {
-        None
-    };
-    let invalidate_legacy = target.purpose == "login" && subject == active.do_key;
-
     // Perform ALL required DO session revocations (bound identity, strict 18+, caller's
     // active sid on rotation, and legacy cutover cookies when unlinking the legacy wallet)
-    // in ONE atomic DO RPC (Cycle 2 B-2 / F10).
-    if revoke_identity_key.is_some()
-        || revoke_strict
-        || revoke_caller_sid.is_some()
-        || invalidate_legacy
-    {
+    // in ONE atomic, idempotent (`op_id`-receipted) DO RPC (Cycle 2 B-2 / F10).
+    if let Some(op_id) = revoke_op_id {
         do_client::do_session_revoke_all(
             &st.env,
             &active.do_key,
@@ -1323,6 +1573,7 @@ pub async fn unlink_identity(
                 revoke_sid: revoke_caller_sid,
                 invalidate_legacy,
                 actor: None,
+                op_id: Some(op_id.clone()),
             },
         )
         .await
@@ -1333,6 +1584,15 @@ pub async fn unlink_identity(
                 "identity removed, but session revocation failed; retry the unlink to complete revocation",
             )
         })?;
+        mark_pending_unlink_revocation_completed(
+            &db,
+            &active.user_id,
+            provider_id,
+            issuer,
+            subject,
+            &op_id,
+        )
+        .await;
     }
 
     if needs_rotation {
@@ -1516,6 +1776,179 @@ fn opt_u64_js(v: Option<u64>) -> JsValue {
         Some(n) => (n as f64).into(),
         None => JsValue::NULL,
     }
+}
+
+#[derive(Debug, Clone, Deserialize)]
+struct PendingUnlinkRevocationRow {
+    op_id: String,
+    identity_key: Option<String>,
+    strict_only: i64,
+    revoke_sid: Option<String>,
+    invalidate_legacy: i64,
+    #[serde(default)]
+    completed_at: Option<i64>,
+}
+
+impl PendingUnlinkRevocationRow {
+    fn is_pending(&self) -> bool {
+        self.completed_at.is_none()
+    }
+
+    fn into_revoke_req(self) -> SessionRevokeAllReq {
+        SessionRevokeAllReq {
+            identity_key: self.identity_key,
+            strict_only: self.strict_only != 0,
+            revoke_sid: self.revoke_sid,
+            invalidate_legacy: self.invalidate_legacy != 0,
+            actor: None,
+            op_id: Some(self.op_id),
+        }
+    }
+}
+
+fn is_missing_pending_unlink_table_err(msg: &str) -> bool {
+    let lower = msg.to_ascii_lowercase();
+    lower.contains("no such table") && lower.contains("pending_unlink_revocations")
+}
+
+async fn load_pending_unlink_revocation(
+    db: &worker::D1Database,
+    user_id: &str,
+    provider_id: &str,
+    issuer: &str,
+    subject: &str,
+) -> Result<Option<PendingUnlinkRevocationRow>, Response> {
+    let res = db
+        .prepare(
+            "SELECT op_id, identity_key, strict_only, revoke_sid, invalidate_legacy, completed_at \
+             FROM pending_unlink_revocations \
+             WHERE user_id = ?1 AND provider_id = ?2 AND issuer = ?3 AND subject = ?4 \
+             LIMIT 1",
+        )
+        .bind(&[
+            user_id.into(),
+            provider_id.into(),
+            issuer.into(),
+            subject.into(),
+        ])
+        .map_err(|_| internal_err())?
+        .first::<PendingUnlinkRevocationRow>(None)
+        .await;
+    match res {
+        Ok(row) => Ok(row),
+        Err(e) if is_missing_pending_unlink_table_err(&format!("{e:?}")) => Ok(None),
+        Err(e) => {
+            worker::console_error!("load_pending_unlink_revocation failed: {e:?}");
+            Err(internal_err())
+        }
+    }
+}
+
+async fn mark_pending_unlink_revocation_completed(
+    db: &worker::D1Database,
+    user_id: &str,
+    provider_id: &str,
+    issuer: &str,
+    subject: &str,
+    op_id: &str,
+) {
+    let now = session::now_secs() as f64;
+    if let Ok(stmt) = db
+        .prepare(
+            "UPDATE pending_unlink_revocations \
+             SET completed_at = ?6 \
+             WHERE user_id = ?1 AND provider_id = ?2 AND issuer = ?3 AND subject = ?4 \
+               AND op_id = ?5 AND completed_at IS NULL",
+        )
+        .bind(&[
+            user_id.into(),
+            provider_id.into(),
+            issuer.into(),
+            subject.into(),
+            op_id.into(),
+            now.into(),
+        ])
+        && let Err(e) = stmt.run().await
+    {
+        let msg = format!("{e:?}");
+        if !is_missing_pending_unlink_table_err(&msg) {
+            worker::console_warn!("mark_pending_unlink_revocation_completed failed: {msg}");
+        }
+    }
+}
+
+async fn finalize_unlink_retry_caller_session(
+    st: &AppState,
+    cookies: &Cookies,
+    active: &ActiveSession,
+) -> Result<bool, Response> {
+    // Note: `identity_unlink` enforces `require_recent_auth` before calling `unlink_identity`,
+    // which rejects `sid == None` with `403`, so callers here always have a revocable v2 `sid`.
+    // Propagate transient DO errors as `503` instead of clearing an unaffected caller's cookie.
+    if let Some(sid) = active.sid.as_deref() {
+        let info = do_client::do_session_info(&st.env, &active.do_key, sid)
+            .await
+            .map_err(|e| {
+                worker::console_error!("unlink retry caller session-info failed: {e:?}");
+                api_err(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "could not verify caller session status after unlink; please retry",
+                )
+            })?;
+        if info.is_none_or(|info| !info.active) {
+            cookies.add(session::clear_session_cookie());
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// Whether `(provider_id, issuer)` matches the canonical legacy wallet provider for `do_key`.
+/// Legacy wallet accounts have `do_key` equal to their EVM (`0x...`) or Solana base58 address
+/// (never `usr:...`). EVM wallets accept both the historical backfill issuer (`eip155:1`) and
+/// the deployment's configured `eip155:{chain_id}` issuer.
+fn is_legacy_wallet_provider_for_do_key(
+    provider_id: &str,
+    issuer: &str,
+    do_key: &str,
+    chain_id: u64,
+) -> bool {
+    if do_key.is_empty() || do_key.starts_with("usr:") {
+        return false;
+    }
+    if do_key.starts_with("0x") {
+        provider_id == "siwe"
+            && (issuer == "eip155:1" || issuer == format!("eip155:{chain_id}"))
+    } else {
+        provider_id == "siws" && issuer == "solana:mainnet"
+    }
+}
+
+/// Pre-0008 fallback guard: only allow `invalidate_legacy = true` on a retry without a pending
+/// outbox row when `subject == do_key`, `(provider_id, issuer)` matches the configured or
+/// historical legacy wallet provider, AND no row with `subject == do_key` remains linked.
+fn can_fallback_invalidate_legacy(
+    provider_id: &str,
+    issuer: &str,
+    subject: &str,
+    do_key: &str,
+    chain_id: u64,
+    identities: &[IdentityView],
+) -> bool {
+    subject == do_key
+        && is_legacy_wallet_provider_for_do_key(provider_id, issuer, do_key, chain_id)
+        && !identities.iter().any(|i| i.subject == do_key)
+}
+
+/// Retryable unlink revocation succeeds if a durable pending outbox row existed (covering lost
+/// DO acks, nonzero `revoked_all_before`, and older DO responses), OR (in the pre-0008 fallback)
+/// at least one active v2 session was revoked or legacy cutover cookies were newly invalidated.
+fn unlink_retry_had_effect(
+    had_pending_outbox: bool,
+    revoked: u64,
+    legacy_invalidated: bool,
+) -> bool {
+    had_pending_outbox || revoked > 0 || legacy_invalidated
 }
 
 #[cfg(test)]
@@ -1828,5 +2261,162 @@ mod tests {
             ctx: site_access::SessionContext::default(),
         };
         assert!(ensure_revocable_v2_session(v2_active).is_ok());
+    }
+
+    #[test]
+    fn unlink_retry_outbox_and_fallback_prevent_false_success_and_false_404() {
+        let legacy_evm = "0x1111111111111111111111111111111111111111";
+        let legacy_sol = "4Nd1mBQtrMJVYVfKf2PJy9NZUZdTAsp7D4xWLs4gDB4T";
+        let still_linked_identities = vec![
+            IdentityView {
+                provider_id: "siwe".into(),
+                issuer: "eip155:1".into(),
+                subject: legacy_evm.into(),
+                purpose: "login".into(),
+                label: Some("Ethereum wallet".into()),
+                verified_email: None,
+                assurance_level: AssuranceLevel::None,
+                assurance_method: None,
+                assurance_verified_at: None,
+                assurance_expires_at: None,
+                created_at: 1_700_000_000,
+            },
+            IdentityView {
+                provider_id: "google".into(),
+                issuer: "https://accounts.google.com".into(),
+                subject: "sub-123".into(),
+                purpose: "login".into(),
+                label: Some("Google".into()),
+                verified_email: Some("a@example.com".into()),
+                assurance_level: AssuranceLevel::None,
+                assurance_method: None,
+                assurance_verified_at: None,
+                assurance_expires_at: None,
+                created_at: 1_700_000_100,
+            },
+        ];
+
+        // 1. Bogus provider/issuer with `subject == active.do_key` while wallet is STILL linked
+        //    MUST NOT trigger `invalidate_legacy` (prevents false 200 `unlinked: true`).
+        assert!(!can_fallback_invalidate_legacy(
+            "bogus",
+            "bogus",
+            legacy_evm,
+            legacy_evm,
+            8453,
+            &still_linked_identities
+        ));
+        assert!(!can_fallback_invalidate_legacy(
+            "siwe",
+            "wrong-issuer",
+            legacy_evm,
+            legacy_evm,
+            8453,
+            &still_linked_identities
+        ));
+        assert!(!can_fallback_invalidate_legacy(
+            "siwe",
+            "eip155:1",
+            legacy_evm,
+            legacy_evm,
+            8453,
+            &still_linked_identities
+        ));
+
+        // 2. Once the legacy wallet row IS removed from `user_identities`, BOTH historical
+        //    `eip155:1` and configured `eip155:{chain_id}` (e.g. Base `8453`) pass fallback
+        //    guard, while unconfigured chains, wrong issuers, or `usr:` DO keys stay rejected.
+        let after_delete = vec![still_linked_identities[1].clone()];
+        assert!(can_fallback_invalidate_legacy(
+            "siwe",
+            "eip155:1",
+            legacy_evm,
+            legacy_evm,
+            8453,
+            &after_delete
+        ));
+        assert!(can_fallback_invalidate_legacy(
+            "siwe",
+            "eip155:8453",
+            legacy_evm,
+            legacy_evm,
+            8453,
+            &after_delete
+        ));
+        assert!(!can_fallback_invalidate_legacy(
+            "siwe",
+            "eip155:137",
+            legacy_evm,
+            legacy_evm,
+            8453,
+            &after_delete
+        ));
+        assert!(!can_fallback_invalidate_legacy(
+            "siwe",
+            "wrong-issuer",
+            legacy_evm,
+            legacy_evm,
+            8453,
+            &after_delete
+        ));
+        assert!(can_fallback_invalidate_legacy(
+            "siws",
+            "solana:mainnet",
+            legacy_sol,
+            legacy_sol,
+            8453,
+            &after_delete
+        ));
+        assert!(!can_fallback_invalidate_legacy(
+            "siws",
+            "solana:mainnet",
+            "usr:550e8400-e29b-41d4-a716-446655440000",
+            "usr:550e8400-e29b-41d4-a716-446655440000",
+            8453,
+            &after_delete
+        ));
+
+        // 3. With a durable `pending_unlink_revocations` row (v2 caller on Google retrying unlink
+        //    of removed legacy wallet with 0 bound v2 sessions), retry carries the exact `op_id`
+        //    for DO receipt idempotency and succeeds even if `revoked == 0` AND
+        //    `legacy_invalidated == false`.
+        let pending = PendingUnlinkRevocationRow {
+            op_id: "op-unlink-1".into(),
+            identity_key: Some(format!("siwe|eip155:1|{legacy_evm}")),
+            strict_only: 0,
+            revoke_sid: None,
+            invalidate_legacy: 1,
+            completed_at: None,
+        };
+        assert!(pending.is_pending());
+        let completed = PendingUnlinkRevocationRow {
+            completed_at: Some(1_750_000_000),
+            ..pending.clone()
+        };
+        assert!(!completed.is_pending());
+        let req = pending.into_revoke_req();
+        assert_eq!(req.op_id.as_deref(), Some("op-unlink-1"));
+        assert_eq!(
+            req.identity_key.as_deref(),
+            Some("siwe|eip155:1|0x1111111111111111111111111111111111111111")
+        );
+        assert!(!req.strict_only);
+        assert!(req.revoke_sid.is_none());
+        assert!(req.invalidate_legacy);
+        assert!(unlink_retry_had_effect(true, 0, false));
+
+        // 4. Without a pending row (e.g. after pending row is deleted on ack, or nonexistent target):
+        //    succeeds only when v2 sessions were revoked or guarded fallback newly invalidated legacy.
+        assert!(unlink_retry_had_effect(false, 1, false));
+        assert!(unlink_retry_had_effect(false, 0, true));
+        assert!(!unlink_retry_had_effect(false, 0, false));
+
+        // 5. Rolling-deploy missing-table detector matches only `pending_unlink_revocations`.
+        assert!(is_missing_pending_unlink_table_err(
+            "D1_ERROR: no such table: pending_unlink_revocations"
+        ));
+        assert!(!is_missing_pending_unlink_table_err(
+            "D1_ERROR: no such table: user_identities"
+        ));
     }
 }

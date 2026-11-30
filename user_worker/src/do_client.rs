@@ -62,11 +62,21 @@ pub struct SessionRevokeAllReq {
     /// Optional admin actor email recorded in DO `admin_events` audit log.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub actor: Option<String>,
+    /// Optional idempotency operation ID persisted in DO `session_revoke_ops` so
+    /// replaying a lost-ack revocation returns the stored receipt without revoking
+    /// newly issued sessions.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub op_id: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SessionRevokeAllResp {
     pub revoked: u64,
+    /// `true` when `revoked_all_before` transitioned from `0` to a nonzero cutoff,
+    /// invalidating legacy (`sid: None`) cutover cookies for the first time even when
+    /// zero active v2 sessions existed.
+    #[serde(default)]
+    pub legacy_invalidated: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

@@ -275,7 +275,14 @@ pub async fn verify(
         if let Err(r) = identity::require_recent_auth(&st, &active).await {
             return r;
         }
-        if let Err(r) = identity::link_identity_atomic(&st, &active.user_id, &ident, "login").await
+        if let Err(r) = identity::link_identity_atomic(
+            &st,
+            &active.user_id,
+            &ident,
+            "login",
+            active.sid.as_deref(),
+        )
+        .await
         {
             return r;
         }

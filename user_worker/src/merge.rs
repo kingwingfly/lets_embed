@@ -868,8 +868,14 @@ pub async fn start_wallet(
     match owner {
         None => {
             // Unclaimed wallet -> link directly as a `login` identity on the current account.
-            if let Err(r) =
-                identity::link_identity_atomic(&st, &active.user_id, &ident, "login").await
+            if let Err(r) = identity::link_identity_atomic(
+                &st,
+                &active.user_id,
+                &ident,
+                "login",
+                active.sid.as_deref(),
+            )
+            .await
             {
                 return r;
             }
