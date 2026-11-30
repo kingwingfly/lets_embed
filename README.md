@@ -253,6 +253,7 @@ npm ci
    - `0005_versioned_provider_secrets.sql` — revision-scoped AES-256-GCM `provider_secret_versions`
    - `0006_account_merges.sql` — `users_v2.merged_into` tombstone and `account_merges` audit ledger
    - `0007_user_hidden_items.sql` — per-user hidden / disliked (blurred) items (`user_hidden_items`)
+   - `0008_pending_unlink_revocations.sql` — durable D1 outbox for retryable DO session revocations after identity unlink (`pending_unlink_revocations`)
 
    On a **fresh** database, apply every `user_worker/migrations/[0-9][0-9][0-9][0-9]_*.sql` file in sorted order (which automatically covers `0010+` and stops immediately on any SQL error):
 

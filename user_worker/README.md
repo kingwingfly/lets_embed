@@ -114,7 +114,7 @@ A customer who signed in with Solana can pay directly from that wallet. To pay f
 1. Install build prerequisites (`rustup target add wasm32-unknown-unknown`, `cargo install --locked wasm-bindgen-cli --version 0.2.130`, `cargo install "worker-build@^0.9"`) and run `npm ci` from the repository root. All single-use auth nonces, OAuth/OIDC/Telegram transactions, Email OTP challenges, and Policy v3 snapshots live in Durable Object SQLite (`UserAccount`, `AuthChallengeDO`, `SitePolicyDO`) — no KV `NONCES` namespace is required.
 2. Configure `SIWE_DOMAIN`, `PUBLIC_URL`, `DEPLOYMENT_ID`, `RPC_URL`, `CHAIN_ID`, and `SOL_RPC_URL` in `user_worker/wrangler.toml`, and matching host/upstream settings (`ADMIN_DOMAIN`, optional `APP_ORIGIN` for catalog validation, `API_UPSTREAM`, `IMAGE_UPSTREAM`, `VIDEO_UPSTREAM`) in `admin_dashboard_worker/wrangler.toml` and `gateway_worker/wrangler.toml`. Fresh deployments start with deposits closed; configure receiving addresses in `/admin` → **Access & Pricing**.
 3. Protect ONLY the public gateway's `/admin` and `/admin/*` paths with an administrator-only Cloudflare Access policy (do NOT attach Access to public gallery routes). Put its audience in `CF_ACCESS_AUD` and allowlisted staff emails in `ADMIN_ALLOWED_EMAILS` in `gateway_worker/wrangler.toml`. (`/user/admin` is retired and returns `404`.) See [Gateway Access setup](../gateway_worker/README.md#cloudflare-access-and-deployment).
-4. Apply ALL D1 migrations in sorted order (`0001` through `0007`, plus any newer `[0-9][0-9][0-9][0-9]_*.sql` files). On an upgrading deployment, apply only the files newer than your last applied migration (SQLite `ALTER TABLE ... ADD COLUMN` statements in `0004` and `0006` should only run once):
+4. Apply ALL D1 migrations in sorted order (`0001` through `0008`, plus any newer `[0-9][0-9][0-9][0-9]_*.sql` files). On an upgrading deployment, apply only the files newer than your last applied migration (SQLite `ALTER TABLE ... ADD COLUMN` statements in `0004` and `0006` should only run once):
 
    ```sh
    npx wrangler d1 execute lets-embed --cwd user_worker --remote --file migrations/0001_users.sql
@@ -124,6 +124,7 @@ A customer who signed in with Solana can pay directly from that wallet. To pay f
    npx wrangler d1 execute lets-embed --cwd user_worker --remote --file migrations/0005_versioned_provider_secrets.sql
    npx wrangler d1 execute lets-embed --cwd user_worker --remote --file migrations/0006_account_merges.sql
    npx wrangler d1 execute lets-embed --cwd user_worker --remote --file migrations/0007_user_hidden_items.sql
+   npx wrangler d1 execute lets-embed --cwd user_worker --remote --file migrations/0008_pending_unlink_revocations.sql
    npx wrangler d1 execute lets-embed --cwd user_worker --remote --command 'SELECT MAX(revision) AS revision FROM site_settings'
    ```
 

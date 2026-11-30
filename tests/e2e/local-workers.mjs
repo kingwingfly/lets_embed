@@ -430,7 +430,8 @@ if (appliedMigrations.size === 0) {
     existingTables.has('users_v2') ||
     existingTables.has('provider_secret_versions') ||
     existingTables.has('account_merges') ||
-    existingTables.has('user_hidden_items');
+    existingTables.has('user_hidden_items') ||
+    existingTables.has('pending_unlink_revocations');
   if (hasExistingSchema) {
     const isAlreadyApplied = (filename) => {
       if (filename.startsWith('0001_')) return existingTables.has('users');
@@ -442,6 +443,7 @@ if (appliedMigrations.size === 0) {
         return usersV2Cols.has('merged_into') || existingTables.has('account_merges');
       }
       if (filename.startsWith('0007_')) return existingTables.has('user_hidden_items');
+      if (filename.startsWith('0008_')) return existingTables.has('pending_unlink_revocations');
       return false;
     };
     const nowSecs = Math.floor(Date.now() / 1000);

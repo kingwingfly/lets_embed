@@ -464,10 +464,36 @@ pub async fn callback(
                 "Recent authentication required — sign in again before linking",
             );
         }
-        if identity::link_identity_atomic(&st, &active.user_id, &ident, "login")
-            .await
-            .is_err()
+        if let Err(err_resp) = identity::link_identity_atomic(
+            &st,
+            &active.user_id,
+            &ident,
+            "login",
+            active.sid.as_deref(),
+        )
+        .await
         {
+            match err_resp.status() {
+                StatusCode::UNAUTHORIZED => {
+                    return redirect_with_error(
+                        "/user/login",
+                        "Session revoked while completing prior unlink — please sign in again",
+                    );
+                }
+                StatusCode::SERVICE_UNAVAILABLE => {
+                    return redirect_with_error(
+                        "/user/account",
+                        "Completing prior sign-out for this identity — please try linking again",
+                    );
+                }
+                StatusCode::CONFLICT => {}
+                _ => {
+                    return redirect_with_error(
+                        "/user/account",
+                        "Could not link identity right now — please try again",
+                    );
+                }
+            }
             // If this verified OAuth/OIDC identity already belongs to a DIFFERENT active account
             // as a login identity, seamlessly initiate the dual-proof Account Fusion flow!
             if let Ok(Some((other_user_id, purpose))) = crate::merge::find_identity_owner(

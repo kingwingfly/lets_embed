@@ -198,11 +198,33 @@ pub async fn link(
             );
         }
     } else {
+        // Complete any pending unlink revocation for this Solana wallet and re-verify
+        // caller's session BEFORE accepting a payment-wallet link (never discarding
+        // unrevoked login sessions from a prior unlink).
+        if let Err(r) = crate::identity::complete_pending_unlink_revocation_for_identity(
+            &st,
+            &db,
+            &active.user_id,
+            &active.do_key,
+            "siws",
+            "solana:mainnet",
+            &req.solana_address,
+            active.sid.as_deref(),
+        )
+        .await
+        {
+            return r;
+        }
         let now = session::now_secs();
         let del_stmt = match db
             .prepare(
                 "DELETE FROM user_identities \
-                 WHERE user_id = ?1 AND provider_id = 'siws' AND purpose = 'payment' AND subject != ?2",
+                 WHERE user_id = ?1 AND provider_id = 'siws' AND purpose = 'payment' AND subject != ?2 \
+                   AND NOT EXISTS ( \
+                     SELECT 1 FROM pending_unlink_revocations \
+                     WHERE user_id = ?1 AND provider_id = 'siws' AND issuer = 'solana:mainnet' AND subject = ?2 \
+                       AND completed_at IS NULL \
+                   )",
             )
             .bind(&[
                 active.user_id.as_str().into(),
@@ -216,8 +238,13 @@ pub async fn link(
                 "INSERT INTO user_identities \
                  (provider_id, issuer, subject, user_id, purpose, label, verified_email, \
                   assurance_level, assurance_method, assurance_verified_at, assurance_expires_at, created_at) \
-                 VALUES ('siws', 'solana:mainnet', ?1, ?2, 'payment', 'Linked Solana payment wallet', \
-                         NULL, 'none', NULL, NULL, NULL, ?3)",
+                 SELECT 'siws', 'solana:mainnet', ?1, ?2, 'payment', 'Linked Solana payment wallet', \
+                        NULL, 'none', NULL, NULL, NULL, ?3 \
+                 WHERE NOT EXISTS ( \
+                   SELECT 1 FROM pending_unlink_revocations \
+                   WHERE user_id = ?2 AND provider_id = 'siws' AND issuer = 'solana:mainnet' AND subject = ?1 \
+                     AND completed_at IS NULL \
+                 )",
             )
             .bind(&[
                 req.solana_address.as_str().into(),
@@ -227,16 +254,73 @@ pub async fn link(
             Ok(s) => s,
             Err(_) => return internal_error(),
         };
-        if let Err(e) = db.batch(vec![del_stmt, ins_stmt]).await {
-            let msg = format!("{e:?}").to_lowercase();
-            if msg.contains("constraint") || msg.contains("unique") {
-                return api_err(
-                    StatusCode::CONFLICT,
-                    "this identity or wallet is already linked to an account",
-                );
+        match db.batch(vec![del_stmt, ins_stmt]).await {
+            Ok(results) => {
+                let inserted = results
+                    .get(1)
+                    .and_then(|r| r.meta().ok().flatten())
+                    .and_then(|m| m.changes)
+                    .unwrap_or(0);
+                if inserted == 0 {
+                    return api_err(
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        "a concurrent unlink revocation is pending for this wallet; please retry",
+                    );
+                }
             }
-            worker::console_error!("solana_link atomic replace batch failed: {e:?}");
-            return internal_error();
+            Err(e) => {
+                let msg = format!("{e:?}").to_lowercase();
+                if msg.contains("no such table") && msg.contains("pending_unlink_revocations") {
+                    // Rolling deploy pre-0008 fallback (no outbox table exists yet).
+                    let del_fb = match db
+                        .prepare(
+                            "DELETE FROM user_identities \
+                             WHERE user_id = ?1 AND provider_id = 'siws' AND purpose = 'payment' AND subject != ?2",
+                        )
+                        .bind(&[
+                            active.user_id.as_str().into(),
+                            req.solana_address.as_str().into(),
+                        ]) {
+                        Ok(s) => s,
+                        Err(_) => return internal_error(),
+                    };
+                    let ins_fb = match db
+                        .prepare(
+                            "INSERT INTO user_identities \
+                             (provider_id, issuer, subject, user_id, purpose, label, verified_email, \
+                              assurance_level, assurance_method, assurance_verified_at, assurance_expires_at, created_at) \
+                             VALUES ('siws', 'solana:mainnet', ?1, ?2, 'payment', 'Linked Solana payment wallet', \
+                                     NULL, 'none', NULL, NULL, NULL, ?3)",
+                        )
+                        .bind(&[
+                            req.solana_address.as_str().into(),
+                            active.user_id.as_str().into(),
+                            (now as f64).into(),
+                        ]) {
+                        Ok(s) => s,
+                        Err(_) => return internal_error(),
+                    };
+                    if let Err(e2) = db.batch(vec![del_fb, ins_fb]).await {
+                        let msg2 = format!("{e2:?}").to_lowercase();
+                        if msg2.contains("constraint") || msg2.contains("unique") {
+                            return api_err(
+                                StatusCode::CONFLICT,
+                                "this identity or wallet is already linked to an account",
+                            );
+                        }
+                        worker::console_error!("solana_link fallback replace batch failed: {e2:?}");
+                        return internal_error();
+                    }
+                } else if msg.contains("constraint") || msg.contains("unique") {
+                    return api_err(
+                        StatusCode::CONFLICT,
+                        "this identity or wallet is already linked to an account",
+                    );
+                } else {
+                    worker::console_error!("solana_link atomic replace batch failed: {e:?}");
+                    return internal_error();
+                }
+            }
         }
     }
 

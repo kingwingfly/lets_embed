@@ -279,6 +279,21 @@ fn restore_hold_balance_split_with_tracking(
     restore_hold_balance_split(bal, cur_free, cur_airdrop, cost, fc, ac)
 }
 
+/// Row-level backfill promoting pre-existing `charge_holds` rows whose recorded
+/// `free_cost` or `airdrop_cost` is strictly positive (proving they were written by
+/// split-tracking code, e.g. accounts migrated intermediate -> `01e0d3a` -> current) to
+/// `split_tracked = 1`, while keeping ambiguous `(0, 0)` rows conservatively untracked
+/// (`split_tracked = 0`) so pre-split holds can NEVER launder free points into paid points.
+const CHARGE_HOLDS_BACKFILL_SPLIT_TRACKED_SQL: &str =
+    "UPDATE charge_holds SET split_tracked = 1 \
+     WHERE split_tracked = 0 AND (free_cost > 0 OR airdrop_cost > 0)";
+
+/// Pure predicate mirroring [`CHARGE_HOLDS_BACKFILL_SPLIT_TRACKED_SQL`].
+#[cfg(test)]
+fn should_backfill_split_tracked(split_tracked: i64, free_cost: i64, airdrop_cost: i64) -> bool {
+    split_tracked == 0 && (free_cost > 0 || airdrop_cost > 0)
+}
+
 /// Conservatively clamp KV buckets back into invariant (`free + airdrop <= balance`) when
 /// committing a pre-upgrade legacy hold (`split_tracked == false`), without ever reducing
 /// `min(free, balance)` or `min(airdrop, balance - free)` so `paid_balance` can never increase.
@@ -1799,24 +1814,29 @@ impl UserAccount {
             let cols: Vec<ColInfo> = db
                 .exec("PRAGMA table_info(charge_holds)", None)?
                 .to_array()?;
-            if !cols.iter().any(|c| c.name == "free_cost") {
+            let col_names: Vec<&str> = cols.iter().map(|c| c.name.as_str()).collect();
+            if !col_names.contains(&"free_cost") {
                 db.exec(
                     "ALTER TABLE charge_holds ADD COLUMN free_cost INTEGER NOT NULL DEFAULT 0",
                     None,
                 )?;
             }
-            if !cols.iter().any(|c| c.name == "airdrop_cost") {
+            if !col_names.contains(&"airdrop_cost") {
                 db.exec(
                     "ALTER TABLE charge_holds ADD COLUMN airdrop_cost INTEGER NOT NULL DEFAULT 0",
                     None,
                 )?;
             }
-            if !cols.iter().any(|c| c.name == "split_tracked") {
+            if !col_names.contains(&"split_tracked") {
                 db.exec(
                     "ALTER TABLE charge_holds ADD COLUMN split_tracked INTEGER NOT NULL DEFAULT 0",
                     None,
                 )?;
             }
+            // Run unconditionally even when `split_tracked` already existed so accounts
+            // migrated through intermediate -> `01e0d3a` have positive-split holds repaired,
+            // while ambiguous `(0, 0)` rows stay conservatively untracked (`split_tracked = 0`).
+            db.exec(CHARGE_HOLDS_BACKFILL_SPLIT_TRACKED_SQL, None)?;
             db.exec(
                 "CREATE TABLE IF NOT EXISTS hold_leases (\
                     lease_id TEXT PRIMARY KEY,\
@@ -4369,6 +4389,15 @@ impl UserAccount {
                     None,
                 )?;
             }
+            db.exec(
+                "CREATE TABLE IF NOT EXISTS session_revoke_ops (\
+                    op_id TEXT PRIMARY KEY,\
+                    revoked INTEGER NOT NULL,\
+                    legacy_invalidated INTEGER NOT NULL,\
+                    created_at INTEGER NOT NULL\
+                )",
+                None,
+            )?;
             self.sessions_schema_ready.set(true);
         }
         if now.saturating_sub(self.sessions_last_purge.get()) >= 300 {
@@ -4381,6 +4410,9 @@ impl UserAccount {
                 "DELETE FROM preview_budget WHERE window_start < ?1",
                 vec![current_window.into()],
             );
+            // Keep `session_revoke_ops` receipts durable (tiny ~60B rows, only written on
+            // unlinks) so an unacknowledged D1 outbox row can NEVER replay `strict_only`
+            // against newly issued sessions after a receipt expires.
             self.sessions_last_purge.set(now);
         }
         Ok(db)
@@ -4533,10 +4565,16 @@ impl UserAccount {
             let detail = admin_event_detail_session_revoke(&req.sid, &actor);
             self.record_admin_event("session_revoke", &actor, &detail, now);
         }
-        json(&SessionRevokeAllResp { revoked: affected }, 200)
+        json(
+            &SessionRevokeAllResp {
+                revoked: affected,
+                legacy_invalidated: false,
+            },
+            200,
+        )
     }
 
-    fn revoke_all_sessions_internal(&self, req: &SessionRevokeAllReq) -> Result<u64> {
+    fn revoke_all_sessions_internal(&self, req: &SessionRevokeAllReq) -> Result<(u64, bool)> {
         let now = now_secs() as i64;
         let legacy_cutoff = now.max(1);
         let db = self.ensure_session_tables(now)?;
@@ -4544,7 +4582,35 @@ impl UserAccount {
         struct CountRow {
             n: i64,
         }
+        #[derive(serde::Deserialize)]
+        struct LegacyRow {
+            revoked_all_before: i64,
+        }
+        #[derive(serde::Deserialize)]
+        struct OpReceiptRow {
+            revoked: i64,
+            legacy_invalidated: i64,
+        }
+        let op_id = req
+            .op_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        if let Some(oid) = op_id {
+            let existing: Vec<OpReceiptRow> = db
+                .exec(
+                    "SELECT revoked, legacy_invalidated FROM session_revoke_ops WHERE op_id = ?1",
+                    vec![oid.into()],
+                )?
+                .to_array()?;
+            if let Some(receipt) = existing.first() {
+                // Duplicate delivery after a lost acknowledgement: return the stored receipt
+                // without re-running `UPDATE sessions` / `strict_only` against newly issued sessions.
+                return Ok((receipt.revoked.max(0) as u64, receipt.legacy_invalidated != 0));
+            }
+        }
         let mut count: u64 = 0;
+        let mut legacy_invalidated = false;
         let has_selective = is_selective_revoke(req);
 
         if !has_selective {
@@ -4560,6 +4626,13 @@ impl UserAccount {
             )?;
             // Also invalidate any legacy cutover sessions that lack a `sid` without
             // synthesizing a fake `revoked = 1` count when zero active v2 sessions exist.
+            let prior: Vec<LegacyRow> = db
+                .exec(
+                    "SELECT revoked_all_before FROM user_safety_state WHERE id = 1",
+                    None,
+                )?
+                .to_array()?;
+            legacy_invalidated = prior.first().is_none_or(|r| r.revoked_all_before == 0);
             db.exec(
                 "INSERT INTO user_safety_state (id, revoked_all_before) VALUES (1, ?1) \
                  ON CONFLICT(id) DO UPDATE SET \
@@ -4609,6 +4682,13 @@ impl UserAccount {
                 count = count.saturating_add(c.first().map_or(0, |r| r.n.max(0) as u64));
             }
             if req.invalidate_legacy {
+                let prior: Vec<LegacyRow> = db
+                    .exec(
+                        "SELECT revoked_all_before FROM user_safety_state WHERE id = 1",
+                        None,
+                    )?
+                    .to_array()?;
+                legacy_invalidated = prior.first().is_none_or(|r| r.revoked_all_before == 0);
                 db.exec(
                     "INSERT INTO user_safety_state (id, revoked_all_before) VALUES (1, ?1) \
                      ON CONFLICT(id) DO UPDATE SET \
@@ -4617,18 +4697,36 @@ impl UserAccount {
                 )?;
             }
         }
-        Ok(count)
+        if let Some(oid) = op_id {
+            db.exec(
+                "INSERT OR IGNORE INTO session_revoke_ops \
+                 (op_id, revoked, legacy_invalidated, created_at) VALUES (?1, ?2, ?3, ?4)",
+                vec![
+                    oid.into(),
+                    (count.min(i64::MAX as u64) as i64).into(),
+                    (if legacy_invalidated { 1i64 } else { 0i64 }).into(),
+                    now.into(),
+                ],
+            )?;
+        }
+        Ok((count, legacy_invalidated))
     }
 
     fn session_revoke_all(&self, req: SessionRevokeAllReq) -> Result<Response> {
-        let revoked = self.revoke_all_sessions_internal(&req)?;
+        let (revoked, legacy_invalidated) = self.revoke_all_sessions_internal(&req)?;
         if let Some(actor) = explicit_admin_actor(req.actor.as_deref()) {
             let invalidated_legacy = !is_selective_revoke(&req) || req.invalidate_legacy;
             let detail =
                 admin_event_detail_session_revoke_all(revoked, invalidated_legacy, &actor);
             self.record_admin_event("session_revoke_all", &actor, &detail, now_secs() as i64);
         }
-        json(&SessionRevokeAllResp { revoked }, 200)
+        json(
+            &SessionRevokeAllResp {
+                revoked,
+                legacy_invalidated,
+            },
+            200,
+        )
     }
 
     fn session_info(&self, req: SessionRevokeReq) -> Result<Response> {
@@ -6787,5 +6885,38 @@ mod tests {
         //    1 paid + 0 airdrop + 99 free, 99/100 remaining -> total=99, paid floor=0, free floor=98,
         //    residue=1 capped by `paid_real=1` -> (99, 1, 0, 98).
         assert_eq!(prorated_refund_split(100, 1, 0, 100, 99), (99, 1, 0, 98));
+    }
+
+    #[test]
+    fn split_tracked_backfill_repairs_positive_split_rows_without_promoting_ambiguous_zero_rows() {
+        // Pre-split hold surviving an intermediate schema (`free_cost=0, airdrop_cost=0, split_tracked=0`):
+        // MUST stay untracked (`false`) so release cannot launder free points into paid points.
+        assert!(!should_backfill_split_tracked(0, 0, 0));
+        let (b, f, a) = restore_hold_balance_split_with_tracking(60, 100, 0, 40, 0, 0, false);
+        assert_eq!((b, f, a), (100, 100, 0));
+        assert_eq!(compute_balance_split(b, f, a), (0, 0, 100));
+
+        // Hold migrated intermediate -> `01e0d3a` with `airdrop_cost=40, split_tracked=0`:
+        // MUST be promoted to tracked (`true`) even when `split_tracked` column already exists,
+        // so release restores the exact 40 airdrop points instead of free points.
+        assert!(should_backfill_split_tracked(0, 0, 40));
+        let (ba, fa, aa) = restore_hold_balance_split_with_tracking(60, 0, 60, 40, 0, 40, true);
+        assert_eq!((ba, fa, aa), (100, 0, 100));
+        assert_eq!(compute_balance_split(ba, fa, aa), (0, 100, 0));
+
+        // Hold with positive `free_cost`: promoted to tracked (`true`).
+        assert!(should_backfill_split_tracked(0, 25, 0));
+        assert!(should_backfill_split_tracked(0, 10, 30));
+
+        // Already-tracked rows need no backfill update.
+        assert!(!should_backfill_split_tracked(1, 0, 0));
+        assert!(!should_backfill_split_tracked(1, 0, 40));
+
+        // Verify the runtime SQL enforces the exact same predicate.
+        assert!(CHARGE_HOLDS_BACKFILL_SPLIT_TRACKED_SQL.contains("SET split_tracked = 1"));
+        assert!(
+            CHARGE_HOLDS_BACKFILL_SPLIT_TRACKED_SQL
+                .contains("WHERE split_tracked = 0 AND (free_cost > 0 OR airdrop_cost > 0)")
+        );
     }
 }
