@@ -1236,6 +1236,47 @@ try {
       JSON.stringify({ hideResult, hiddenTabCheck, unhideCheck, coversAfterUnhide })
     );
 
+    // 5h2. Main-site AccountWidget `.web-account-action--device-login` deep-links and scrolls to Sessions & Cross-Device Transfer
+    const deviceLoginHref = await evalJs(`
+      const trigger = document.querySelector('.web-account-trigger');
+      if (!trigger) throw new Error('AccountWidget trigger not found');
+      trigger.click();
+      await new Promise(r => setTimeout(r, 200));
+      const link = document.querySelector('a.web-account-action.web-account-action--device-login');
+      if (!link) throw new Error('web-account-action--device-login link not found');
+      return link.getAttribute('href') || '';
+    `);
+    await navigate(
+      `${ORIGIN}${deviceLoginHref}`,
+      `document.getElementById('device-login') !== null`
+    );
+    await sleep(300);
+    const deviceLoginAnchor = await evalJs(`
+      const el = document.getElementById('device-login');
+      if (!el) return { exists: false };
+      const rect = el.getBoundingClientRect();
+      return {
+        exists: true,
+        hash: window.location.hash,
+        hasHeading: el.innerText.includes('Sessions & Cross-Device Transfer'),
+        scrollMarginTop: getComputedStyle(el).scrollMarginTop,
+        scrollY: Math.round(window.scrollY),
+        top: Math.round(rect.top),
+        inViewport: rect.top >= 0 && rect.top < window.innerHeight,
+      };
+    `);
+    check(
+      '5h2. Main-site device-login action scrolls to #device-login (Sessions & Cross-Device Transfer)',
+      deviceLoginHref === '/user/account#device-login' &&
+        deviceLoginAnchor.exists &&
+        deviceLoginAnchor.hash === '#device-login' &&
+        deviceLoginAnchor.hasHeading &&
+        deviceLoginAnchor.scrollMarginTop === '84px' &&
+        deviceLoginAnchor.scrollY > 0 &&
+        deviceLoginAnchor.inViewport,
+      JSON.stringify({ deviceLoginHref, deviceLoginAnchor })
+    );
+
     // 5i. Admin `/admin#accounts` 4-tab Manage Account Modal + Airdrop credit (#78)
     // Fetch the created SIWS account's exact `user_id` from `/user/api/me` before mutating
     // in `/admin#accounts` so we never click a stale unfiltered row or airdrop the wrong user.

@@ -642,12 +642,25 @@ pub fn current_hash() -> String {
         .unwrap_or_default()
 }
 
-pub fn scroll_to_element(id: &str) {
+fn try_scroll_into_view(id: &str) -> bool {
     if let Some(el) = web_sys::window()
         .and_then(|w| w.document())
         .and_then(|d| d.get_element_by_id(id))
     {
         el.scroll_into_view();
+        true
+    } else {
+        false
+    }
+}
+
+pub fn scroll_to_element(id: &str) {
+    let _ = try_scroll_into_view(id);
+    if web_sys::window().is_some() {
+        let target_id = id.to_string();
+        leptos::prelude::request_animation_frame(move || {
+            let _ = try_scroll_into_view(&target_id);
+        });
     }
 }
 

@@ -29,6 +29,22 @@ fn is_legacy_hidden_hash(raw_hash: &str) -> bool {
     raw_hash.trim().eq_ignore_ascii_case("#hidden")
 }
 
+/// Resolve supported `/user/account#<hash>` fragments to their target DOM element ID.
+fn account_hash_target_id(raw_hash: &str) -> Option<&'static str> {
+    match raw_hash.trim().to_ascii_lowercase().as_str() {
+        "#age-confirm" => Some("age-confirm"),
+        "#terms" => Some("terms"),
+        "#content-safety" => Some("content-safety"),
+        "#topup" => Some("topup"),
+        "#billing-prefs" => Some("billing-prefs"),
+        "#linked-identities" => Some("linked-identities"),
+        "#device-login" | "#sessions" | "#device-transfer" | "#cross-device-transfer" => {
+            Some("device-login")
+        }
+        _ => None,
+    }
+}
+
 fn assurance_label(level: AssuranceLevel) -> (&'static str, &'static str) {
     match level {
         AssuranceLevel::Verified18 => ("Verified 18+", "u-badge u-badge--ok"),
@@ -419,6 +435,7 @@ pub fn AccountPage() -> impl IntoView {
     let pending_switcher_after_age = RwSignal::new(None::<PolicyRef>);
     let pending_switcher_label = RwSignal::new(None::<String>);
     let hash_handled = RwSignal::new(false);
+    let initial_payments_scroll_done = RwSignal::new(false);
 
     // Top-up checkout state
     let selected_asset = RwSignal::new("ethereum:eth".to_string());
@@ -455,7 +472,16 @@ pub fn AccountPage() -> impl IntoView {
                 }
             }
             if let Ok(rows) = api::get_json::<Vec<PaymentRow>>("/user/api/payments").await {
+                let had_rows = !rows.is_empty();
                 let _ = payments.try_set(rows);
+                if initial_payments_scroll_done.try_get_untracked() == Some(false) {
+                    let _ = initial_payments_scroll_done.try_set(true);
+                    if had_rows
+                        && account_hash_target_id(&api::current_hash()) == Some("device-login")
+                    {
+                        api::scroll_to_element("device-login");
+                    }
+                }
             }
         });
     });
@@ -491,34 +517,20 @@ pub fn AccountPage() -> impl IntoView {
             data.strict_age_ok,
         );
         let is_self_attest = data.policy.age_policy == AgeVerificationPolicy::SelfAttestation;
-        match hash.as_str() {
-            "#age-confirm" => {
-                api::scroll_to_element("age-confirm");
-                if is_self_attest && !age_verified {
-                    open_age_gate_modal.run((None, None));
+        if let Some(target_id) = account_hash_target_id(&hash) {
+            api::scroll_to_element(target_id);
+            match target_id {
+                "age-confirm" => {
+                    if is_self_attest && !age_verified {
+                        open_age_gate_modal.run((None, None));
+                    }
                 }
+                "terms" => {
+                    age_gate_open.set(false);
+                    show_terms_modal.set(true);
+                }
+                _ => {}
             }
-            "#terms" => {
-                api::scroll_to_element("terms");
-                age_gate_open.set(false);
-                show_terms_modal.set(true);
-            }
-            "#content-safety" => {
-                api::scroll_to_element("content-safety");
-            }
-            "#topup" => {
-                api::scroll_to_element("topup");
-            }
-            "#billing-prefs" => {
-                api::scroll_to_element("billing-prefs");
-            }
-            "#linked-identities" => {
-                api::scroll_to_element("linked-identities");
-            }
-            "#device-login" => {
-                api::scroll_to_element("device-login");
-            }
-            _ => {}
         }
     });
 
@@ -2502,8 +2514,11 @@ pub fn AccountPage() -> impl IntoView {
                                 </section>
 
                                 // 6. Device Transfer & Session Security
-                                <section class="u-card">
+                                <section id="device-login" class="u-card">
                                     <h2>"Sessions & Cross-Device Transfer"</h2>
+                                    <p class="u-sub">
+                                        "Create a one-time QR code or transfer code to sign in on your phone or another browser, or sign out of all active devices."
+                                    </p>
                                     <div class="u-row">
                                         <button
                                             type="button"
@@ -2972,9 +2987,27 @@ mod tests {
             "#linked-identities",
             "#topup",
             "#billing-prefs",
+            "#device-login",
         ] {
             assert!(!is_legacy_hidden_hash(hash));
         }
+    }
+
+    #[test]
+    fn account_hash_target_resolves_device_login_and_section_anchors() {
+        assert_eq!(account_hash_target_id("#device-login"), Some("device-login"));
+        assert_eq!(account_hash_target_id(" #DEVICE-LOGIN "), Some("device-login"));
+        assert_eq!(account_hash_target_id("#sessions"), Some("device-login"));
+        assert_eq!(account_hash_target_id("#device-transfer"), Some("device-login"));
+        assert_eq!(account_hash_target_id("#cross-device-transfer"), Some("device-login"));
+        assert_eq!(account_hash_target_id("#terms"), Some("terms"));
+        assert_eq!(account_hash_target_id("#age-confirm"), Some("age-confirm"));
+        assert_eq!(account_hash_target_id("#content-safety"), Some("content-safety"));
+        assert_eq!(account_hash_target_id("#linked-identities"), Some("linked-identities"));
+        assert_eq!(account_hash_target_id("#topup"), Some("topup"));
+        assert_eq!(account_hash_target_id("#billing-prefs"), Some("billing-prefs"));
+        assert_eq!(account_hash_target_id("#hidden"), None);
+        assert_eq!(account_hash_target_id(""), None);
     }
 
     #[test]
