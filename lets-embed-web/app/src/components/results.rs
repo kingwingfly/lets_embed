@@ -3,7 +3,10 @@ use std::iter::repeat_with;
 #[cfg(any(feature = "ssr", test))]
 use crate::types::MAX_SEARCH_LIMIT;
 use crate::{
-    components::{BlurredMediaCard, LikeButton, LikeVariant, lightbox::Lightbox, viewer::Viewer},
+    components::{
+        BlurredMediaCard, HideButton, HideStore, HideVariant, LikeButton, LikeVariant,
+        UserHiddenCover, lightbox::Lightbox, viewer::Viewer,
+    },
     types::{
         AdvancedUploads, DEFAULT_SEARCH_LIMIT, GalleryDensity as Density, GalleryDensityState,
         ImageQuery, Mode, PostItem, SafetyUiState, SearchResponse, SearchStatusState,
@@ -258,7 +261,7 @@ struct GalleryLoadCtx {
     viewport_w: RwSignal<f64>,
     embedded: bool,
     embedded_min_sim: Option<(RwSignal<f32>, RwSignal<bool>)>,
-    images: StoredValue<Vec<ProjectedImage>>,
+    images: RwSignal<Vec<ProjectedImage>>,
     next_order: StoredValue<usize>,
     offset: RwSignal<i64>,
     has_more: RwSignal<bool>,
@@ -493,7 +496,7 @@ pub fn Results(
     let last_failed_replace = RwSignal::new(false);
     let lightbox: RwSignal<Option<PostItem>> = RwSignal::new(None);
     let viewer: RwSignal<Option<usize>> = RwSignal::new(None);
-    let images: StoredValue<Vec<ProjectedImage>> = StoredValue::new(Vec::new());
+    let images: RwSignal<Vec<ProjectedImage>> = RwSignal::new(Vec::new());
     let next_order: StoredValue<usize> = StoredValue::new(0);
 
     let viewer_open = Memo::new(move |_| viewer.get().is_some());
@@ -661,6 +664,7 @@ pub fn Results(
     let on_unlock = Callback::new(move |mask: GalleryMask| {
         handle_mask_unlock(&mask, safety);
     });
+    let hide_store = use_context::<HideStore>().unwrap_or_default();
 
     let render_item = move |placed: Placed| -> AnyView {
         let (width, height) = placed
@@ -703,25 +707,53 @@ pub fn Results(
 
                 let post_for_open = p.clone();
                 let post_for_spoiler = p.clone();
+                let post_hidden = Memo::new(move |_| hide_store.is_hidden("post", post_id));
                 let cover_view = match cover {
-                    Some(ProjectedImage::Clear { url, .. }) => view! {
-                        <button
-                            type="button"
-                            aria-label=open_label
-                            class="block w-full p-0 border-0 bg-transparent text-left cursor-pointer focus-visible:outline-2 focus-visible:outline-sky-500"
-                            on:click=move |_| lightbox.set(Some(post_for_open.clone()))
-                        >
-                            <img
-                                loading="lazy"
-                                decoding="async"
-                                alt=title.clone()
-                                style=aspect.clone()
-                                class="gallery-img"
-                                src=url
-                            />
-                        </button>
+                    Some(ProjectedImage::Clear { url, .. }) => {
+                        let url_clear = url.clone();
+                        let url_hidden = url;
+                        let title_clear = title.clone();
+                        let title_hidden = title.clone();
+                        let aspect_clear = aspect.clone();
+                        let aspect_hidden = aspect.clone();
+                        let open_lbl = open_label.clone();
+                        let post_open = post_for_open.clone();
+                        view! {
+                            {move || if post_hidden.get() {
+                                view! {
+                                    <UserHiddenCover
+                                        kind="post"
+                                        target_id=post_id
+                                        aspect_style=aspect_hidden.clone()
+                                        img_src=url_hidden.clone()
+                                        alt=title_hidden.clone()
+                                    />
+                                }
+                                .into_any()
+                            } else {
+                                let post_click = post_open.clone();
+                                view! {
+                                    <button
+                                        type="button"
+                                        aria-label=open_lbl.clone()
+                                        class="block w-full p-0 border-0 bg-transparent text-left cursor-pointer focus-visible:outline-2 focus-visible:outline-sky-500"
+                                        on:click=move |_| lightbox.set(Some(post_click.clone()))
+                                    >
+                                        <img
+                                            loading="lazy"
+                                            decoding="async"
+                                            alt=title_clear.clone()
+                                            style=aspect_clear.clone()
+                                            class="gallery-img"
+                                            src=url_clear.clone()
+                                        />
+                                    </button>
+                                }
+                                .into_any()
+                            }}
+                        }
+                        .into_any()
                     }
-                    .into_any(),
                     Some(ProjectedImage::Blurred {
                         id,
                         preview_url,
@@ -741,6 +773,7 @@ pub fn Results(
                             <BlurredMediaCard
                                 kind=MediaKind::Image
                                 asset_id=id
+                                post_id=Some(post_id)
                                 width=sw
                                 height=sh
                                 preview_url=preview_url.unwrap_or_default()
@@ -822,6 +855,7 @@ pub fn Results(
                                     <BlurredMediaCard
                                         kind=MediaKind::Video
                                         asset_id=vid_id
+                                        post_id=Some(post_id)
                                         width=vw
                                         height=vh
                                         preview_url=preview_url.unwrap_or_default()
@@ -837,20 +871,43 @@ pub fn Results(
                             }
                             .into_any()
                         }
-                        _ => view! {
-                            <button
-                                type="button"
-                                aria-label=open_label
-                                class="block w-full p-0 border-0 bg-transparent text-left cursor-pointer focus-visible:outline-2 focus-visible:outline-sky-500"
-                                on:click=move |_| lightbox.set(Some(post_for_open.clone()))
-                            >
-                                <div class="w-full grid place-items-center text-sky-700 text-3xl bg-[#e4f3fc]"
-                                    style=aspect>
-                                    <span aria-hidden="true">"▶"</span>
-                                </div>
-                            </button>
+                        _ => {
+                            let aspect_clear = aspect.clone();
+                            let aspect_hidden = aspect.clone();
+                            let open_lbl = open_label.clone();
+                            let post_open = post_for_open.clone();
+                            let hidden_alt = title.clone();
+                            view! {
+                                {move || if post_hidden.get() {
+                                    view! {
+                                        <UserHiddenCover
+                                            kind="post"
+                                            target_id=post_id
+                                            aspect_style=aspect_hidden.clone()
+                                            alt=hidden_alt.clone()
+                                        />
+                                    }
+                                    .into_any()
+                                } else {
+                                    let post_click = post_open.clone();
+                                    view! {
+                                        <button
+                                            type="button"
+                                            aria-label=open_lbl.clone()
+                                            class="block w-full p-0 border-0 bg-transparent text-left cursor-pointer focus-visible:outline-2 focus-visible:outline-sky-500"
+                                            on:click=move |_| lightbox.set(Some(post_click.clone()))
+                                        >
+                                            <div class="w-full grid place-items-center text-sky-700 text-3xl bg-[#e4f3fc]"
+                                                style=aspect_clear.clone()>
+                                                <span aria-hidden="true">"▶"</span>
+                                            </div>
+                                        </button>
+                                    }
+                                    .into_any()
+                                }}
+                            }
+                            .into_any()
                         }
-                        .into_any(),
                     },
                 };
 
@@ -867,34 +924,46 @@ pub fn Results(
                                 </div>
                             })}
                             <div class="gallery-top-right">
+                                <HideButton
+                                    kind="post"
+                                    target_id=post_id
+                                    variant=HideVariant::Card
+                                />
                                 <LikeButton
                                     kind="post"
                                     target_id=post_id
                                     variant=LikeVariant::Card
                                 />
                             </div>
-                            <div class="gallery-overlay">
-                                <span class="gallery-overlay-meta">{title}</span>
-                                {cover_details_href.map(|href| {
-                                    let click_href = href.clone();
-                                    view! {
-                                        <a
-                                            href=href
-                                            title="Open cover details & similar"
-                                            class="gallery-overlay-link"
-                                            on:click=move |ev: ev::MouseEvent| {
-                                                ev.stop_propagation();
-                                                if !(ev.ctrl_key() || ev.meta_key() || ev.shift_key() || ev.alt_key() || ev.button() != 0) {
-                                                    ev.prevent_default();
-                                                    nav(&click_href, NavigateOptions::default());
-                                                }
+                            {move || (!post_hidden.get()).then(|| {
+                                let title = title.clone();
+                                let cover_details_href = cover_details_href.clone();
+                                let nav = nav.clone();
+                                view! {
+                                    <div class="gallery-overlay">
+                                        <span class="gallery-overlay-meta">{title}</span>
+                                        {cover_details_href.map(|href| {
+                                            let click_href = href.clone();
+                                            view! {
+                                                <a
+                                                    href=href
+                                                    title="Open cover details & similar"
+                                                    class="gallery-overlay-link"
+                                                    on:click=move |ev: ev::MouseEvent| {
+                                                        ev.stop_propagation();
+                                                        if !(ev.ctrl_key() || ev.meta_key() || ev.shift_key() || ev.alt_key() || ev.button() != 0) {
+                                                            ev.prevent_default();
+                                                            nav(&click_href, NavigateOptions::default());
+                                                        }
+                                                    }
+                                                >
+                                                    "Details \u{2197}"
+                                                </a>
                                             }
-                                        >
-                                            "Details \u{2197}"
-                                        </a>
-                                    }
-                                })}
-                            </div>
+                                        })}
+                                    </div>
+                                }
+                            })}
                         </div>
                     </article>
                 }
@@ -924,31 +993,53 @@ pub fn Results(
                     "gallery-tile group"
                 };
 
+                let img_hidden = Memo::new(move |_| hide_store.is_hidden("image", id));
                 let media_view = match im {
                     ProjectedImage::Clear { url, .. } => {
-                        let alt = card_label.clone();
+                        let alt_clear = card_label.clone();
+                        let alt_hidden = card_label.clone();
                         let btn_title = card_tooltip.clone();
+                        let url_clear = url.clone();
+                        let url_hidden = url;
+                        let aspect_clear = aspect.clone();
+                        let aspect_hidden = aspect;
                         view! {
-                            <button
-                                type="button"
-                                aria-label=zoom_aria
-                                title=btn_title
-                                class="block w-full p-0 border-0 bg-transparent cursor-zoom-in focus-visible:outline-2 focus-visible:outline-sky-500"
-                                on:click=move |_| {
-                                    if let Some(i) = images.with_value(|v| v.iter().position(|x| x.id() == id)) {
-                                        viewer.set(Some(i));
-                                    }
+                            {move || if img_hidden.get() {
+                                view! {
+                                    <UserHiddenCover
+                                        kind="image"
+                                        target_id=id
+                                        aspect_style=aspect_hidden.clone()
+                                        img_src=url_hidden.clone()
+                                        alt=alt_hidden.clone()
+                                    />
                                 }
-                            >
-                                <img
-                                    loading="lazy"
-                                    decoding="async"
-                                    alt=alt
-                                    style=aspect
-                                    class="gallery-img"
-                                    src=url
-                                />
-                            </button>
+                                .into_any()
+                            } else {
+                                view! {
+                                    <button
+                                        type="button"
+                                        aria-label=zoom_aria.clone()
+                                        title=btn_title.clone()
+                                        class="block w-full p-0 border-0 bg-transparent cursor-zoom-in focus-visible:outline-2 focus-visible:outline-sky-500"
+                                        on:click=move |_| {
+                                            if let Some(i) = images.with_untracked(|v| v.iter().position(|x| x.id() == id)) {
+                                                viewer.set(Some(i));
+                                            }
+                                        }
+                                    >
+                                        <img
+                                            loading="lazy"
+                                            decoding="async"
+                                            alt=alt_clear.clone()
+                                            style=aspect_clear.clone()
+                                            class="gallery-img"
+                                            src=url_clear.clone()
+                                        />
+                                    </button>
+                                }
+                                .into_any()
+                            }}
                         }
                         .into_any()
                     }
@@ -963,7 +1054,7 @@ pub fn Results(
                         ..
                     } => {
                         let open_cb = Callback::new(move |()| {
-                            if let Some(i) = images.with_value(|v| v.iter().position(|x| x.id() == id)) {
+                            if let Some(i) = images.with_untracked(|v| v.iter().position(|x| x.id() == id)) {
                                 viewer.set(Some(i));
                             }
                         });
@@ -1010,14 +1101,24 @@ pub fn Results(
                         <div class="gallery-frame" style=cv>
                             {media_view}
                             <div class="gallery-top-right">
+                                <HideButton
+                                    kind="image"
+                                    target_id=id
+                                    variant=HideVariant::Card
+                                />
                                 <LikeButton
                                     kind="image"
                                     target_id=id
                                     variant=LikeVariant::Card
                                 />
                             </div>
-                            {(!is_placeholder).then(|| {
+                            {move || (!is_placeholder && !img_hidden.get()).then(|| {
                                 let report_label = report_label.clone();
+                                let card_tooltip = card_tooltip.clone();
+                                let card_label = card_label.clone();
+                                let href = href.clone();
+                                let click_href = click_href.clone();
+                                let nav = nav.clone();
                                 view! {
                                     <div class="gallery-overlay">
                                         <span class="gallery-overlay-meta" title=card_tooltip>{card_label}</span>
@@ -1439,6 +1540,7 @@ pub fn Results(
                                         <BlurredMediaCard
                                             kind=MediaKind::Image
                                             asset_id=id
+                                            post_id=Some(p.id)
                                             width=sw
                                             height=sh
                                             preview_url=preview_url.unwrap_or_default()
@@ -1482,6 +1584,7 @@ pub fn Results(
                                             <BlurredMediaCard
                                                 kind=MediaKind::Video
                                                 asset_id=vid_id
+                                                post_id=Some(p.id)
                                                 width=w
                                                 height=h
                                                 preview_url=preview_url.unwrap_or_default()
@@ -1595,15 +1698,7 @@ pub fn Results(
                                 columns
                                     .with(|cs| cs.get(i).map(|c| c.items.clone()).unwrap_or_default())
                             }
-                            key=|placed| {
-                                (
-                                    placed.order,
-                                    match &placed.item {
-                                        Item::Post(p) => (0u8, p.id),
-                                        Item::Image(im) => (1u8, im.id()),
-                                    },
-                                )
-                            }
+                            key=|placed| (placed.order, placed_item_projection_key(&placed.item))
                             let(placed)
                         >
                             {render_item(placed)}
@@ -1621,6 +1716,133 @@ pub fn Results(
             {lightbox_view}
             {viewer_view}
         </div>
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct ProjectedMediaKey {
+    variant: u8,
+    id: i64,
+    policy_rev: u64,
+    can_click_reveal: bool,
+    detail: String,
+}
+
+fn projected_image_key(im: &ProjectedImage) -> ProjectedMediaKey {
+    match im {
+        ProjectedImage::Clear { id, url, .. } => ProjectedMediaKey {
+            variant: 0,
+            id: *id,
+            policy_rev: 0,
+            can_click_reveal: true,
+            detail: url.clone(),
+        },
+        ProjectedImage::Blurred {
+            id,
+            policy_rev,
+            can_click_reveal,
+            preview_url,
+            label,
+            ..
+        } => ProjectedMediaKey {
+            variant: 1,
+            id: *id,
+            policy_rev: *policy_rev,
+            can_click_reveal: *can_click_reveal,
+            detail: format!("{}|{label}", preview_url.as_deref().unwrap_or("")),
+        },
+        ProjectedImage::Placeholder {
+            id,
+            policy_rev,
+            mask,
+            ..
+        } => ProjectedMediaKey {
+            variant: 2,
+            id: *id,
+            policy_rev: *policy_rev,
+            can_click_reveal: false,
+            detail: format!(
+                "{}:{}:{}:{}:{}",
+                mask.policy_id,
+                mask.label,
+                mask.requires_login,
+                mask.requires_age,
+                mask.requires_terms
+            ),
+        },
+    }
+}
+
+fn projected_video_key(vid: &ProjectedVideo) -> ProjectedMediaKey {
+    match vid {
+        ProjectedVideo::Clear { id, url, .. } => ProjectedMediaKey {
+            variant: 0,
+            id: *id,
+            policy_rev: 0,
+            can_click_reveal: true,
+            detail: url.clone(),
+        },
+        ProjectedVideo::Blurred {
+            id,
+            policy_rev,
+            can_click_reveal,
+            preview_url,
+            label,
+            ..
+        } => ProjectedMediaKey {
+            variant: 1,
+            id: *id,
+            policy_rev: *policy_rev,
+            can_click_reveal: *can_click_reveal,
+            detail: format!("{}|{label}", preview_url.as_deref().unwrap_or("")),
+        },
+        ProjectedVideo::Placeholder {
+            id,
+            policy_rev,
+            mask,
+            ..
+        } => ProjectedMediaKey {
+            variant: 2,
+            id: *id,
+            policy_rev: *policy_rev,
+            can_click_reveal: false,
+            detail: format!(
+                "{}:{}:{}:{}:{}",
+                mask.policy_id,
+                mask.label,
+                mask.requires_login,
+                mask.requires_age,
+                mask.requires_terms
+            ),
+        },
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct PlacedItemKey {
+    kind: u8,
+    id: i64,
+    cover_img: Option<ProjectedMediaKey>,
+    cover_vid: Option<ProjectedMediaKey>,
+    title: String,
+}
+
+fn placed_item_projection_key(item: &Item) -> PlacedItemKey {
+    match item {
+        Item::Post(p) => PlacedItemKey {
+            kind: 0,
+            id: p.id,
+            cover_img: p.images.first().map(projected_image_key),
+            cover_vid: p.videos.first().map(projected_video_key),
+            title: p.title.clone(),
+        },
+        Item::Image(im) => PlacedItemKey {
+            kind: 1,
+            id: im.id(),
+            cover_img: Some(projected_image_key(im)),
+            cover_vid: None,
+            title: String::new(),
+        },
     }
 }
 
@@ -1700,7 +1922,7 @@ fn clear_gallery_items(ctx: GalleryLoadCtx) {
             c.height = 0;
         });
     });
-    ctx.images.update_value(|v| v.clear());
+    ctx.images.update(Vec::clear);
     ctx.next_order.set_value(0);
     ctx.offset.set(0);
 }
@@ -1866,12 +2088,12 @@ fn load_page(offset_val: i64, replace: bool, ctx: GalleryLoadCtx) {
 
 fn apply_page_response(resp: SearchResponse, replace: bool, ctx: GalleryLoadCtx) {
     if replace {
-        ctx.images.set_value(resp.images.clone());
+        ctx.images.set(resp.images.clone());
         ctx.next_order.set_value(0);
         ctx.offset.set(0);
     } else {
         ctx.images
-            .update_value(|v| v.extend(resp.images.iter().cloned()));
+            .update(|v| v.extend(resp.images.iter().cloned()));
     }
     ctx.columns.update(|cs| {
         if replace {

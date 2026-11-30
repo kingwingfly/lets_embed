@@ -11,6 +11,7 @@ pub mod challenge_do;
 pub mod config;
 pub mod do_client;
 pub mod handoff;
+pub mod hidden;
 pub mod identity;
 pub mod likes;
 pub mod merge;
@@ -420,6 +421,13 @@ async fn router(env: Env, _ctx: Context) -> Result<Router> {
         )
         .route("/user/api/likes", get(likes::list))
         .route("/user/api/likes/status", get(likes::status_batch))
+        // Per-user Hidden / Disliked (Blurred) items
+        .route(
+            "/user/api/hidden",
+            get(hidden::list).post(hidden::hide).delete(hidden::unhide),
+        )
+        .route("/user/api/hidden/status", get(hidden::status_batch))
+        .route("/user/api/hidden/bulk-remove", post(hidden::bulk_remove))
         .layer(CookieManagerLayer::new())
         .layer(middleware::from_fn(strip_duplicate_auth_cookies))
         .with_state(state))

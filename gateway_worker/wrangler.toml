@@ -22,12 +22,14 @@ invocation_logs = true
 #       - KeyDomain::MediaCap         (`/media/{image,video,preview}/{id}?cap=...` v3 `mc3.` tokens)
 #       - KeyDomain::GatewayAssertion (`X-Gateway-Assertion` v3 `ga3.` header)
 #       - KeyDomain::InternalApi      (internal origin API authentication)
-#       - KeyDomain::GuestSession     (`le_guest_sid` signed guest click-to-reveal cookie)
+#       - KeyDomain::GuestSession     (`__Host-le_guest_sid` signed guest click-to-reveal cookie)
 #       - KeyDomain::AdminAssertion   (`X-Gallery-Admin-Assertion` v2 `aa2.`, loaded LAZILY on `/admin*` only)
 #
-# Optional explicit per-purpose secret overrides (each takes precedence over SITE_SECRET
-# for independent zero-downtime rotation):
-#   JWT_SECRET, SESSION_V2_SECRET (or SESSION_SECRET), MEDIA_CAP_SECRET,
+# Optional explicit per-purpose secret overrides (each takes precedence over SITE_SECRET;
+# single active signing key per override — coordinated cutover required, unlike
+# `PROVIDER_SECRETS_KEY_PREV` in user/admin workers):
+#   JWT_SECRET, SESSION_V2_SECRET (preferred over SESSION_SECRET in gateway_worker;
+#   prefer shared SITE_SECRET or set both identically), MEDIA_CAP_SECRET,
 #   GATEWAY_ASSERTION_SECRET, INTERNAL_API_SECRET, GUEST_SESSION_SECRET, ADMIN_ASSERTION_SECRET
 #
 # Optional Cloudflare Access service token (attached when private upstreams sit behind Access):

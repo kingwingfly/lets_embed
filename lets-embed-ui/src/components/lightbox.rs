@@ -10,14 +10,15 @@ use crate::components::{
 };
 use crate::layout::format_duration;
 use crate::models::{
-    AuthorChip, Density, GalleryCard, GalleryMask, GalleryMedia, LightboxAlbum, LikeTargetKind,
-    LikeVariant, ReportTargetKind, ViewerItem,
+    AuthorChip, Density, EffectiveMediaVisibility, GalleryCard, GalleryMask, GalleryMedia,
+    LightboxAlbum, LikeTargetKind, LikeVariant, ReportTargetKind, ViewerItem,
+    resolve_effective_visibility,
 };
 
 /// Post album modal preview rendering all album images inside [`MasonryGallery`]
 /// paired with [`DensityPicker`], plus a responsive video rail, [`LikeButton`],
-/// Report trigger, nested [`Viewer`], and immediate close + media wipe on
-/// `panic_epoch` change.
+/// Hide/Unhide controls, Report trigger, nested [`Viewer`], and immediate close +
+/// media wipe on `panic_epoch` change.
 #[component]
 pub fn Lightbox(
     album: Signal<Option<LightboxAlbum>>,
@@ -27,6 +28,8 @@ pub fn Lightbox(
     #[prop(optional)] on_open_viewer: Option<Callback<(usize, Vec<ViewerItem>)>>,
     #[prop(optional)] on_like_post: Option<Callback<(i64, bool)>>,
     #[prop(optional)] on_like_item: Option<Callback<(LikeTargetKind, i64, bool)>>,
+    #[prop(optional)] on_hide_post: Option<Callback<(i64, bool)>>,
+    #[prop(optional)] on_hide_item: Option<Callback<(LikeTargetKind, i64, bool)>>,
     #[prop(optional)] on_report: Option<Callback<(ReportTargetKind, i64)>>,
     #[prop(optional)] on_unlock_click: Option<Callback<GalleryMask>>,
     #[prop(optional)] on_author_click: Option<Callback<AuthorChip>>,
@@ -45,6 +48,8 @@ pub fn Lightbox(
                     on_open_viewer=on_open_viewer
                     on_like_post=on_like_post
                     on_like_item=on_like_item
+                    on_hide_post=on_hide_post
+                    on_hide_item=on_hide_item
                     on_report=on_report
                     on_unlock_click=on_unlock_click
                     on_author_click=on_author_click
@@ -64,6 +69,8 @@ fn LightboxDialog(
     on_open_viewer: Option<Callback<(usize, Vec<ViewerItem>)>>,
     on_like_post: Option<Callback<(i64, bool)>>,
     on_like_item: Option<Callback<(LikeTargetKind, i64, bool)>>,
+    on_hide_post: Option<Callback<(i64, bool)>>,
+    on_hide_item: Option<Callback<(LikeTargetKind, i64, bool)>>,
     on_report: Option<Callback<(ReportTargetKind, i64)>>,
     on_unlock_click: Option<Callback<GalleryMask>>,
     on_author_click: Option<Callback<AuthorChip>>,
@@ -126,6 +133,14 @@ fn LightboxDialog(
         album.with(|a| a.as_ref().map(|x| x.images.clone()).unwrap_or_default())
     });
 
+    let post_hidden_sig: Signal<bool> = Signal::derive(move || {
+        album.with(|a| a.as_ref().is_some_and(|x| x.hidden))
+    });
+
+    let post_liked_sig: Signal<bool> = Signal::derive(move || {
+        album.with(|a| a.as_ref().and_then(|x| x.liked).unwrap_or(false))
+    });
+
     let viewer_items: Signal<Vec<ViewerItem>> = Signal::derive(move || {
         image_cards.with(|cards| cards.iter().map(ViewerItem::from_card).collect())
     });
@@ -134,7 +149,7 @@ fn LightboxDialog(
         let list = viewer_items.get_untracked();
         let idx = list
             .iter()
-            .position(|it| it.id == card.media.id())
+            .position(|it| it.kind == card.media.kind() && it.id == card.media.id())
             .unwrap_or(0);
         if let Some(ext) = on_open_viewer {
             ext.run((idx, list));
@@ -142,6 +157,46 @@ fn LightboxDialog(
             viewer_index.set(Some(idx));
         }
     });
+
+    let unhide_post_cb = on_hide_post.map(|cb| {
+        Callback::new(move |()| {
+            if let Some(pid) = album.with_untracked(|a| a.as_ref().map(|x| x.post_id)) {
+                cb.run((pid, false));
+            }
+        })
+    });
+
+    let viewer_like_cb = if on_like_item.is_some() || on_like_post.is_some() {
+        Some(Callback::new(
+            move |(kind, id, next_liked): (LikeTargetKind, i64, bool)| {
+                if kind == LikeTargetKind::Post {
+                    if let Some(cb) = on_like_post {
+                        cb.run((id, next_liked));
+                    }
+                } else if let Some(cb) = on_like_item {
+                    cb.run((kind, id, next_liked));
+                }
+            },
+        ))
+    } else {
+        None
+    };
+
+    let viewer_hide_cb = if on_hide_item.is_some() || on_hide_post.is_some() {
+        Some(Callback::new(
+            move |(kind, id, next_hidden): (LikeTargetKind, i64, bool)| {
+                if kind == LikeTargetKind::Post {
+                    if let Some(cb) = on_hide_post {
+                        cb.run((id, next_hidden));
+                    }
+                } else if let Some(cb) = on_hide_item {
+                    cb.run((kind, id, next_hidden));
+                }
+            },
+        ))
+    } else {
+        None
+    };
 
     let gallery_view = move || {
         MasonryGallery(MasonryGalleryProps {
@@ -151,9 +206,12 @@ fn LightboxDialog(
             embedded: true,
             selected_id: None,
             empty_message: None,
+            parent_post_hidden: Some(post_hidden_sig),
             on_open: Some(handle_open_card),
             on_unlock_click,
             on_like_toggle: on_like_item,
+            on_hide_toggle: on_hide_item,
+            on_unhide_post: unhide_post_cb,
             on_details_click,
             on_report_click: on_report,
         })
@@ -174,6 +232,8 @@ fn LightboxDialog(
         >
             {move || album.get().map(|cur| {
                 let post_id = cur.post_id;
+                let post_hidden = cur.hidden;
+                let hidden_video_ids = cur.hidden_video_ids.clone();
                 let total_imgs = cur.effective_total_images();
                 let loaded_imgs = cur.images.len();
                 let has_videos = !cur.videos.is_empty();
@@ -250,6 +310,28 @@ fn LightboxDialog(
                                 }
                             })}
 
+                            {on_hide_post.map(|cb| {
+                                let next_hidden = !post_hidden;
+                                let cls = if post_hidden {
+                                    "le-hide-btn le-hide-btn--overlay is-hidden"
+                                } else {
+                                    "le-hide-btn le-hide-btn--overlay"
+                                };
+                                let label = if post_hidden { "Unhide post" } else { "Hide post" };
+                                view! {
+                                    <button
+                                        type="button"
+                                        class=cls
+                                        aria-pressed=post_hidden.to_string()
+                                        title=label
+                                        aria-label=label
+                                        on:click=move |_| cb.run((post_id, next_hidden))
+                                    >
+                                        <span>{label}</span>
+                                    </button>
+                                }
+                            })}
+
                             {on_report.map(|cb| view! {
                                 <button
                                     type="button"
@@ -277,6 +359,25 @@ fn LightboxDialog(
                         </div>
                     </div>
 
+                    {post_hidden.then(|| view! {
+                        <div class="le-lightbox-hidden-banner" on:click=|ev: ev::MouseEvent| ev.stop_propagation()>
+                            <span class="le-hidden-badge">"Post hidden"</span>
+                            <span class="le-lightbox-hidden-text">"This post is blurred in your gallery."</span>
+                            {on_hide_post.map(|cb| view! {
+                                <button
+                                    type="button"
+                                    class="le-hidden-unhide-btn"
+                                    on:click=move |ev: ev::MouseEvent| {
+                                        ev.stop_propagation();
+                                        cb.run((post_id, false));
+                                    }
+                                >
+                                    "Unhide post"
+                                </button>
+                            })}
+                        </div>
+                    })}
+
                     <div
                         class="le-lightbox-body"
                         on:click=|ev: ev::MouseEvent| ev.stop_propagation()
@@ -301,36 +402,123 @@ fn LightboxDialog(
                                     let aspect = format!("aspect-ratio: {vw} / {vh};");
                                     let dur = vid.duration_secs().filter(|&d| d > 0).map(format_duration);
                                     let dims = format!("{vw}\u{00D7}{vh}");
+                                    let vid_user_hidden = hidden_video_ids.contains(&vid_id);
+                                    let vid_effective_hidden = post_hidden || vid_user_hidden;
+                                    let vid_vis = resolve_effective_visibility(&vid, vid_effective_hidden);
 
                                     match vid {
-                                        GalleryMedia::Clear { url, .. } => view! {
-                                            <div class="le-lightbox-video-card">
-                                                <video
-                                                    class="le-video-player"
-                                                    style=aspect
-                                                    controls
-                                                    playsinline
-                                                    preload="metadata"
-                                                    src=url
-                                                />
-                                                <div class="le-lightbox-video-badges">
-                                                    {dur.map(|d| view! { <span class="le-duration-pill">{d}</span> })}
-                                                    <span class="le-dims-pill">{dims}</span>
-                                                </div>
-                                                {on_like_item.map(|cb| view! {
-                                                    <div class="gallery-top-right">
-                                                        <LikeButton
-                                                            kind=LikeTargetKind::Video
-                                                            target_id=vid_id
-                                                            liked=Signal::derive(|| false)
-                                                            variant=LikeVariant::Card
-                                                            on_toggle=Callback::new(move |next| cb.run((LikeTargetKind::Video, vid_id, next)))
-                                                        />
+                                        GalleryMedia::Clear { url, .. } => {
+                                            if vid_vis == EffectiveMediaVisibility::UserHidden {
+                                                let badge = if post_hidden && vid_user_hidden {
+                                                    "Post & video hidden"
+                                                } else if post_hidden {
+                                                    "Post hidden"
+                                                } else {
+                                                    "Hidden"
+                                                };
+                                                view! {
+                                                    <div class="le-lightbox-video-card">
+                                                        <div
+                                                            class="le-hidden-cover"
+                                                            style=aspect
+                                                            on:click=|ev: ev::MouseEvent| ev.stop_propagation()
+                                                        >
+                                                            <div class="le-hidden-video-bg" aria-hidden="true" />
+                                                            <div class="le-hidden-scrim" aria-hidden="true" />
+                                                            <div class="le-hidden-overlay">
+                                                                <span class="le-hidden-badge">{badge}</span>
+                                                                <div class="le-hidden-actions">
+                                                                    {post_hidden.then(|| on_hide_post.map(|cb| view! {
+                                                                        <button
+                                                                            type="button"
+                                                                            class="le-hidden-unhide-btn"
+                                                                            on:click=move |ev: ev::MouseEvent| {
+                                                                                ev.stop_propagation();
+                                                                                cb.run((post_id, false));
+                                                                            }
+                                                                        >
+                                                                            "Unhide post"
+                                                                        </button>
+                                                                    }))}
+                                                                    {vid_user_hidden.then(|| on_hide_item.map(|cb| view! {
+                                                                        <button
+                                                                            type="button"
+                                                                            class="le-hidden-unhide-btn"
+                                                                            on:click=move |ev: ev::MouseEvent| {
+                                                                                ev.stop_propagation();
+                                                                                cb.run((LikeTargetKind::Video, vid_id, false));
+                                                                            }
+                                                                        >
+                                                                            "Unhide video"
+                                                                        </button>
+                                                                    }))}
+                                                                </div>
+                                                            </div>
+                                                        </div>
                                                     </div>
-                                                })}
-                                            </div>
+                                                }
+                                                .into_any()
+                                            } else {
+                                                view! {
+                                                    <div class="le-lightbox-video-card">
+                                                        <video
+                                                            class="le-video-player"
+                                                            style=aspect
+                                                            controls
+                                                            playsinline
+                                                            preload="metadata"
+                                                            src=url
+                                                        />
+                                                        <div class="le-lightbox-video-badges">
+                                                            {dur.map(|d| view! { <span class="le-duration-pill">{d}</span> })}
+                                                            <span class="le-dims-pill">{dims}</span>
+                                                        </div>
+                                                        {(on_like_item.is_some() || on_hide_item.is_some()).then(|| view! {
+                                                            <div class="gallery-top-right">
+                                                                {on_hide_item.map(|cb| {
+                                                                    let next_hidden = !vid_user_hidden;
+                                                                    let cls = if vid_user_hidden {
+                                                                        "le-hide-btn le-hide-btn--card is-hidden"
+                                                                    } else {
+                                                                        "le-hide-btn le-hide-btn--card"
+                                                                    };
+                                                                    view! {
+                                                                        <button
+                                                                            type="button"
+                                                                            class=cls
+                                                                            aria-pressed=vid_user_hidden.to_string()
+                                                                            title=if vid_user_hidden { "Cancel blur / unhide video" } else { "Hide / blur video" }
+                                                                            on:click=move |ev: ev::MouseEvent| {
+                                                                                ev.stop_propagation();
+                                                                                ev.prevent_default();
+                                                                                cb.run((LikeTargetKind::Video, vid_id, next_hidden));
+                                                                            }
+                                                                        >
+                                                                            <svg class="le-hide-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                                                                                <path d="M17.94 17.94A10.07 10.07 0 0 1 12 20c-7 0-11-8-11-8a18.45 18.45 0 0 1 5.06-5.94" />
+                                                                                <path d="M9.9 4.24A9.12 9.12 0 0 1 12 4c7 0 11 8 11 8a18.5 18.5 0 0 1-2.16 3.19" />
+                                                                                <path d="M14.12 14.12a3 3 0 1 1-4.24-4.24" />
+                                                                                <line x1="1" y1="1" x2="23" y2="23" />
+                                                                            </svg>
+                                                                        </button>
+                                                                    }
+                                                                })}
+                                                                {on_like_item.map(|cb| view! {
+                                                                    <LikeButton
+                                                                        kind=LikeTargetKind::Video
+                                                                        target_id=vid_id
+                                                                        liked=Signal::derive(|| false)
+                                                                        variant=LikeVariant::Card
+                                                                        on_toggle=Callback::new(move |next| cb.run((LikeTargetKind::Video, vid_id, next)))
+                                                                    />
+                                                                })}
+                                                            </div>
+                                                        })}
+                                                    </div>
+                                                }
+                                                .into_any()
+                                            }
                                         }
-                                        .into_any(),
                                         GalleryMedia::Spoiler {
                                             id,
                                             kind,
@@ -402,10 +590,12 @@ fn LightboxDialog(
             items: viewer_items,
             index: viewer_index,
             panic_epoch,
-            post_id: None,
-            post_liked: None,
+            post_id: album.with_untracked(|a| a.as_ref().map(|x| x.post_id)),
+            post_liked: Some(post_liked_sig),
+            post_hidden: Some(post_hidden_sig),
             on_close: None,
-            on_like_toggle: on_like_item,
+            on_like_toggle: viewer_like_cb,
+            on_hide_toggle: viewer_hide_cb,
             on_report,
             on_unlock_click,
             on_details_click: None,

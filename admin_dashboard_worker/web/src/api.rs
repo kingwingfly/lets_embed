@@ -3,11 +3,13 @@
 //! Attaches `X-Admin-CSRF: 1` (`site_access::ADMIN_CSRF_HEADER`) and same-origin
 //! credentials on every mutation request.
 
+use std::collections::HashMap;
+
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use site_access::{
     ADMIN_CSRF_HEADER, AgeGateTrigger, AgeVerificationPolicy, AuthProviderId,
-    AuthProviderPublicConfig, ContentPolicy, GeoPolicy, LegalDocConfig, SimilarityDefaults,
-    UnclassifiedMode,
+    AuthProviderPublicConfig, ContentPolicy, GeoPolicy, LegalDocConfig, PolicyRef,
+    SimilarityDefaults, UnclassifiedMode,
 };
 use wasm_bindgen::JsCast;
 use wasm_bindgen_futures::JsFuture;
@@ -108,6 +110,8 @@ pub struct AccountsSummary {
     pub total: i64,
     pub active: i64,
     pub banned: i64,
+    #[serde(default)]
+    pub merged: i64,
     pub basic: i64,
     pub pro: i64,
     pub eth: i64,
@@ -187,11 +191,141 @@ pub struct DoStatusResp {
     #[serde(default)]
     pub allow_paid_media: bool,
     #[serde(default)]
+    pub daily_free_used: HashMap<String, i64>,
+    #[serde(default)]
+    pub daily_free_reset: u64,
+    #[serde(default)]
     pub self_attested_18: bool,
     #[serde(default)]
     pub suspended: bool,
     #[serde(default)]
     pub merged_into: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct DoAdminInspectBalanceSplit {
+    pub balance: i64,
+    pub paid_balance: i64,
+    pub airdrop_balance: i64,
+    pub free_balance: i64,
+    pub merged_paid_in: i64,
+    pub plan_paid: i64,
+    pub plan_paid_real: i64,
+    pub prorated_refund_total: i64,
+    pub prorated_refund_paid: i64,
+    pub initialized: bool,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct DoAdminInspectWindow {
+    pub views_per_window: Option<i64>,
+    pub searches_per_window: Option<i64>,
+    pub win_start: u64,
+    pub win_views_used: i64,
+    pub win_searches_used: i64,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct DoAdminInspectDailyFreeItem {
+    pub kind: String,
+    pub label: String,
+    pub used: i64,
+    pub limit: i64,
+    pub price: i64,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct DoAdminInspectHoldSummary {
+    pub hold_id: String,
+    pub kind: String,
+    pub source: String,
+    pub cost: i64,
+    pub path: String,
+    pub created_at: i64,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct DoAdminInspectHolds {
+    pub active_count: usize,
+    pub reserved_points: i64,
+    pub items: Vec<DoAdminInspectHoldSummary>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct DoAdminInspectDedupe {
+    pub today_count: usize,
+    pub yesterday_count: usize,
+    pub total_24h: usize,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct DoAdminInspectPreviewBudget {
+    pub unique_used: u32,
+    pub max_unique: u32,
+    pub total_hits: u32,
+    pub max_total_hits: u32,
+    pub retry_after_secs: u64,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct DoAdminInspectSession {
+    pub sid: String,
+    pub auth_method: String,
+    pub identity_key: String,
+    pub assurance_level: String,
+    pub strict_age_ok: bool,
+    pub created_at: u64,
+    pub expires_at: u64,
+    pub revoked_at: Option<u64>,
+    pub active: bool,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct DoAdminInspectSafetyState {
+    #[serde(default)]
+    pub enabled_switchers: Vec<PolicyRef>,
+    #[serde(default)]
+    pub pref_version: u64,
+    #[serde(default)]
+    pub terms_version: Option<u32>,
+    #[serde(default)]
+    pub terms_digest: Option<String>,
+    #[serde(default)]
+    pub terms_accepted_at: Option<u64>,
+    #[serde(default)]
+    pub self_attested_18: bool,
+    #[serde(default)]
+    pub revoked_all_before: u64,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct DoAdminInspectEvent {
+    pub id: i64,
+    pub action: String,
+    pub actor: String,
+    pub detail_json: String,
+    pub created_at: i64,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct DoAdminInspectResp {
+    pub status: DoStatusResp,
+    pub window: DoAdminInspectWindow,
+    pub credits: DoAdminInspectBalanceSplit,
+    pub daily_free: Vec<DoAdminInspectDailyFreeItem>,
+    pub daily_free_reset: u64,
+    pub holds: DoAdminInspectHolds,
+    pub dedupe: DoAdminInspectDedupe,
+    pub preview_budget: DoAdminInspectPreviewBudget,
+    pub active_session_count: usize,
+    pub revoked_all_before: u64,
+    pub sessions: Vec<DoAdminInspectSession>,
+    pub safety_state: DoAdminInspectSafetyState,
+    pub admin_events: Vec<DoAdminInspectEvent>,
+    #[serde(default)]
+    pub total_sessions_count: Option<u64>,
+    #[serde(default)]
+    pub total_admin_events_count: Option<u64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -219,6 +353,8 @@ pub struct AccountEntryResp {
     pub last_login: i64,
     pub plan: Option<String>,
     pub banned: bool,
+    #[serde(default)]
+    pub merged_into: Option<String>,
     pub terms_version_accepted: Option<i64>,
     pub terms_accepted_at: Option<i64>,
     pub topup_count: i64,
@@ -226,6 +362,43 @@ pub struct AccountEntryResp {
     pub like_count: i64,
     pub identities: Vec<IdentitySummary>,
     pub live_status: Option<DoStatusResp>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct LikesBreakdown {
+    pub post: i64,
+    pub image: i64,
+    pub video: i64,
+    pub total: i64,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct AccountMergeRecord {
+    pub merge_id: String,
+    pub preserved_user_id: String,
+    pub abandoned_user_id: String,
+    pub preserved_do_key: String,
+    pub abandoned_do_key: String,
+    pub favorites_mode: String,
+    pub paid_credits_moved: i64,
+    pub plan_refund_moved: i64,
+    pub free_credits_forfeited: i64,
+    pub identities_moved: i64,
+    pub status: String,
+    pub created_at: i64,
+    pub completed_at: Option<i64>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct AccountDetailResp {
+    pub account: AccountEntryResp,
+    pub inspect: Option<DoAdminInspectResp>,
+    #[serde(default)]
+    pub inspect_fallback: bool,
+    pub likes: LikesBreakdown,
+    pub payments: Vec<PaymentRecordResp>,
+    pub merges: Vec<AccountMergeRecord>,
+    pub reports: Vec<ContentReportItem>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -261,6 +434,7 @@ pub struct AdminPlanMutationResp {
 pub struct AdminCreditMutationReq {
     pub user_id: String,
     pub points: i64,
+    pub credit_type: String,
     pub reason: String,
     pub token: Option<String>,
 }
@@ -270,6 +444,8 @@ pub struct AdminCreditMutationResp {
     pub user_id: String,
     pub balance: i64,
     pub applied: bool,
+    #[serde(default)]
+    pub credit_type: String,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -285,10 +461,40 @@ pub struct AdminBanMutationResp {
     pub sessions_revoked: bool,
 }
 
+#[derive(Debug, Clone, Serialize)]
+pub struct AdminSessionRevokeReq {
+    pub user_id: String,
+    pub sid: Option<String>,
+    pub revoke_all: bool,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct AdminSessionRevokeResp {
+    pub user_id: String,
+    pub sid: Option<String>,
+    pub revoked: u64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct AdminBillingPrefsReq {
+    pub user_id: String,
+    pub allow_paid_media: bool,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct AdminBillingPrefsResp {
+    pub user_id: String,
+    pub allow_paid_media: bool,
+}
+
 #[derive(Debug, Clone, Deserialize)]
 pub struct PaymentRecordResp {
     pub tx_hash: String,
     pub address: String,
+    #[serde(default)]
+    pub user_id: Option<String>,
+    #[serde(default)]
+    pub display_name: Option<String>,
     pub chain: String,
     pub token: String,
     pub amount: String,
@@ -668,4 +874,327 @@ pub fn format_ts_utc(secs: i64) -> String {
     let month = if mp < 10 { mp + 3 } else { mp - 9 };
     let year = if month <= 2 { y + 1 } else { y };
     format!("{year:04}-{month:02}-{day:02} {hour:02}:{min:02} UTC")
+}
+
+pub fn now_epoch_secs() -> u64 {
+    (js_sys::Date::now() / 1000.0).max(0.0) as u64
+}
+
+pub fn format_integer_commas(digits: &str) -> String {
+    let trimmed = digits.trim_start_matches('0');
+    let s = if trimmed.is_empty() { "0" } else { trimmed };
+    let bytes = s.as_bytes();
+    let mut out = String::with_capacity(bytes.len() + bytes.len() / 3);
+    let len = bytes.len();
+    for (i, &b) in bytes.iter().enumerate() {
+        if i > 0 && (len - i).is_multiple_of(3) {
+            out.push(',');
+        }
+        out.push(b as char);
+    }
+    out
+}
+
+pub fn format_number(n: i64) -> String {
+    if n < 0 {
+        format!("-{}", format_integer_commas(&n.unsigned_abs().to_string()))
+    } else {
+        format_integer_commas(&n.to_string())
+    }
+}
+
+pub fn format_points_str(raw: &str) -> String {
+    let s = raw.trim();
+    if let Some(rest) = s.strip_prefix('-')
+        && rest.bytes().all(|b| b.is_ascii_digit())
+    {
+        return format!("-{}", format_integer_commas(rest));
+    }
+    if !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()) {
+        return format_integer_commas(s);
+    }
+    s.to_string()
+}
+
+pub fn format_usd_from_points(points: i64, points_per_usd: i64) -> Option<String> {
+    if points_per_usd <= 0 {
+        return None;
+    }
+    let usd = (points as f64) / (points_per_usd as f64);
+    if usd < 0.0 {
+        Some(format!("-${:.2}", usd.abs()))
+    } else {
+        Some(format!("${usd:.2}"))
+    }
+}
+
+pub fn format_usd_from_points_str(points_str: &str, points_per_usd: i64) -> Option<String> {
+    if points_per_usd <= 0 {
+        return None;
+    }
+    let pts = points_str.trim().parse::<f64>().ok()?;
+    let usd = pts / (points_per_usd as f64);
+    if usd < 0.0 {
+        Some(format!("-${:.2}", usd.abs()))
+    } else {
+        Some(format!("${usd:.2}"))
+    }
+}
+
+pub fn format_token_amount(chain: &str, token: &str, raw_amount: &str) -> String {
+    let token_lower = token.trim().to_ascii_lowercase();
+    let sym = token_lower.to_ascii_uppercase();
+    let decimals: usize = match (chain.trim().to_ascii_lowercase().as_str(), token_lower.as_str()) {
+        (_, "eth") => 18,
+        (_, "sol") => 9,
+        (_, "usdt" | "usdc") => 6,
+        ("ethereum", _) => 18,
+        ("solana", _) => 9,
+        _ => return format!("{} {sym}", raw_amount.trim()),
+    };
+    let raw = raw_amount.trim();
+    if raw.is_empty() || !raw.bytes().all(|b| b.is_ascii_digit()) {
+        return if sym.is_empty() {
+            raw.to_string()
+        } else {
+            format!("{raw} {sym}")
+        };
+    }
+    let digits = raw.trim_start_matches('0');
+    if digits.is_empty() {
+        return if matches!(token_lower.as_str(), "usdt" | "usdc") {
+            format!("0.00 {sym}")
+        } else {
+            format!("0 {sym}")
+        };
+    }
+    let (whole_raw, frac_full) = if digits.len() <= decimals {
+        let mut frac = String::with_capacity(decimals);
+        for _ in 0..(decimals - digits.len()) {
+            frac.push('0');
+        }
+        frac.push_str(digits);
+        ("0", frac)
+    } else {
+        let split = digits.len() - decimals;
+        (&digits[..split], digits[split..].to_string())
+    };
+    let whole = format_integer_commas(whole_raw);
+    let is_stable = matches!(token_lower.as_str(), "usdt" | "usdc");
+    let max_frac = 6usize;
+    let frac_trimmed = frac_full.trim_end_matches('0');
+    if frac_trimmed.is_empty() {
+        return if is_stable {
+            format!("{whole}.00 {sym}")
+        } else {
+            format!("{whole} {sym}")
+        };
+    }
+    if frac_trimmed.len() > max_frac {
+        let prefix = &frac_full[..max_frac];
+        let prefix_trimmed = prefix.trim_end_matches('0');
+        if prefix_trimmed.is_empty() {
+            if whole_raw == "0" {
+                return format!("<0.000001 {sym}");
+            }
+            return format!("{whole} {sym}");
+        }
+        return format!("{whole}.{prefix_trimmed} {sym}");
+    }
+    if is_stable && frac_trimmed.len() < 2 {
+        format!("{whole}.{frac_trimmed:0<2} {sym}")
+    } else {
+        format!("{whole}.{frac_trimmed} {sym}")
+    }
+}
+
+/// Generate an RFC 4122 UUID v4 string using `window.crypto.getRandomValues`
+/// when available (with a `Math.random` fallback).
+pub fn generate_uuid_v4() -> String {
+    let mut bytes = [0u8; 16];
+    let mut filled = false;
+    if let Some(win) = web_sys::window()
+        && let Ok(crypto) =
+            js_sys::Reflect::get(win.as_ref(), &wasm_bindgen::JsValue::from_str("crypto"))
+        && !crypto.is_undefined()
+        && !crypto.is_null()
+        && let Ok(get_random_fn) =
+            js_sys::Reflect::get(&crypto, &wasm_bindgen::JsValue::from_str("getRandomValues"))
+        && let Ok(func) = get_random_fn.dyn_into::<js_sys::Function>()
+    {
+        let arr = js_sys::Uint8Array::new_with_length(16);
+        if func.call1(&crypto, &arr).is_ok() {
+            arr.copy_to(&mut bytes);
+            filled = true;
+        }
+    }
+    if !filled {
+        for b in &mut bytes {
+            *b = (js_sys::Math::random() * 256.0) as u8;
+        }
+    }
+    bytes[6] = (bytes[6] & 0x0f) | 0x40;
+    bytes[8] = (bytes[8] & 0x3f) | 0x80;
+    format!(
+        "{:02x}{:02x}{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}",
+        bytes[0],
+        bytes[1],
+        bytes[2],
+        bytes[3],
+        bytes[4],
+        bytes[5],
+        bytes[6],
+        bytes[7],
+        bytes[8],
+        bytes[9],
+        bytes[10],
+        bytes[11],
+        bytes[12],
+        bytes[13],
+        bytes[14],
+        bytes[15]
+    )
+}
+
+fn base58_val(b: u8) -> Option<u8> {
+    match b {
+        b'1'..=b'9' => Some(b - b'1'),
+        b'A'..=b'H' => Some(9 + (b - b'A')),
+        b'J'..=b'N' => Some(17 + (b - b'J')),
+        b'P'..=b'Z' => Some(22 + (b - b'P')),
+        b'a'..=b'k' => Some(33 + (b - b'a')),
+        b'm'..=b'z' => Some(44 + (b - b'm')),
+        _ => None,
+    }
+}
+
+/// Returns `true` iff `input` is canonical Base58 that decodes to exactly 64 bytes
+/// (Solana Ed25519 transaction signature length).
+pub fn is_valid_solana_signature(input: &str) -> bool {
+    if input.is_empty() || input.len() > 88 {
+        return false;
+    }
+    let zeros = input.bytes().take_while(|&b| b == b'1').count();
+    if zeros > 64 {
+        return false;
+    }
+    let mut out = [0u8; 65];
+    let mut len = 0usize;
+    for b in input.bytes() {
+        let Some(val) = base58_val(b) else {
+            return false;
+        };
+        let mut carry = val as u32;
+        for byte in out[..len].iter_mut() {
+            carry += (*byte as u32) * 58;
+            *byte = (carry & 0xff) as u8;
+            carry >>= 8;
+        }
+        while carry > 0 {
+            if len >= 65 {
+                return false;
+            }
+            out[len] = (carry & 0xff) as u8;
+            len += 1;
+            carry >>= 8;
+        }
+    }
+    zeros + len == 64
+}
+
+pub fn tx_explorer_url(chain: &str, tx_hash: &str) -> Option<String> {
+    let hash = tx_hash.trim();
+    match chain.trim().to_ascii_lowercase().as_str() {
+        "ethereum" => {
+            if hash.len() == 66
+                && (hash.starts_with("0x") || hash.starts_with("0X"))
+                && hash[2..].bytes().all(|b| b.is_ascii_hexdigit())
+            {
+                Some(format!("https://etherscan.io/tx/{hash}"))
+            } else {
+                None
+            }
+        }
+        "solana" => {
+            if is_valid_solana_signature(hash) {
+                Some(format!("https://solscan.io/tx/{hash}"))
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
+}
+
+pub fn truncate_middle(raw: &str, head: usize, tail: usize) -> String {
+    let count = raw.chars().count();
+    if count <= head + tail + 3 {
+        return raw.to_string();
+    }
+    let start: String = raw.chars().take(head).collect();
+    let end: String = raw.chars().skip(count.saturating_sub(tail)).collect();
+    format!("{start}…{end}")
+}
+
+pub fn format_countdown(target_secs: u64, now_secs: u64) -> Option<String> {
+    if target_secs <= now_secs {
+        return None;
+    }
+    let diff = target_secs - now_secs;
+    let days = diff / 86_400;
+    let hours = (diff % 86_400) / 3_600;
+    let mins = (diff % 3_600) / 60;
+    if days > 0 {
+        Some(format!("{days}d {hours}h"))
+    } else if hours > 0 {
+        Some(format!("{hours}h {mins}m"))
+    } else if mins > 0 {
+        Some(format!("{mins}m"))
+    } else {
+        Some("<1m".to_string())
+    }
+}
+
+pub fn format_duration_secs(secs: u64) -> String {
+    let mins = secs / 60;
+    let rem = secs % 60;
+    if mins > 0 {
+        format!("{mins}m {rem}s")
+    } else {
+        format!("{rem}s")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{is_valid_solana_signature, tx_explorer_url};
+
+    #[test]
+    fn solana_signature_validation_checks_exact_64_bytes() {
+        // 64 leading '1's = 64 zero bytes (valid 64-byte signature)
+        let all_zeros = "1".repeat(64);
+        assert!(is_valid_solana_signature(&all_zeros));
+        assert!(tx_explorer_url("solana", &all_zeros).is_some());
+
+        // Real 64-byte Ed25519 Solana signature (88 Base58 chars)
+        let real_sig = "5VERv8NMvzbJMEkV8xnrLkEaWRtSz9CosKDYjCJjBRnbJLgp8uirBgmQpjKhoR4tjF3ZpRzrFmBV6UjKdiSZkQUW";
+        assert!(is_valid_solana_signature(real_sig));
+        assert_eq!(
+            tx_explorer_url("solana", real_sig).as_deref(),
+            Some("https://solscan.io/tx/5VERv8NMvzbJMEkV8xnrLkEaWRtSz9CosKDYjCJjBRnbJLgp8uirBgmQpjKhoR4tjF3ZpRzrFmBV6UjKdiSZkQUW")
+        );
+
+        // 32-byte Solana pubkey (44 chars) must be rejected
+        assert!(!is_valid_solana_signature("11111111111111111111111111111111"));
+        assert!(tx_explorer_url("solana", "So11111111111111111111111111111111111111112").is_none());
+
+        // 63 bytes and 65 bytes must be rejected
+        assert!(!is_valid_solana_signature(&"1".repeat(63)));
+        assert!(!is_valid_solana_signature(&"1".repeat(65)));
+        assert!(!is_valid_solana_signature(&format!("{}2", "1".repeat(64))));
+
+        // Invalid Base58 characters must be rejected
+        assert!(!is_valid_solana_signature(&format!("0{}", "1".repeat(63))));
+        assert!(!is_valid_solana_signature(&format!("O{}", "1".repeat(63))));
+    }
 }

@@ -383,19 +383,35 @@ pub async fn logout(State(st): State<AppState>, headers: HeaderMap, cookies: Coo
     if let Err(r) = require_same_origin(&st, &headers) {
         return r;
     }
-    // Require acknowledged `sid` revocation in `UserAccount` DO before returning 200 (F10).
+    // Require acknowledged session revocation in `UserAccount` DO before returning 200 (F10).
+    // For legacy unrevocable JWT cookies (`sid == None`), advance `revoked_all_before` via
+    // `invalidate_legacy: true` so retained legacy cookies cannot keep calling authenticated routes.
     if let Some(verified) = session::verify_cookie_session(
         &cookies,
         &st.session_v2_secret,
         st.legacy_jwt_secret.as_deref().map(Vec::as_slice),
-    ) && let Some(sid) = verified.sid()
-        && let Err(e) = do_client::do_session_revoke(&st.env, verified.do_key(), sid).await
-    {
-        worker::console_error!("logout DO session revoke failed: {e:?}");
-        return api_error(
-            StatusCode::SERVICE_UNAVAILABLE,
-            "could not revoke session; please try signing out again",
-        );
+    ) {
+        let revoke_res = if let Some(sid) = verified.sid() {
+            do_client::do_session_revoke(&st.env, verified.do_key(), sid).await
+        } else {
+            do_client::do_session_revoke_all(
+                &st.env,
+                verified.do_key(),
+                &do_client::SessionRevokeAllReq {
+                    invalidate_legacy: true,
+                    ..Default::default()
+                },
+            )
+            .await
+            .map(|_| ())
+        };
+        if let Err(e) = revoke_res {
+            worker::console_error!("logout DO session revoke failed: {e:?}");
+            return api_error(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "could not revoke session; please try signing out again",
+            );
+        }
     }
     cookies.add(session::clear_session_cookie());
     StatusCode::OK.into_response()

@@ -340,6 +340,34 @@ impl GalleryMedia {
     }
 }
 
+/// Effective client visibility combining authoritative Policy v3 projection with
+/// per-user Dislike / Hide state.
+///
+/// **Security Invariant**: site-wide Policy v3 `Locked` (`Placeholder`) and
+/// `Spoiler` (`Blurred`) restrictions ALWAYS take precedence over user hide/unhide
+/// state — unhiding a user-disliked item can NEVER bypass or reveal a Policy v3
+/// restriction.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum EffectiveMediaVisibility {
+    PolicyLocked,
+    PolicyBlurred,
+    UserHidden,
+    Clear,
+}
+
+/// Resolve the effective rendering mode for `media` given `user_hidden`.
+pub const fn resolve_effective_visibility(
+    media: &GalleryMedia,
+    user_hidden: bool,
+) -> EffectiveMediaVisibility {
+    match media {
+        GalleryMedia::Locked { .. } => EffectiveMediaVisibility::PolicyLocked,
+        GalleryMedia::Spoiler { .. } => EffectiveMediaVisibility::PolicyBlurred,
+        GalleryMedia::Clear { .. } if user_hidden => EffectiveMediaVisibility::UserHidden,
+        GalleryMedia::Clear { .. } => EffectiveMediaVisibility::Clear,
+    }
+}
+
 /// Top-level card entity type in [`MasonryGallery`](crate::components::MasonryGallery).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -391,6 +419,9 @@ pub struct GalleryCard {
     /// Current favorite state (`None` hides the like button unless a callback is supplied).
     #[serde(default)]
     pub liked: Option<bool>,
+    /// True when the signed-in user has personally hidden/blurred this item.
+    #[serde(default)]
+    pub hidden: bool,
 }
 
 impl GalleryCard {
@@ -447,6 +478,10 @@ pub struct LightboxAlbum {
     #[serde(default)]
     pub liked: Option<bool>,
     #[serde(default)]
+    pub hidden: bool,
+    #[serde(default)]
+    pub hidden_video_ids: Vec<i64>,
+    #[serde(default)]
     pub loading: bool,
     #[serde(default)]
     pub error: Option<String>,
@@ -479,6 +514,8 @@ pub struct ViewerItem {
     pub download_filename: Option<String>,
     #[serde(default)]
     pub liked: Option<bool>,
+    #[serde(default)]
+    pub hidden: bool,
 }
 
 impl ViewerItem {
@@ -506,20 +543,30 @@ impl ViewerItem {
             download_url,
             download_filename: None,
             liked: card.liked,
+            hidden: card.hidden,
         }
     }
 
     /// Download URL only when the underlying media is allowed to be viewed
-    /// (never for `Locked`, and never for unrevealed `Spoiler`).
+    /// (never for `Locked`, never for unrevealed `Spoiler`, and never while
+    /// personally hidden by the user).
     pub fn effective_download_url(&self, spoiler_revealed: bool) -> Option<&str> {
-        match &self.media {
-            GalleryMedia::Clear { url, .. } => {
-                self.download_url.as_deref().or(Some(url.as_str()))
-            }
-            GalleryMedia::Spoiler { reveal_url, .. } if spoiler_revealed => {
-                self.download_url.as_deref().or(Some(reveal_url.as_str()))
-            }
-            GalleryMedia::Spoiler { .. } | GalleryMedia::Locked { .. } => None,
+        match resolve_effective_visibility(&self.media, self.hidden) {
+            EffectiveMediaVisibility::Clear => match &self.media {
+                GalleryMedia::Clear { url, .. } => {
+                    self.download_url.as_deref().or(Some(url.as_str()))
+                }
+                _ => None,
+            },
+            EffectiveMediaVisibility::PolicyBlurred if spoiler_revealed => match &self.media {
+                GalleryMedia::Spoiler { reveal_url, .. } => {
+                    self.download_url.as_deref().or(Some(reveal_url.as_str()))
+                }
+                _ => None,
+            },
+            EffectiveMediaVisibility::UserHidden
+            | EffectiveMediaVisibility::PolicyBlurred
+            | EffectiveMediaVisibility::PolicyLocked => None,
         }
     }
 }

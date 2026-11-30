@@ -36,6 +36,190 @@ use crate::{
 
 const MERGE_TICKET_TTL_SECS: u64 = 600;
 
+/// Phase-3 D1 batch statement that unions hidden items from the abandoned user into
+/// the preserved user without clobbering existing rows (`INSERT OR IGNORE`).
+pub(crate) const MERGE_HIDDEN_UNION_SQL: &str =
+    "INSERT OR IGNORE INTO user_hidden_items (user_id, kind, target_id, reason, created_at) \
+     SELECT ?1, kind, target_id, reason, created_at FROM user_hidden_items WHERE user_id = ?2";
+
+/// Phase-3 D1 batch statement that removes the abandoned user's hidden rows after union.
+pub(crate) const MERGE_HIDDEN_DELETE_ABANDONED_SQL: &str =
+    "DELETE FROM user_hidden_items WHERE user_id = ?1";
+
+const MERGE_LIKES_UNION_SQL: &str =
+    "INSERT OR IGNORE INTO likes (address, kind, target_id, created_at) \
+     SELECT ?1, kind, target_id, created_at FROM likes WHERE address = ?2";
+const MERGE_LIKES_DELETE_SQL: &str = "DELETE FROM likes WHERE address = ?1";
+const MERGE_LIKES_REASSIGN_SQL: &str = "UPDATE likes SET address = ?1 WHERE address = ?2";
+const MERGE_IDENTITIES_MOVE_SQL: &str =
+    "UPDATE user_identities SET user_id = ?1 WHERE user_id = ?2";
+const MERGE_PAYMENTS_REASSIGN_SQL: &str =
+    "UPDATE payments SET address = ?1 WHERE address = ?2 OR address = ?3";
+const MERGE_PRESERVED_BACKFILL_SQL: &str =
+    "UPDATE users_v2 SET \
+        display_name = COALESCE(display_name, ?1), \
+        email = COALESCE(email, ?2), \
+        last_login = ?3 \
+     WHERE id = ?4";
+const MERGE_ABANDONED_CLEAR_PLAN_SQL: &str = "UPDATE users_v2 SET plan = NULL WHERE id = ?1";
+const MERGE_LEGACY_USERS_CLEAR_SQL: &str =
+    "UPDATE users SET plan = NULL, solana_address = NULL WHERE address = ?1";
+
+/// Pure, host-testable ordered SQL statement plan for Phase-3 D1 merge batch.
+/// Ensures paired copy+delete statements (likes & hidden items) are always emitted atomically
+/// together and omits `user_hidden_items` statements only when migration 0007 is not present.
+#[cfg(test)]
+fn plan_phase3_merge_sql(
+    fav_mode: DbFavoritesMode,
+    include_hidden_table: bool,
+    clear_legacy_users_row: bool,
+) -> Vec<&'static str> {
+    let mut sqls = Vec::new();
+    match fav_mode {
+        DbFavoritesMode::Both => {
+            sqls.push(MERGE_LIKES_UNION_SQL);
+            sqls.push(MERGE_LIKES_DELETE_SQL);
+        }
+        DbFavoritesMode::KeepPreserved => {
+            sqls.push(MERGE_LIKES_DELETE_SQL);
+        }
+        DbFavoritesMode::KeepAbandoned => {
+            sqls.push(MERGE_LIKES_DELETE_SQL);
+            sqls.push(MERGE_LIKES_REASSIGN_SQL);
+        }
+    }
+    if include_hidden_table {
+        sqls.push(MERGE_HIDDEN_UNION_SQL);
+        sqls.push(MERGE_HIDDEN_DELETE_ABANDONED_SQL);
+    }
+    sqls.push(MERGE_IDENTITIES_MOVE_SQL);
+    sqls.push(MERGE_PAYMENTS_REASSIGN_SQL);
+    sqls.push(MERGE_PRESERVED_BACKFILL_SQL);
+    sqls.push(MERGE_ABANDONED_CLEAR_PLAN_SQL);
+    if clear_legacy_users_row {
+        sqls.push(MERGE_LEGACY_USERS_CLEAR_SQL);
+    }
+    sqls
+}
+
+/// Build and validate ALL Phase-3 D1 statements BEFORE Phase-1 DO drain so any bind failure
+/// aborts cleanly before any irreversible Durable Object state change occurs.
+fn build_phase3_merge_statements(
+    db: &worker::D1Database,
+    preserved: &ResolvedAccount,
+    abandoned: &ResolvedAccount,
+    fav_mode: DbFavoritesMode,
+    include_hidden_table: bool,
+    now: u64,
+) -> worker::Result<Vec<worker::D1PreparedStatement>> {
+    let mut stmts = Vec::with_capacity(10);
+    match fav_mode {
+        DbFavoritesMode::Both => {
+            stmts.push(
+                db.prepare(MERGE_LIKES_UNION_SQL)
+                    .bind(&[preserved.user_id.as_str().into(), abandoned.user_id.as_str().into()])?,
+            );
+            stmts.push(
+                db.prepare(MERGE_LIKES_DELETE_SQL)
+                    .bind(&[abandoned.user_id.as_str().into()])?,
+            );
+        }
+        DbFavoritesMode::KeepPreserved => {
+            stmts.push(
+                db.prepare(MERGE_LIKES_DELETE_SQL)
+                    .bind(&[abandoned.user_id.as_str().into()])?,
+            );
+        }
+        DbFavoritesMode::KeepAbandoned => {
+            stmts.push(
+                db.prepare(MERGE_LIKES_DELETE_SQL)
+                    .bind(&[preserved.user_id.as_str().into()])?,
+            );
+            stmts.push(
+                db.prepare(MERGE_LIKES_REASSIGN_SQL)
+                    .bind(&[preserved.user_id.as_str().into(), abandoned.user_id.as_str().into()])?,
+            );
+        }
+    }
+
+    if include_hidden_table {
+        stmts.push(
+            db.prepare(MERGE_HIDDEN_UNION_SQL)
+                .bind(&[preserved.user_id.as_str().into(), abandoned.user_id.as_str().into()])?,
+        );
+        stmts.push(
+            db.prepare(MERGE_HIDDEN_DELETE_ABANDONED_SQL)
+                .bind(&[abandoned.user_id.as_str().into()])?,
+        );
+    }
+
+    // Move all identities (login + payment) from abandoned account to preserved account.
+    stmts.push(
+        db.prepare(MERGE_IDENTITIES_MOVE_SQL)
+            .bind(&[preserved.user_id.as_str().into(), abandoned.user_id.as_str().into()])?,
+    );
+
+    // Re-attribute payment receipts to preserved account.
+    stmts.push(
+        db.prepare(MERGE_PAYMENTS_REASSIGN_SQL).bind(&[
+            preserved.user_id.as_str().into(),
+            abandoned.user_id.as_str().into(),
+            abandoned.account_do_key.as_str().into(),
+        ])?,
+    );
+
+    // Backfill display_name / email on preserved account if blank; clear abandoned plan mirror.
+    let abandoned_name_js: JsValue = abandoned
+        .display_name
+        .as_deref()
+        .map_or(JsValue::NULL, Into::into);
+    let abandoned_email_js: JsValue = abandoned
+        .email
+        .as_deref()
+        .map_or(JsValue::NULL, Into::into);
+    stmts.push(db.prepare(MERGE_PRESERVED_BACKFILL_SQL).bind(&[
+        abandoned_name_js,
+        abandoned_email_js,
+        (now as f64).into(),
+        preserved.user_id.as_str().into(),
+    ])?);
+    stmts.push(
+        db.prepare(MERGE_ABANDONED_CLEAR_PLAN_SQL)
+            .bind(&[abandoned.user_id.as_str().into()])?,
+    );
+    if session::is_valid_principal(&abandoned.account_do_key) {
+        stmts.push(
+            db.prepare(MERGE_LEGACY_USERS_CLEAR_SQL)
+                .bind(&[abandoned.account_do_key.as_str().into()])?,
+        );
+    }
+    Ok(stmts)
+}
+
+/// Pure reference model of the Phase-3 `user_hidden_items` merge union
+/// (`INSERT OR IGNORE` into preserved + `DELETE` abandoned) for host unit tests.
+#[cfg(test)]
+fn union_hidden_items_for_merge(
+    preserved_rows: &[crate::types::HiddenRow],
+    abandoned_rows: &[crate::types::HiddenRow],
+) -> Vec<crate::types::HiddenRow> {
+    use std::collections::HashSet;
+
+    let mut seen: HashSet<(String, i64)> = HashSet::new();
+    let mut out = Vec::new();
+    for row in preserved_rows {
+        if seen.insert((row.kind.clone(), row.target_id)) {
+            out.push(row.clone());
+        }
+    }
+    for row in abandoned_rows {
+        if seen.insert((row.kind.clone(), row.target_id)) {
+            out.push(row.clone());
+        }
+    }
+    out
+}
+
 /// Expected EIP-4361 statement for linking/merging an Ethereum wallet with `user_id`.
 pub fn expected_siwe_merge_statement(user_id: &str) -> String {
     format!("Link or merge Ethereum wallet with account {user_id}.")
@@ -150,7 +334,7 @@ pub struct StartWalletMergeReq {
     pub signed_message: Option<String>,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Serialize, Deserialize)]
 pub struct MergeAccountSummary {
     pub user_id: String,
     pub display_address: String,
@@ -159,19 +343,27 @@ pub struct MergeAccountSummary {
     pub identities: Vec<IdentityView>,
     pub balance: i64,
     pub paid_balance: i64,
+    #[serde(default)]
+    pub airdrop_balance: i64,
     pub free_balance: i64,
     pub plan: Option<String>,
     pub period_end: u64,
     pub plan_refund_paid: i64,
+    #[serde(default)]
+    pub plan_refund_airdrop: i64,
     pub favorites_count: i64,
     pub payments_count: i64,
     pub total_views: i64,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Serialize, Deserialize)]
 pub struct MergeTransferPreview {
     pub paid_balance_moved: i64,
+    #[serde(default)]
+    pub airdrop_balance_moved: i64,
     pub plan_refund_moved: i64,
+    #[serde(default)]
+    pub plan_refund_airdrop_moved: i64,
     pub total_credits_added: i64,
     pub free_credits_forfeited: i64,
     pub resulting_balance: i64,
@@ -214,13 +406,17 @@ pub struct ConfirmMergeReq {
     pub favorites: FavoritesChoice,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Serialize, Deserialize)]
 pub struct ConfirmMergeResp {
     pub merge_id: String,
     pub preserved_user_id: String,
     pub abandoned_user_id: String,
     pub paid_balance_moved: i64,
+    #[serde(default)]
+    pub airdrop_balance_moved: i64,
     pub plan_refund_moved: i64,
+    #[serde(default)]
+    pub plan_refund_airdrop_moved: i64,
     pub total_credits_added: i64,
     pub free_credits_forfeited: i64,
     pub new_balance: i64,
@@ -353,7 +549,9 @@ fn transfer_preview(
 ) -> MergeTransferPreview {
     MergeTransferPreview {
         paid_balance_moved: abandoned_credits.paid_balance_transfer,
+        airdrop_balance_moved: abandoned_credits.airdrop_balance_transfer,
         plan_refund_moved: abandoned_credits.plan_refund_paid,
+        plan_refund_airdrop_moved: abandoned_credits.plan_refund_airdrop,
         total_credits_added: abandoned_credits.total_transferable,
         free_credits_forfeited: abandoned_credits.total_free_forfeited,
         resulting_balance: kept_balance.saturating_add(abandoned_credits.total_transferable),
@@ -405,10 +603,12 @@ async fn load_account_preview(
         identities,
         balance: do_prev.balance,
         paid_balance: do_prev.credits.paid_balance_transfer,
+        airdrop_balance: do_prev.credits.airdrop_balance_transfer,
         free_balance: do_prev.credits.free_balance_forfeited,
         plan: do_prev.plan,
         period_end: do_prev.period_end,
         plan_refund_paid: do_prev.credits.plan_refund_paid,
+        plan_refund_airdrop: do_prev.credits.plan_refund_airdrop,
         favorites_count,
         payments_count,
         total_views: do_prev.total_views,
@@ -925,6 +1125,43 @@ pub async fn confirm(
         Err(_) => return auth::internal_error(),
     };
 
+    // Pre-flight BEFORE Phase-1 DO drain:
+    // 1. Verify `user_hidden_items` (migration 0007) availability cleanly so rolling deploys
+    //    cannot fail Phase 3 after an irreversible DO drain.
+    // 2. Construct & bind ALL Phase-3 D1 statements upfront with strict `?` error propagation.
+    #[derive(Deserialize)]
+    struct TableCheckRow {
+        #[allow(dead_code)]
+        name: String,
+    }
+    let has_hidden_table = match db
+        .prepare(
+            "SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'user_hidden_items' LIMIT 1",
+        )
+        .first::<TableCheckRow>(None)
+        .await
+    {
+        Ok(opt) => opt.is_some(),
+        Err(e) => {
+            worker::console_error!("merge preflight hidden-table check failed: {e:?}");
+            return auth::internal_error();
+        }
+    };
+    let phase3_stmts = match build_phase3_merge_statements(
+        &db,
+        &preserved,
+        &abandoned,
+        fav_mode,
+        has_hidden_table,
+        now,
+    ) {
+        Ok(s) => s,
+        Err(e) => {
+            worker::console_error!("merge preflight Phase-3 statement build failed: {e:?}");
+            return auth::internal_error();
+        }
+    };
+
     // Best-effort audit insert before draining (safe even during rolling deploy before 0006).
     let audit_started = if let Ok(stmt) = db
         .prepare(
@@ -948,8 +1185,9 @@ pub async fn confirm(
         false
     };
 
-    // Phase 1: Atomically freeze & drain the abandoned DO (reclaims holds, computes exact paid
-    // balance + prorated paid subscription refund, zeroes balance/plan, suspends, revokes sessions).
+    // Phase 1: Atomically freeze & drain the abandoned DO (reclaims expired holds, rejects live
+    // holds with 409, computes exact paid + airdrop balances & prorated plan refunds, zeroes
+    // balance/plan, suspends, revokes sessions).
     let drained = match do_client::do_merge_drain(
         &st.env,
         &abandoned.account_do_key,
@@ -966,18 +1204,29 @@ pub async fn confirm(
             worker::console_error!("merge_drain failed for {}: {e:?}", abandoned.account_do_key);
             return auth::api_error(
                 StatusCode::CONFLICT,
-                "Could not finalize draining the abandoned account (it may already be merged or suspended).",
+                "Could not finalize draining the abandoned account (it may have active in-flight requests, or may already be merged or suspended).",
             );
         }
     };
 
-    // Phase 2: Idempotently credit paid points + total views into the preserved DO.
+    // Phase 2: Idempotently credit transferable paid + airdrop points + total views into the preserved DO.
+    // Paid plan refunds stay paid; airdrop plan refunds return strictly to `airdrop_balance`.
+    let paid_and_plan_points = drained
+        .credits
+        .paid_balance_transfer
+        .saturating_add(drained.credits.plan_refund_paid);
+    let airdrop_and_plan_points = drained
+        .credits
+        .airdrop_balance_transfer
+        .saturating_add(drained.credits.plan_refund_airdrop);
     let received = match do_client::do_merge_receive(
         &st.env,
         &preserved.account_do_key,
         &MergeReceiveDoReq {
             merge_id: merge_id.clone(),
-            paid_points: drained.credits.total_transferable,
+            paid_points: paid_and_plan_points,
+            airdrop_points: airdrop_and_plan_points,
+            reassigned_d1_paid_deposits: abandoned_paid_deposits,
             total_views: drained.total_views_transferred,
         },
     )
@@ -996,111 +1245,9 @@ pub async fn confirm(
         }
     };
 
-    // Phase 3: Atomic D1 batch — migrate favorites, identities, payment history, and clear plan mirror.
-    let mut stmts = Vec::new();
-    match fav_mode {
-        DbFavoritesMode::Both => {
-            if let Ok(s1) = db
-                .prepare(
-                    "INSERT OR IGNORE INTO likes (address, kind, target_id, created_at) \
-                     SELECT ?1, kind, target_id, created_at FROM likes WHERE address = ?2",
-                )
-                .bind(&[preserved.user_id.as_str().into(), abandoned.user_id.as_str().into()])
-            {
-                stmts.push(s1);
-            }
-            if let Ok(s2) = db
-                .prepare("DELETE FROM likes WHERE address = ?1")
-                .bind(&[abandoned.user_id.as_str().into()])
-            {
-                stmts.push(s2);
-            }
-        }
-        DbFavoritesMode::KeepPreserved => {
-            if let Ok(s) = db
-                .prepare("DELETE FROM likes WHERE address = ?1")
-                .bind(&[abandoned.user_id.as_str().into()])
-            {
-                stmts.push(s);
-            }
-        }
-        DbFavoritesMode::KeepAbandoned => {
-            if let Ok(s1) = db
-                .prepare("DELETE FROM likes WHERE address = ?1")
-                .bind(&[preserved.user_id.as_str().into()])
-            {
-                stmts.push(s1);
-            }
-            if let Ok(s2) = db
-                .prepare("UPDATE likes SET address = ?1 WHERE address = ?2")
-                .bind(&[preserved.user_id.as_str().into(), abandoned.user_id.as_str().into()])
-            {
-                stmts.push(s2);
-            }
-        }
-    }
-
-    // Move all identities (login + payment) from abandoned account to preserved account.
-    if let Ok(s) = db
-        .prepare("UPDATE user_identities SET user_id = ?1 WHERE user_id = ?2")
-        .bind(&[preserved.user_id.as_str().into(), abandoned.user_id.as_str().into()])
-    {
-        stmts.push(s);
-    }
-
-    // Re-attribute payment receipts to preserved account.
-    if let Ok(s) = db
-        .prepare("UPDATE payments SET address = ?1 WHERE address = ?2 OR address = ?3")
-        .bind(&[
-            preserved.user_id.as_str().into(),
-            abandoned.user_id.as_str().into(),
-            abandoned.account_do_key.as_str().into(),
-        ])
-    {
-        stmts.push(s);
-    }
-
-    // Backfill display_name / email on preserved account if blank; clear abandoned plan mirror.
-    let abandoned_name_js: JsValue = abandoned
-        .display_name
-        .as_deref()
-        .map_or(JsValue::NULL, Into::into);
-    let abandoned_email_js: JsValue = abandoned
-        .email
-        .as_deref()
-        .map_or(JsValue::NULL, Into::into);
-    if let Ok(s) = db
-        .prepare(
-            "UPDATE users_v2 SET \
-                display_name = COALESCE(display_name, ?1), \
-                email = COALESCE(email, ?2), \
-                last_login = ?3 \
-             WHERE id = ?4",
-        )
-        .bind(&[
-            abandoned_name_js,
-            abandoned_email_js,
-            (now as f64).into(),
-            preserved.user_id.as_str().into(),
-        ])
-    {
-        stmts.push(s);
-    }
-    if let Ok(s) = db
-        .prepare("UPDATE users_v2 SET plan = NULL WHERE id = ?1")
-        .bind(&[abandoned.user_id.as_str().into()])
-    {
-        stmts.push(s);
-    }
-    if session::is_valid_principal(&abandoned.account_do_key)
-        && let Ok(s) = db
-            .prepare("UPDATE users SET plan = NULL, solana_address = NULL WHERE address = ?1")
-            .bind(&[abandoned.account_do_key.as_str().into()])
-    {
-        stmts.push(s);
-    }
-
-    if let Err(e) = db.batch(stmts).await {
+    // Phase 3: Execute the pre-validated atomic D1 batch (favorites, hidden items, identities,
+    // payment history, display_name/email backfill, and plan mirror cleanup).
+    if let Err(e) = db.batch(phase3_stmts).await {
         worker::console_error!("merge D1 batch failed (merge_id={merge_id}): {e:?}");
         return auth::internal_error();
     }
@@ -1199,7 +1346,9 @@ pub async fn confirm(
             preserved_user_id: preserved.user_id,
             abandoned_user_id: abandoned.user_id,
             paid_balance_moved: drained.credits.paid_balance_transfer,
+            airdrop_balance_moved: drained.credits.airdrop_balance_transfer,
             plan_refund_moved: drained.credits.plan_refund_paid,
+            plan_refund_airdrop_moved: drained.credits.plan_refund_airdrop,
             total_credits_added: drained.credits.total_transferable,
             free_credits_forfeited: drained.credits.total_free_forfeited,
             new_balance: received.balance,
@@ -1281,5 +1430,111 @@ mod tests {
             ),
             (AssuranceLevel::Verified18, true)
         );
+    }
+
+    #[test]
+    fn merge_hidden_items_unions_without_clobbering_preserved_entries() {
+        use crate::types::HiddenRow;
+
+        assert!(MERGE_HIDDEN_UNION_SQL.contains("INSERT OR IGNORE INTO user_hidden_items"));
+        assert!(MERGE_HIDDEN_UNION_SQL.contains("WHERE user_id = ?2"));
+        assert_eq!(
+            MERGE_HIDDEN_DELETE_ABANDONED_SQL,
+            "DELETE FROM user_hidden_items WHERE user_id = ?1"
+        );
+
+        let preserved = vec![HiddenRow {
+            kind: "post".into(),
+            target_id: 10,
+            reason: Some("kept reason".into()),
+            created_at: 200,
+        }];
+        let abandoned = vec![
+            HiddenRow {
+                kind: "post".into(),
+                target_id: 10,
+                reason: Some("abandoned duplicate".into()),
+                created_at: 100,
+            },
+            HiddenRow {
+                kind: "image".into(),
+                target_id: 55,
+                reason: Some("dislike".into()),
+                created_at: 150,
+            },
+        ];
+
+        let merged = union_hidden_items_for_merge(&preserved, &abandoned);
+        assert_eq!(merged.len(), 2);
+        // Preserved entry wins on conflict (INSERT OR IGNORE semantics)
+        assert_eq!(merged[0].target_id, 10);
+        assert_eq!(merged[0].reason.as_deref(), Some("kept reason"));
+        // Abandoned-only item is copied over so it never reappears after merge
+        assert_eq!(merged[1].kind, "image");
+        assert_eq!(merged[1].target_id, 55);
+    }
+
+    #[test]
+    fn phase3_merge_plan_pairs_hidden_union_and_delete_and_handles_rolling_deploy() {
+        // When migration 0007 is present, union MUST immediately precede delete (never delete alone).
+        let with_hidden = plan_phase3_merge_sql(DbFavoritesMode::Both, true, true);
+        let union_idx = with_hidden
+            .iter()
+            .position(|&s| s == MERGE_HIDDEN_UNION_SQL)
+            .expect("union SQL present");
+        let delete_idx = with_hidden
+            .iter()
+            .position(|&s| s == MERGE_HIDDEN_DELETE_ABANDONED_SQL)
+            .expect("delete SQL present");
+        assert_eq!(delete_idx, union_idx + 1);
+        assert!(with_hidden.contains(&MERGE_IDENTITIES_MOVE_SQL));
+        assert!(with_hidden.contains(&MERGE_PAYMENTS_REASSIGN_SQL));
+        assert!(with_hidden.contains(&MERGE_LEGACY_USERS_CLEAR_SQL));
+
+        // When migration 0007 is absent (pre-flight check returned false), NEITHER hidden SQL runs.
+        let without_hidden = plan_phase3_merge_sql(DbFavoritesMode::KeepPreserved, false, false);
+        assert!(!without_hidden.contains(&MERGE_HIDDEN_UNION_SQL));
+        assert!(!without_hidden.contains(&MERGE_HIDDEN_DELETE_ABANDONED_SQL));
+        assert!(!without_hidden.contains(&MERGE_LEGACY_USERS_CLEAR_SQL));
+        assert!(without_hidden.contains(&MERGE_IDENTITIES_MOVE_SQL));
+        assert!(without_hidden.contains(&MERGE_PAYMENTS_REASSIGN_SQL));
+    }
+
+    #[test]
+    fn merge_dtos_expose_airdrop_and_plan_refund_airdrop_with_defaults() {
+        let credits = MergeCreditBreakdown {
+            balance: 10_000,
+            paid_balance_transfer: 2_000,
+            airdrop_balance_transfer: 5_000,
+            free_balance_forfeited: 3_000,
+            plan_refund_total: 10_000,
+            plan_refund_paid: 2_500,
+            plan_refund_airdrop: 6_000,
+            plan_free_forfeited: 1_500,
+            total_transferable: 15_500,
+            total_free_forfeited: 4_500,
+        };
+        let prev = transfer_preview(1_000, &credits);
+        assert_eq!(prev.paid_balance_moved, 2_000);
+        assert_eq!(prev.airdrop_balance_moved, 5_000);
+        assert_eq!(prev.plan_refund_moved, 2_500);
+        assert_eq!(prev.plan_refund_airdrop_moved, 6_000);
+        assert_eq!(prev.total_credits_added, 15_500);
+        assert_eq!(prev.resulting_balance, 16_500);
+
+        // Legacy JSON missing new airdrop fields deserializes with defaults = 0.
+        let legacy_prev: MergeTransferPreview = serde_json::from_str(
+            r#"{"paid_balance_moved":100,"plan_refund_moved":50,"total_credits_added":150,"free_credits_forfeited":0,"resulting_balance":250}"#,
+        )
+        .unwrap();
+        assert_eq!(legacy_prev.airdrop_balance_moved, 0);
+        assert_eq!(legacy_prev.plan_refund_airdrop_moved, 0);
+
+        let legacy_confirm: ConfirmMergeResp = serde_json::from_str(
+            r#"{"merge_id":"m1","preserved_user_id":"u1","abandoned_user_id":"u2","paid_balance_moved":100,"plan_refund_moved":50,"total_credits_added":150,"free_credits_forfeited":0,"new_balance":250,"favorites_count":1,"identities_count":2}"#,
+        )
+        .unwrap();
+        assert_eq!(legacy_confirm.airdrop_balance_moved, 0);
+        assert_eq!(legacy_confirm.plan_refund_airdrop_moved, 0);
     }
 }

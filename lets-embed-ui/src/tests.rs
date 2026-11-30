@@ -7,9 +7,9 @@ use crate::components::{
 };
 use crate::layout::{format_duration, layout_masonry};
 use crate::models::{
-    Density, GalleryBlurMode, GalleryMask, GalleryMaskPreset, GalleryMedia, GalleryMediaKind,
-    MAX_REPORT_NOTE_CHARS, NoticeContent, PresetTemplate, RuleConnector, SelectOption,
-    SelectVariant, ViewerItem,
+    Density, EffectiveMediaVisibility, GalleryBlurMode, GalleryMask, GalleryMaskPreset,
+    GalleryMedia, GalleryMediaKind, MAX_REPORT_NOTE_CHARS, NoticeContent, PresetTemplate,
+    RuleConnector, SelectOption, SelectVariant, ViewerItem, resolve_effective_visibility,
 };
 use crate::rule_syntax::{
     MAX_RULE_LEN, MAX_TERMS_PER_RULE, format_rule_blocks, format_score,
@@ -273,11 +273,108 @@ fn viewer_item_effective_download_url_gates_spoiler_and_locked_media() {
         download_url: Some("/media/image/55?cap=SECRET".into()),
         download_filename: None,
         liked: None,
+        hidden: false,
     };
     assert_eq!(spoiler.effective_download_url(false), None);
     assert_eq!(
         spoiler.effective_download_url(true),
         Some("/media/image/55?cap=SECRET")
+    );
+
+    // Clear item hidden by user MUST suppress download URL until unhidden.
+    let hidden_clear = ViewerItem {
+        id: 56,
+        kind: GalleryMediaKind::Image,
+        title: "Hidden Clear".into(),
+        media: GalleryMedia::Clear {
+            id: 56,
+            kind: GalleryMediaKind::Image,
+            width: 800,
+            height: 600,
+            url: "/media/image/56?cap=ok".into(),
+            alt: String::new(),
+            duration_secs: None,
+        },
+        details_href: None,
+        download_url: Some("/media/image/56?cap=ok".into()),
+        download_filename: None,
+        liked: None,
+        hidden: true,
+    };
+    assert_eq!(hidden_clear.effective_download_url(false), None);
+    assert_eq!(hidden_clear.effective_download_url(true), None);
+}
+
+#[test]
+fn policy_v3_always_wins_over_user_hide_and_unhide() {
+    let locked = GalleryMedia::Locked {
+        id: 1,
+        kind: GalleryMediaKind::Image,
+        width: 800,
+        height: 600,
+        mask: GalleryMask {
+            rule_id: "r18".into(),
+            label: "R-18".into(),
+            preset: GalleryMaskPreset::R18,
+            reason: None,
+            requires_login: true,
+            requires_age: true,
+            requires_terms: true,
+            cta_label: None,
+        },
+    };
+    let spoiler = GalleryMedia::Spoiler {
+        id: 2,
+        kind: GalleryMediaKind::Image,
+        width: 800,
+        height: 600,
+        preview_url: "/media/preview/2".into(),
+        reveal_url: "/media/image/2".into(),
+        alt: String::new(),
+        duration_secs: None,
+        rule_id: "sens".into(),
+        label: "Sensitive".into(),
+        preset: GalleryMaskPreset::Sensitive,
+        blur_mode: GalleryBlurMode::ServerTransform,
+    };
+    let clear = GalleryMedia::Clear {
+        id: 3,
+        kind: GalleryMediaKind::Image,
+        width: 800,
+        height: 600,
+        url: "/media/image/3".into(),
+        alt: String::new(),
+        duration_secs: None,
+    };
+
+    // Policy Locked (Placeholder) ALWAYS wins regardless of user hidden state.
+    assert_eq!(
+        resolve_effective_visibility(&locked, false),
+        EffectiveMediaVisibility::PolicyLocked
+    );
+    assert_eq!(
+        resolve_effective_visibility(&locked, true),
+        EffectiveMediaVisibility::PolicyLocked
+    );
+
+    // Policy Spoiler (Blurred) ALWAYS wins regardless of user hidden state.
+    assert_eq!(
+        resolve_effective_visibility(&spoiler, false),
+        EffectiveMediaVisibility::PolicyBlurred
+    );
+    assert_eq!(
+        resolve_effective_visibility(&spoiler, true),
+        EffectiveMediaVisibility::PolicyBlurred
+    );
+
+    // Clear respects user hide/unhide.
+    assert_eq!(
+        resolve_effective_visibility(&clear, true),
+        EffectiveMediaVisibility::UserHidden
+    );
+    assert_eq!(
+        resolve_effective_visibility(&clear, false),
+        EffectiveMediaVisibility::Clear
     );
 }
 
@@ -740,6 +837,7 @@ mod ssr_render_tests {
                         video_count: 2,
                         details_href: Some("/details/10".into()),
                         liked: Some(true),
+                        hidden: false,
                     },
                     GalleryCard {
                         key: "post:2".into(),
@@ -758,6 +856,7 @@ mod ssr_render_tests {
                         video_count: 1,
                         details_href: Some("/details/SHOULD_NOT_APPEAR".into()),
                         liked: Some(false),
+                        hidden: false,
                     },
                 ]
             });
@@ -922,6 +1021,7 @@ mod ssr_render_tests {
                     download_url: Some("/media/image/77?cap=SECRET_NEVER_LEAK".into()),
                     download_filename: None,
                     liked: None,
+                    hidden: false,
                 }]
             });
             let idx = RwSignal::new(Some(0usize));
@@ -957,6 +1057,8 @@ mod ssr_render_tests {
                     total_images: 0,
                     total_videos: 1,
                     liked: Some(false),
+                    hidden: false,
+                    hidden_video_ids: vec![],
                     loading: false,
                     error: None,
                 })
@@ -978,6 +1080,7 @@ mod ssr_render_tests {
                     download_url: Some("/media/image/900?cap=NO_LEAK_DL".into()),
                     download_filename: None,
                     liked: None,
+                    hidden: false,
                 }]
             });
             let viewer_idx = RwSignal::new(Some(0usize));
@@ -1563,6 +1666,213 @@ mod ssr_render_tests {
         assert!(html.contains("maid"));
         assert!(html.contains("long hair"));
         assert!(html.contains("0.55"));
+    }
+
+    #[test]
+    fn media_tile_hidden_cover_preserves_aspect_ratio_and_respects_policy_v3_precedence() {
+        let html = render_ssr(|| {
+            let cards = Signal::derive(|| {
+                vec![
+                    // Clear + hidden -> frosted blur cover with direct Unhide button
+                    GalleryCard {
+                        key: "post:11".into(),
+                        id: 11,
+                        kind: GalleryCardKind::Post,
+                        title: "Hidden Post".into(),
+                        subtitle: None,
+                        media: GalleryMedia::Clear {
+                            id: 110,
+                            kind: GalleryMediaKind::Image,
+                            width: 1200,
+                            height: 1600,
+                            url: "/media/image/110?cap=ok".into(),
+                            alt: "Hidden Post".into(),
+                            duration_secs: None,
+                        },
+                        image_count: 5,
+                        video_count: 0,
+                        details_href: Some("/details/110".into()),
+                        liked: Some(true),
+                        hidden: true,
+                    },
+                    // Locked + hidden=true -> Policy v3 ContentMaskCard STILL wins
+                    GalleryCard {
+                        key: "image:22".into(),
+                        id: 22,
+                        kind: GalleryCardKind::Image,
+                        title: "Locked Item".into(),
+                        subtitle: None,
+                        media: GalleryMedia::Locked {
+                            id: 22,
+                            kind: GalleryMediaKind::Image,
+                            width: 800,
+                            height: 600,
+                            mask: sample_locked_mask(GalleryMaskPreset::R18),
+                        },
+                        image_count: 0,
+                        video_count: 0,
+                        details_href: Some("/details/NEVER_LEAK".into()),
+                        liked: Some(false),
+                        hidden: true,
+                    },
+                    // Spoiler + hidden=true -> Policy v3 SpoilerOverlay STILL wins (never leaks reveal_url)
+                    GalleryCard {
+                        key: "image:33".into(),
+                        id: 33,
+                        kind: GalleryCardKind::Image,
+                        title: "Spoiler Item".into(),
+                        subtitle: None,
+                        media: GalleryMedia::Spoiler {
+                            id: 33,
+                            kind: GalleryMediaKind::Image,
+                            width: 600,
+                            height: 900,
+                            preview_url: "/media/preview/33?cap=blur".into(),
+                            reveal_url: "/media/image/33?cap=SECRET_REVEAL".into(),
+                            alt: "Spoiler".into(),
+                            duration_secs: None,
+                            rule_id: "sens".into(),
+                            label: "Sensitive".into(),
+                            preset: GalleryMaskPreset::Sensitive,
+                            blur_mode: GalleryBlurMode::ServerTransform,
+                        },
+                        image_count: 0,
+                        video_count: 0,
+                        details_href: None,
+                        liked: Some(false),
+                        hidden: true,
+                    },
+                ]
+            });
+            let density = Signal::derive(|| Density::Medium);
+            view! {
+                <MasonryGallery
+                    cards=cards
+                    density=density
+                    on_hide_toggle=Callback::new(|_| {})
+                />
+            }
+        });
+
+        assert!(html.contains("le-hidden-cover"));
+        assert!(html.contains("aspect-ratio: 1200 / 1600;"));
+        assert!(html.contains("Post hidden"));
+        assert!(html.contains("Unhide post"));
+        assert!(html.contains("le-mask-card--r18"));
+        assert!(html.contains("le-spoiler-img--server"));
+        assert!(!html.contains("NEVER_LEAK"));
+        assert!(!html.contains("SECRET_REVEAL"));
+    }
+
+    #[test]
+    fn toast_store_action_renders_button_and_invokes_callback_once() {
+        use std::sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        };
+
+        let calls = Arc::new(AtomicUsize::new(0));
+        let calls_cb = calls.clone();
+        let html = render_ssr(|| {
+            let store = provide_toast_store();
+            let id = store.info_with_action(
+                "Post hidden",
+                Some("Blurred across your gallery.".into()),
+                "Undo",
+                Callback::new(move |()| {
+                    calls_cb.fetch_add(1, Ordering::SeqCst);
+                }),
+            );
+            let rendered = view! { <ToastHost store=store /> };
+            assert_eq!(store.items().len(), 1);
+            assert_eq!(store.items()[0].action_label.as_deref(), Some("Undo"));
+            store.trigger_action(id);
+            assert!(store.items().is_empty());
+            rendered
+        });
+        assert!(html.contains("le-toast-host"));
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn lightbox_distinguishes_inherited_post_hide_from_item_hide() {
+        let html = render_ssr(|| {
+            let album = Signal::derive(|| {
+                Some(LightboxAlbum {
+                    post_id: 77,
+                    title: "Hidden Album".into(),
+                    authors: vec![],
+                    images: vec![
+                        // Image NOT individually hidden, only inherited from hidden post
+                        GalleryCard {
+                            key: "image:701".into(),
+                            id: 701,
+                            kind: GalleryCardKind::Image,
+                            title: "Inherited".into(),
+                            subtitle: None,
+                            media: GalleryMedia::Clear {
+                                id: 701,
+                                kind: GalleryMediaKind::Image,
+                                width: 800,
+                                height: 600,
+                                url: "/media/image/701".into(),
+                                alt: "Inherited".into(),
+                                duration_secs: None,
+                            },
+                            image_count: 0,
+                            video_count: 0,
+                            details_href: None,
+                            liked: Some(false),
+                            hidden: false,
+                        },
+                        // Image individually hidden inside hidden post
+                        GalleryCard {
+                            key: "image:702".into(),
+                            id: 702,
+                            kind: GalleryCardKind::Image,
+                            title: "Both hidden".into(),
+                            subtitle: None,
+                            media: GalleryMedia::Clear {
+                                id: 702,
+                                kind: GalleryMediaKind::Image,
+                                width: 800,
+                                height: 600,
+                                url: "/media/image/702".into(),
+                                alt: "Both".into(),
+                                duration_secs: None,
+                            },
+                            image_count: 0,
+                            video_count: 0,
+                            details_href: None,
+                            liked: Some(false),
+                            hidden: true,
+                        },
+                    ],
+                    videos: vec![],
+                    total_images: 2,
+                    total_videos: 0,
+                    liked: Some(true),
+                    hidden: true,
+                    hidden_video_ids: vec![],
+                    loading: false,
+                    error: None,
+                })
+            });
+            let density = RwSignal::new(Density::Medium);
+            view! {
+                <Lightbox
+                    album=album
+                    density=density
+                    on_close=Callback::new(|()| {})
+                    on_hide_post=Callback::new(|_| {})
+                    on_hide_item=Callback::new(|_| {})
+                />
+            }
+        });
+        assert!(html.contains("Post hidden"));
+        assert!(html.contains("Post &amp; item hidden"));
+        assert!(html.contains("Unhide post"));
+        assert!(html.contains("Unhide image"));
     }
 }
 

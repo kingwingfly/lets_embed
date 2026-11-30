@@ -612,6 +612,17 @@ pub fn SearchBar() -> impl IntoView {
                 Closure::<dyn Fn(web_sys::MessageEvent)>::new(move |ev: web_sys::MessageEvent| {
                     let data = ev.data();
                     if !data.is_null() && !data.is_undefined() {
+                        // Cross-tab per-user hide/unhide changes are handled reactively
+                        // in-place by `HideStore` without wiping or reloading the gallery.
+                        if data.is_object()
+                            && js_sys::Reflect::get(&data, &wasm_bindgen::JsValue::from_str("type"))
+                                .ok()
+                                .and_then(|v| v.as_string())
+                                .as_deref()
+                                == Some("hidden_change")
+                        {
+                            return;
+                        }
                         trigger_invalidation();
                     }
                 });

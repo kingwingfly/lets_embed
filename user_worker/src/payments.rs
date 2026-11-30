@@ -853,6 +853,8 @@ async fn finalize_credit(
         points,
         key: format!("tx:{tx_hash}"),
         reason: "topup".into(),
+        credit_type: crate::types::CreditType::Standard,
+        actor: None,
     };
     let bal = match do_client::do_credit(&st.env, do_key, &credit).await {
         Ok(b) => b,

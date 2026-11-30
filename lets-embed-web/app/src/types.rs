@@ -599,6 +599,7 @@ pub fn projected_image_to_card(
         video_count: 0,
         details_href: (!img.is_placeholder()).then(|| format!("/details/{id}")),
         liked,
+        hidden: false,
     }
 }
 
@@ -629,6 +630,7 @@ pub fn projected_image_to_viewer_item(
         download_url,
         download_filename: None,
         liked,
+        hidden: false,
     }
 }
 

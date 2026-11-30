@@ -1,4 +1,5 @@
 pub mod access;
+pub mod account_modal;
 pub mod accounts;
 pub mod age_legal;
 pub mod geo;

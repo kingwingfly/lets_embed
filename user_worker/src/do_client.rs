@@ -43,6 +43,8 @@ pub struct SessionIssueResp {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SessionRevokeReq {
     pub sid: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub actor: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -57,6 +59,9 @@ pub struct SessionRevokeAllReq {
     /// (`sid: None`) are invalidated atomically.
     #[serde(default)]
     pub invalidate_legacy: bool,
+    /// Optional admin actor email recorded in DO `admin_events` audit log.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub actor: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -113,9 +118,11 @@ pub struct AgeConfirmReq {
     pub sid: Option<String>,
 }
 
-#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct BillingPrefsReq {
     pub allow_paid_media: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub actor: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize)]
@@ -144,9 +151,13 @@ pub struct PreviewBudgetResp {
 pub struct MergeCreditBreakdown {
     pub balance: i64,
     pub paid_balance_transfer: i64,
+    #[serde(default)]
+    pub airdrop_balance_transfer: i64,
     pub free_balance_forfeited: i64,
     pub plan_refund_total: i64,
     pub plan_refund_paid: i64,
+    #[serde(default)]
+    pub plan_refund_airdrop: i64,
     pub plan_free_forfeited: i64,
     pub total_transferable: i64,
     pub total_free_forfeited: i64,
@@ -187,6 +198,12 @@ pub struct MergeDrainDoResp {
 pub struct MergeReceiveDoReq {
     pub merge_id: String,
     pub paid_points: i64,
+    #[serde(default)]
+    pub airdrop_points: i64,
+    /// Credited D1 `payments` total reassigned from the abandoned user to the preserved user
+    /// during Phase 3, subtracted from `merged_paid_in` so chained merges never double-count.
+    #[serde(default)]
+    pub reassigned_d1_paid_deposits: i64,
     pub total_views: i64,
 }
 
@@ -195,6 +212,133 @@ pub struct MergeReceiveDoResp {
     pub balance: i64,
     pub total_views: i64,
     pub applied: bool,
+}
+
+// ---------------------------------------------------------------------------
+// Read-Only Deep Admin Inspection (`GET /admin-inspect`)
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AdminInspectBalanceSplit {
+    pub balance: i64,
+    pub paid_balance: i64,
+    pub airdrop_balance: i64,
+    pub free_balance: i64,
+    pub merged_paid_in: i64,
+    pub plan_paid: i64,
+    pub plan_paid_real: i64,
+    #[serde(default)]
+    pub plan_paid_airdrop: i64,
+    pub prorated_refund_total: i64,
+    pub prorated_refund_paid: i64,
+    #[serde(default)]
+    pub prorated_refund_airdrop: i64,
+    pub initialized: bool,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AdminInspectWindow {
+    pub views_per_window: Option<i64>,
+    pub searches_per_window: Option<i64>,
+    pub win_start: u64,
+    pub win_views_used: i64,
+    pub win_searches_used: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AdminInspectDailyFreeItem {
+    pub kind: String,
+    pub label: String,
+    pub used: i64,
+    pub limit: i64,
+    pub price: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AdminInspectHoldSummary {
+    pub hold_id: String,
+    pub kind: String,
+    pub source: String,
+    pub cost: i64,
+    pub path: String,
+    pub created_at: i64,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AdminInspectHolds {
+    pub active_count: usize,
+    pub reserved_points: i64,
+    pub items: Vec<AdminInspectHoldSummary>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AdminInspectDedupe {
+    pub today_count: usize,
+    pub yesterday_count: usize,
+    pub total_24h: usize,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AdminInspectPreviewBudget {
+    pub unique_used: u32,
+    pub max_unique: u32,
+    pub total_hits: u32,
+    pub max_total_hits: u32,
+    pub retry_after_secs: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AdminInspectSession {
+    pub sid: String,
+    pub auth_method: String,
+    pub identity_key: String,
+    pub assurance_level: String,
+    pub strict_age_ok: bool,
+    pub created_at: u64,
+    pub expires_at: u64,
+    pub revoked_at: Option<u64>,
+    pub active: bool,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AdminInspectSafetyState {
+    pub enabled_switchers: Vec<PolicyRef>,
+    pub pref_version: u64,
+    pub terms_version: Option<u32>,
+    pub terms_digest: Option<String>,
+    pub terms_accepted_at: Option<u64>,
+    pub self_attested_18: bool,
+    pub revoked_all_before: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AdminInspectEvent {
+    pub id: i64,
+    pub action: String,
+    pub actor: String,
+    pub detail_json: String,
+    pub created_at: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AdminInspectResp {
+    pub status: StatusResp,
+    pub window: AdminInspectWindow,
+    pub credits: AdminInspectBalanceSplit,
+    pub daily_free: Vec<AdminInspectDailyFreeItem>,
+    pub daily_free_reset: u64,
+    pub holds: AdminInspectHolds,
+    pub dedupe: AdminInspectDedupe,
+    pub preview_budget: AdminInspectPreviewBudget,
+    pub active_session_count: usize,
+    #[serde(default)]
+    pub total_sessions_count: Option<u64>,
+    pub revoked_all_before: u64,
+    pub sessions: Vec<AdminInspectSession>,
+    pub safety_state: AdminInspectSafetyState,
+    #[serde(default)]
+    pub total_admin_events_count: Option<u64>,
+    pub admin_events: Vec<AdminInspectEvent>,
 }
 
 // ---------------------------------------------------------------------------
@@ -285,6 +429,7 @@ pub async fn do_session_issue(
 pub async fn do_session_revoke(env: &Env, do_key: &str, sid: &str) -> Result<()> {
     let req = SessionRevokeReq {
         sid: sid.to_string(),
+        actor: None,
     };
     let resp = call_do(env, do_key, Method::Post, "/session-revoke", Some(&req)).await?;
     expect_ok(&resp, "do session-revoke")
@@ -307,6 +452,7 @@ pub async fn do_session_info(
 ) -> Result<Option<SessionInfoResp>> {
     let req = SessionRevokeReq {
         sid: sid.to_string(),
+        actor: None,
     };
     let mut resp = call_do(env, do_key, Method::Post, "/session-info", Some(&req)).await?;
     match resp.status_code() {
@@ -348,7 +494,10 @@ pub async fn do_billing_prefs(
     do_key: &str,
     allow_paid_media: bool,
 ) -> Result<BillingPrefsResp> {
-    let req = BillingPrefsReq { allow_paid_media };
+    let req = BillingPrefsReq {
+        allow_paid_media,
+        actor: None,
+    };
     let mut resp = call_do(env, do_key, Method::Post, "/billing-prefs", Some(&req)).await?;
     expect_ok(&resp, "do billing-prefs")?;
     resp.json().await

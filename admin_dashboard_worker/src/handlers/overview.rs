@@ -44,8 +44,9 @@ pub(crate) async fn load_accounts_summary(env: &worker::Env) -> worker::Result<A
         .prepare(
             "SELECT \
                COUNT(*) AS total, \
-               COALESCE(SUM(CASE WHEN banned = 0 THEN 1 ELSE 0 END), 0) AS active, \
+               COALESCE(SUM(CASE WHEN banned = 0 AND (merged_into IS NULL OR merged_into = '') THEN 1 ELSE 0 END), 0) AS active, \
                COALESCE(SUM(CASE WHEN banned != 0 THEN 1 ELSE 0 END), 0) AS banned, \
+               COALESCE(SUM(CASE WHEN merged_into IS NOT NULL AND merged_into != '' THEN 1 ELSE 0 END), 0) AS merged, \
                COALESCE(SUM(CASE WHEN plan = 'basic' THEN 1 ELSE 0 END), 0) AS basic, \
                COALESCE(SUM(CASE WHEN plan = 'pro' THEN 1 ELSE 0 END), 0) AS pro, \
                COALESCE(SUM(CASE WHEN account_do_key LIKE '0x%' THEN 1 ELSE 0 END), 0) AS eth, \

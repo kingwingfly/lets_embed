@@ -201,7 +201,7 @@ const mf = new Miniflare({
       // Match production Cloudflare Access scoping (F31): ONLY `/admin` and `/admin/*`
       // receive a Cloudflare Access identity (`admin@localhost`); all public gallery,
       // `/user/*`, `/media/*`, and `/api/safety/reveal` routes run unprivileged so guest
-      // sessions (`le_guest_sid`) and metering are exercised faithfully!
+      // sessions (`__Host-le_guest_sid`) and metering are exercised faithfully!
       {
         ...builtWorker('gateway_worker'),
         ...gatewaySharedConfig,
@@ -280,26 +280,226 @@ const mf = new Miniflare({
   resourcePersistencePath: MF_PERSIST_DIR,
 });
 
+function splitSqlStatements(rawSql) {
+  const stmts = [];
+  let buf = '';
+  let inSingle = false;
+  let inDouble = false;
+  let inLineComment = false;
+  let inBlockComment = false;
+
+  for (let i = 0; i < rawSql.length; i++) {
+    const ch = rawSql[i];
+    const next = rawSql[i + 1];
+
+    if (inLineComment) {
+      if (ch === '\n') {
+        inLineComment = false;
+        buf += '\n';
+      }
+      continue;
+    }
+    if (inBlockComment) {
+      if (ch === '*' && next === '/') {
+        inBlockComment = false;
+        i++;
+      }
+      continue;
+    }
+    if (inSingle) {
+      buf += ch;
+      if (ch === "'") {
+        if (next === "'") {
+          buf += next;
+          i++;
+        } else {
+          inSingle = false;
+        }
+      }
+      continue;
+    }
+    if (inDouble) {
+      buf += ch;
+      if (ch === '"') {
+        if (next === '"') {
+          buf += next;
+          i++;
+        } else {
+          inDouble = false;
+        }
+      }
+      continue;
+    }
+
+    if (ch === '-' && next === '-') {
+      inLineComment = true;
+      i++;
+      continue;
+    }
+    if (ch === '/' && next === '*') {
+      inBlockComment = true;
+      i++;
+      continue;
+    }
+    if (ch === "'") {
+      inSingle = true;
+      buf += ch;
+      continue;
+    }
+    if (ch === '"') {
+      inDouble = true;
+      buf += ch;
+      continue;
+    }
+    if (ch === ';') {
+      const trimmed = buf.trim();
+      if (trimmed) stmts.push(trimmed);
+      buf = '';
+      continue;
+    }
+    buf += ch;
+  }
+
+  const tail = buf.trim();
+  if (tail) stmts.push(tail);
+  return stmts;
+}
+
+function discoverMigrationFiles(migrationsDir) {
+  const files = fs
+    .readdirSync(migrationsDir, { withFileTypes: true })
+    .filter((entry) => entry.isFile() && /^[0-9].*\.sql$/.test(entry.name))
+    .map((entry) => entry.name)
+    .sort((a, b) => {
+      const numA = parseInt(a, 10);
+      const numB = parseInt(b, 10);
+      if (numA !== numB) return numA - numB;
+      return a < b ? -1 : a > b ? 1 : 0;
+    });
+  if (files.length === 0) {
+    throw new Error(`No numbered SQL migration files found in ${migrationsDir}`);
+  }
+  return files;
+}
+
 const url = await mf.ready;
 const db = await mf.getD1Database('DB', 'lets-embed-user-worker');
-for (const file of [
-  '0001_users.sql',
-  '0002_site_settings.sql',
-  '0003_identities_safety.sql',
-  '0004_policy_v3.sql',
-  '0005_versioned_provider_secrets.sql',
-]) {
-  const sql = fs
-    .readFileSync(path.join(ROOT, 'user_worker/migrations', file), 'utf8')
-    .replace(/--[^\n]*/g, '');
-  const stmts = sql
-    .split(';')
-    .map((s) => s.trim())
-    .filter(Boolean);
-  if (stmts.length > 0) {
-    await db.batch(stmts.map((s) => db.prepare(s)));
+const migrationsDir = path.join(ROOT, 'user_worker/migrations');
+const migrationFiles = discoverMigrationFiles(migrationsDir);
+
+const createTrackerRes = await db
+  .prepare(
+    'CREATE TABLE IF NOT EXISTS _local_e2e_migrations (filename TEXT PRIMARY KEY, applied_at INTEGER NOT NULL)'
+  )
+  .run();
+if (createTrackerRes && createTrackerRes.success === false) {
+  throw new Error(
+    `Failed to initialize _local_e2e_migrations table: ${createTrackerRes.error || 'unknown D1 error'}`
+  );
+}
+
+const appliedQuery = await db.prepare('SELECT filename FROM _local_e2e_migrations').all();
+if (appliedQuery && appliedQuery.success === false) {
+  throw new Error(
+    `Failed to query _local_e2e_migrations: ${appliedQuery.error || 'unknown D1 error'}`
+  );
+}
+const appliedMigrations = new Set((appliedQuery.results || []).map((row) => row.filename));
+
+// Baseline already-applied migrations on pre-existing unjournaled `MF_PERSIST_DIR` databases
+// created before `_local_e2e_migrations` existed so `0004_policy_v3.sql` / `0006_account_merges.sql`
+// don't fail on duplicate `ALTER TABLE` columns while any newer migrations (e.g. `0007`) still run.
+const baselined = [];
+if (appliedMigrations.size === 0) {
+  const tablesQuery = await db
+    .prepare("SELECT name FROM sqlite_master WHERE type = 'table'")
+    .all();
+  const existingTables = new Set((tablesQuery.results || []).map((row) => row.name));
+  const usersV2Cols = new Set();
+  if (existingTables.has('users_v2')) {
+    const colsQuery = await db.prepare('PRAGMA table_info(users_v2)').all();
+    for (const row of colsQuery.results || []) {
+      if (row && typeof row.name === 'string') {
+        usersV2Cols.add(row.name);
+      }
+    }
+  }
+  const hasExistingSchema =
+    existingTables.has('users') ||
+    existingTables.has('site_settings') ||
+    existingTables.has('users_v2') ||
+    existingTables.has('provider_secret_versions') ||
+    existingTables.has('account_merges') ||
+    existingTables.has('user_hidden_items');
+  if (hasExistingSchema) {
+    const isAlreadyApplied = (filename) => {
+      if (filename.startsWith('0001_')) return existingTables.has('users');
+      if (filename.startsWith('0002_')) return existingTables.has('site_settings');
+      if (filename.startsWith('0003_')) return existingTables.has('users_v2');
+      if (filename.startsWith('0004_')) return usersV2Cols.has('pref_version');
+      if (filename.startsWith('0005_')) return existingTables.has('provider_secret_versions');
+      if (filename.startsWith('0006_')) {
+        return usersV2Cols.has('merged_into') || existingTables.has('account_merges');
+      }
+      if (filename.startsWith('0007_')) return existingTables.has('user_hidden_items');
+      return false;
+    };
+    const nowSecs = Math.floor(Date.now() / 1000);
+    const baselineStmts = [];
+    for (const file of migrationFiles) {
+      if (isAlreadyApplied(file)) {
+        baselineStmts.push(
+          db
+            .prepare('INSERT OR IGNORE INTO _local_e2e_migrations (filename, applied_at) VALUES (?, ?)')
+            .bind(file, nowSecs)
+        );
+        appliedMigrations.add(file);
+        baselined.push(file);
+      }
+    }
+    if (baselineStmts.length > 0) {
+      await db.batch(baselineStmts);
+    }
   }
 }
+
+const newlyApplied = [];
+let skippedCount = 0;
+for (const file of migrationFiles) {
+  if (appliedMigrations.has(file)) {
+    skippedCount += 1;
+    continue;
+  }
+  const fullPath = path.join(migrationsDir, file);
+  const stmts = splitSqlStatements(fs.readFileSync(fullPath, 'utf8'));
+  const nowSecs = Math.floor(Date.now() / 1000);
+  const batch = [
+    ...stmts.map((s) => db.prepare(s)),
+    db
+      .prepare('INSERT INTO _local_e2e_migrations (filename, applied_at) VALUES (?, ?)')
+      .bind(file, nowSecs),
+  ];
+  let results;
+  try {
+    results = await db.batch(batch);
+  } catch (err) {
+    throw new Error(`D1 migration '${file}' failed: ${err?.message || err}`, { cause: err });
+  }
+  const failedResult = Array.isArray(results) ? results.find((r) => r && r.success === false) : null;
+  if (failedResult) {
+    throw new Error(
+      `D1 migration '${file}' failed: ${failedResult.error || 'statement returned success=false'}`
+    );
+  }
+  newlyApplied.push(file);
+}
+console.log(
+  `[local-dev-workers] D1 migrations ready: applied=${newlyApplied.length}${
+    newlyApplied.length ? ` [${newlyApplied.join(', ')}]` : ''
+  }, baselined=${baselined.length}${
+    baselined.length ? ` [${baselined.join(', ')}]` : ''
+  }, skipped=${skippedCount}, total=${migrationFiles.length}`
+);
 
 // Bootstrap Policy v3 rev 1 with open public browsing & unlimited local dev allowance
 // via the real /admin API pipeline (validates AdminAssertion v2 + D1 + SitePolicyDO ACK).

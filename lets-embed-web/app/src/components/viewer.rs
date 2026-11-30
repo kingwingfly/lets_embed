@@ -7,7 +7,10 @@ use wasm_bindgen::JsCast;
 use web_sys::TouchEvent;
 
 use crate::{
-    components::{BlurredMediaCard, LikeButton, LikeVariant},
+    components::{
+        BlurredMediaCard, HideButton, HideStore, HideVariant, LikeButton, LikeVariant,
+        UserHiddenCover,
+    },
     types::{
         SafetyUiState, handle_mask_unlock, image_card_label, image_card_tooltip,
         image_display_name, mask_to_ui,
@@ -43,23 +46,137 @@ fn is_interactive_target(target: Option<web_sys::EventTarget>) -> bool {
         .is_some()
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct ViewerSlideKey {
+    variant: u8,
+    id: i64,
+    policy_rev: u64,
+    can_click_reveal: bool,
+    detail: String,
+}
+
+fn viewer_slide_key(im: &ProjectedImage) -> ViewerSlideKey {
+    match im {
+        ProjectedImage::Clear { id, url, .. } => ViewerSlideKey {
+            variant: 0,
+            id: *id,
+            policy_rev: 0,
+            can_click_reveal: true,
+            detail: url.clone(),
+        },
+        ProjectedImage::Blurred {
+            id,
+            policy_rev,
+            can_click_reveal,
+            preview_url,
+            label,
+            ..
+        } => ViewerSlideKey {
+            variant: 1,
+            id: *id,
+            policy_rev: *policy_rev,
+            can_click_reveal: *can_click_reveal,
+            detail: format!("{}|{label}", preview_url.as_deref().unwrap_or("")),
+        },
+        ProjectedImage::Placeholder {
+            id,
+            policy_rev,
+            mask,
+            ..
+        } => ViewerSlideKey {
+            variant: 2,
+            id: *id,
+            policy_rev: *policy_rev,
+            can_click_reveal: false,
+            detail: format!(
+                "{}:{}:{}:{}:{}",
+                mask.policy_id,
+                mask.label,
+                mask.requires_login,
+                mask.requires_age,
+                mask.requires_terms
+            ),
+        },
+    }
+}
+
+/// Pure reconciliation helper for `<Viewer>` when the backing `Signal<Vec<ProjectedImage>>`
+/// changes (e.g., full album load arrives while viewing a cover image):
+/// returns `(next_index, should_wipe_media)`.
+/// Closes the viewer (`None`) and wipes DOM media if the backing list empties OR if the active
+/// slide transitions from `Clear` to a restricted (`Blurred`/`Placeholder`) variant or disappears.
+pub(crate) fn reconcile_viewer_on_slides_update(
+    prev: &[ProjectedImage],
+    next: &[ProjectedImage],
+    open_idx: Option<usize>,
+) -> (Option<usize>, bool) {
+    let Some(cur_idx) = open_idx else {
+        return (None, false);
+    };
+    if next.is_empty() {
+        return (None, true);
+    }
+    let Some(prev_im) = prev.get(cur_idx) else {
+        return (Some(cur_idx.min(next.len() - 1)), false);
+    };
+    let prev_id = prev_im.id();
+    let prev_was_clear = matches!(prev_im, ProjectedImage::Clear { .. });
+    if let Some((new_idx, new_im)) = next.iter().enumerate().find(|(_, im)| im.id() == prev_id) {
+        let downgraded = prev_was_clear && !matches!(new_im, ProjectedImage::Clear { .. });
+        if downgraded {
+            return (None, true);
+        }
+        return (Some(new_idx), false);
+    }
+    if prev_was_clear {
+        return (None, true);
+    }
+    (Some(cur_idx.min(next.len() - 1)), false)
+}
+
 #[component]
 pub fn Viewer(
-    images: StoredValue<Vec<ProjectedImage>>,
+    #[prop(into)] images: Signal<Vec<ProjectedImage>>,
     index: RwSignal<Option<usize>>,
     #[prop(optional)] post_id: Option<i64>,
     #[prop(optional)] on_navigate: Option<Callback<()>>,
 ) -> impl IntoView {
-    let total = images.with_value(|v| v.len());
+    let total = move || images.with(Vec::len);
     let dragging = RwSignal::new(false);
     let drag = RwSignal::new(0.0_f64);
     let navigate = use_navigate();
     let dialog_ref: NodeRef<html::Div> = NodeRef::new();
     let safety = use_context::<SafetyUiState>();
+    let hide_store = use_context::<HideStore>().unwrap_or_default();
 
     lock_body_scroll();
     let modal_layer = lets_embed_ui::browser::push_modal_layer();
     push_modal_history(move || index.set(None));
+
+    // Reconcile open slide reactively whenever `images` updates (e.g., full album load replaces
+    // or downgrades a search cover while Viewer is already open).
+    {
+        let prev_slides: StoredValue<Vec<ProjectedImage>> = StoredValue::new(images.get_untracked());
+        Effect::new(move |_| {
+            let next_slides = images.get();
+            let prev = prev_slides.get_value();
+            if prev != next_slides {
+                let open_idx = index.get_untracked();
+                let (next_idx, wipe) =
+                    reconcile_viewer_on_slides_update(&prev, &next_slides, open_idx);
+                prev_slides.set_value(next_slides);
+                if wipe {
+                    #[cfg(feature = "hydrate")]
+                    if let Some(el) = dialog_ref.get_untracked() {
+                        lets_embed_ui::browser::wipe_media_elements_in(Some(el.as_ref()));
+                    }
+                }
+                if next_idx != open_idx {
+                    index.set(next_idx);
+                }
+            }
+        });
+    }
 
     // Immediately wipe media elements and close Viewer on cross-tab safety invalidation.
     if let Some(s) = safety {
@@ -86,18 +203,19 @@ pub fn Viewer(
     });
 
     let has_prev = move || matches!(index.get(), Some(i) if i > 0);
-    let has_next = move || matches!(index.get(), Some(i) if i + 1 < total);
+    let has_next = move || matches!(index.get(), Some(i) if i + 1 < total());
     let current_image = Memo::new(move |_| {
         index
             .get()
-            .and_then(|i| images.with_value(|v| v.get(i).cloned()))
+            .and_then(|i| images.with(|v| v.get(i).cloned()))
     });
 
     let slide = move |offset: isize| {
+        let count = images.with_untracked(Vec::len);
         if let Some(next) = index
             .get_untracked()
             .and_then(|i| i.checked_add_signed(offset))
-            && next < total
+            && next < count
         {
             index.set(Some(next));
         }
@@ -234,51 +352,99 @@ pub fn Viewer(
     });
 
     let nav_slide = navigate.clone();
-    let slides = images.with_value(|v| {
-        v.iter()
-            .enumerate()
-            .map(|(slide_idx, im)| {
+    let slides = view! {
+        <For
+            each=move || images.get().into_iter().enumerate()
+            key=|(slide_idx, im)| (*slide_idx, viewer_slide_key(im))
+            let((slide_idx, im))
+        >
+            {
+                let nav_slide = nav_slide.clone();
                 let content = match im {
-                    ProjectedImage::Clear { id, url, .. } => {
-                        let href = details_href(*id);
+                    ProjectedImage::Clear {
+                        id,
+                        url,
+                        width,
+                        height,
+                        name,
+                    } => {
+                        let img_id = id;
+                        let href = details_href(img_id);
                         let click_href = href.clone();
-                        let nav = nav_slide.clone();
-                        let src = url.clone();
-                        let alt = image_display_name(im)
-                            .map(ToOwned::to_owned)
-                            .unwrap_or_else(|| format!("Image #{id}"));
+                        let nav = nav_slide;
+                        let src = url;
+                        let alt = name
+                            .filter(|s| !s.is_empty())
+                            .unwrap_or_else(|| format!("Image #{img_id}"));
+                        let (w, h) = if width > 0 && height > 0 {
+                            (width, height)
+                        } else {
+                            (4, 3)
+                        };
+                        let aspect_style = format!("aspect-ratio:{w}/{h};");
                         view! {
-                            <a
-                                href=href
-                                title="Open image details & similar"
-                                class="max-h-full max-w-full flex items-center justify-center"
-                                on:click=move |ev: ev::MouseEvent| {
-                                    ev.stop_propagation();
-                                    if !(ev.ctrl_key() || ev.meta_key() || ev.shift_key() || ev.alt_key() || ev.button() != 0) {
-                                        ev.prevent_default();
-                                        let nav = nav.clone();
-                                        navigate_from_modal(
-                                            click_href.clone(),
-                                            move || {
-                                                index.set(None);
-                                                if let Some(cb) = on_navigate {
-                                                    cb.run(());
-                                                }
-                                            },
-                                            move |dest, replace| {
-                                                nav(dest, NavigateOptions { replace, ..Default::default() });
-                                            },
-                                        );
+                            {move || {
+                                let p_hidden =
+                                    post_id.is_some_and(|pid| hide_store.is_hidden("post", pid));
+                                let i_hidden = hide_store.is_hidden("image", img_id);
+                                if p_hidden || i_hidden {
+                                    view! {
+                                        <div
+                                            class="w-full max-w-[min(92vw,760px)] max-h-[calc(100dvh-7rem)] overflow-hidden rounded-2xl ring-1 ring-white/15"
+                                            on:click=|ev| ev.stop_propagation()
+                                        >
+                                            <UserHiddenCover
+                                                kind="image"
+                                                target_id=img_id
+                                                unhide_kind=if p_hidden { Some("post") } else { None }
+                                                unhide_id=if p_hidden { post_id } else { None }
+                                                item_also_hidden=i_hidden
+                                                aspect_style=aspect_style.clone()
+                                                img_src=src.clone()
+                                                alt=alt.clone()
+                                            />
+                                        </div>
                                     }
+                                    .into_any()
+                                } else {
+                                    let click_href = click_href.clone();
+                                    let nav = nav.clone();
+                                    view! {
+                                        <a
+                                            href=href.clone()
+                                            title="Open image details & similar"
+                                            class="max-h-full max-w-full flex items-center justify-center"
+                                            on:click=move |ev: ev::MouseEvent| {
+                                                ev.stop_propagation();
+                                                if !(ev.ctrl_key() || ev.meta_key() || ev.shift_key() || ev.alt_key() || ev.button() != 0) {
+                                                    ev.prevent_default();
+                                                    let nav = nav.clone();
+                                                    navigate_from_modal(
+                                                        click_href.clone(),
+                                                        move || {
+                                                            index.set(None);
+                                                            if let Some(cb) = on_navigate {
+                                                                cb.run(());
+                                                            }
+                                                        },
+                                                        move |dest, replace| {
+                                                            nav(dest, NavigateOptions { replace, ..Default::default() });
+                                                        },
+                                                    );
+                                                }
+                                            }
+                                        >
+                                            <img
+                                                src=src.clone()
+                                                alt=alt.clone()
+                                                loading="lazy"
+                                                class="max-h-[calc(100dvh-6.5rem)] max-w-[96vw] object-contain select-none cursor-pointer"
+                                            />
+                                        </a>
+                                    }
+                                    .into_any()
                                 }
-                            >
-                                <img
-                                    src=src
-                                    alt=alt
-                                    loading="lazy"
-                                    class="max-h-[calc(100dvh-6.5rem)] max-w-[96vw] object-contain select-none cursor-pointer"
-                                />
-                            </a>
+                            }}
                         }
                         .into_any()
                     }
@@ -293,11 +459,8 @@ pub fn Viewer(
                         preset,
                         ..
                     } => {
-                        let img_id = *id;
-                        let w = *width;
-                        let h = *height;
-                        let p_url = preview_url.clone().unwrap_or_default();
-                        let lbl = label.clone();
+                        let img_id = id;
+                        let p_url = preview_url.unwrap_or_default();
                         let alt = format!("Image #{img_id}");
                         view! {
                             <div
@@ -307,13 +470,14 @@ pub fn Viewer(
                                 <BlurredMediaCard
                                     kind=MediaKind::Image
                                     asset_id=img_id
-                                    width=w
-                                    height=h
+                                    post_id=post_id
+                                    width=width
+                                    height=height
                                     preview_url=p_url
-                                    can_click_reveal=*can_click_reveal
-                                    policy_rev=*policy_rev
-                                    label=lbl
-                                    preset=*preset
+                                    can_click_reveal=can_click_reveal
+                                    policy_rev=policy_rev
+                                    label=label
+                                    preset=preset
                                     alt=alt
                                 />
                             </div>
@@ -326,8 +490,8 @@ pub fn Viewer(
                         mask,
                         ..
                     } => {
-                        let ui_mask = mask_to_ui(mask);
-                        let dims = (*width, *height);
+                        let ui_mask = mask_to_ui(&mask);
+                        let dims = (width, height);
                         view! {
                             <div
                                 class="w-full max-w-md"
@@ -351,9 +515,9 @@ pub fn Viewer(
                         {content}
                     </div>
                 }
-            })
-            .collect_view()
-    });
+            }
+        </For>
+    };
 
     let nav_bar = navigate.clone();
 
@@ -388,7 +552,7 @@ pub fn Viewer(
             >
                 <div class="web-viewer-meta flex items-center gap-1.5 min-w-0">
                     <div class="web-viewer-counter text-xs sm:text-sm font-medium text-sky-100 bg-white/10 px-2.5 sm:px-3 py-1 rounded-full shrink-0 tabular-nums">
-                        {move || index.get().map(|i| format!("{} / {}", i + 1, total)).unwrap_or_default()}
+                        {move || index.get().map(|i| format!("{} / {}", i + 1, total())).unwrap_or_default()}
                     </div>
                     {move || current_image.get().and_then(|im| {
                         (!im.is_placeholder()).then(|| {
@@ -423,6 +587,13 @@ pub fn Viewer(
                             show_label=true
                             hide_label_mobile=true
                         />
+                        <HideButton
+                            kind="post"
+                            target_id=pid
+                            variant=HideVariant::Overlay
+                            show_label=true
+                            hide_label_mobile=true
+                        />
                     })}
                     {move || current_image.get().map(|im| {
                         let im_id = im.id();
@@ -438,6 +609,13 @@ pub fn Viewer(
                                 kind="image"
                                 target_id=im_id
                                 variant=LikeVariant::Overlay
+                                show_label=true
+                                hide_label_mobile=true
+                            />
+                            <HideButton
+                                kind="image"
+                                target_id=im_id
+                                variant=HideVariant::Overlay
                                 show_label=true
                                 hide_label_mobile=true
                             />
@@ -535,5 +713,89 @@ pub fn Viewer(
                 </span>
             </div>
         </div>
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use search_types::{MaskMetadata, PlaceholderPreset};
+
+    fn clear(id: i64) -> ProjectedImage {
+        ProjectedImage::Clear {
+            id,
+            url: format!("/media/image/{id}"),
+            name: None,
+            width: 800,
+            height: 600,
+        }
+    }
+
+    fn blurred(id: i64, rev: u64) -> ProjectedImage {
+        ProjectedImage::Blurred {
+            id,
+            preview_url: Some(format!("/media/preview/{id}")),
+            can_click_reveal: true,
+            policy_rev: rev,
+            matched_policy_ids: vec!["sens".into()],
+            label: "Sensitive".into(),
+            preset: PlaceholderPreset::Sensitive,
+            width: 800,
+            height: 600,
+        }
+    }
+
+    fn locked(id: i64, rev: u64) -> ProjectedImage {
+        ProjectedImage::Placeholder {
+            id,
+            policy_rev: rev,
+            width: 800,
+            height: 600,
+            mask: MaskMetadata {
+                policy_id: "r18".into(),
+                matched_policy_ids: vec!["r18".into()],
+                label: "R-18".into(),
+                preset: PlaceholderPreset::R18,
+                requires_login: true,
+                requires_age: true,
+                requires_terms: true,
+            },
+        }
+    }
+
+    #[test]
+    fn viewer_reconciles_downgraded_and_reordered_album_slides() {
+        // Slide key changes whenever Clear -> Blurred or Blurred -> Placeholder or policy_rev bumps.
+        assert_ne!(viewer_slide_key(&clear(10)), viewer_slide_key(&blurred(10, 1)));
+        assert_ne!(viewer_slide_key(&blurred(10, 1)), viewer_slide_key(&blurred(10, 2)));
+        assert_ne!(viewer_slide_key(&blurred(10, 2)), viewer_slide_key(&locked(10, 2)));
+
+        // Downgrading an open Clear cover closes viewer and triggers media wipe.
+        assert_eq!(
+            reconcile_viewer_on_slides_update(&[clear(10)], &[blurred(10, 3), clear(11)], Some(0)),
+            (None, true)
+        );
+        assert_eq!(
+            reconcile_viewer_on_slides_update(&[clear(10)], &[locked(10, 3)], Some(0)),
+            (None, true)
+        );
+
+        // If Clear cover stays Clear at a new index when full album arrives, follow it smoothly.
+        assert_eq!(
+            reconcile_viewer_on_slides_update(&[clear(10)], &[clear(9), clear(10), clear(11)], Some(0)),
+            (Some(1), false)
+        );
+
+        // Removing the open Clear cover closes viewer and wipes media.
+        assert_eq!(
+            reconcile_viewer_on_slides_update(&[clear(10)], &[clear(11)], Some(0)),
+            (None, true)
+        );
+
+        // Emptying slides always closes and wipes.
+        assert_eq!(
+            reconcile_viewer_on_slides_update(&[clear(10)], &[], Some(0)),
+            (None, true)
+        );
     }
 }

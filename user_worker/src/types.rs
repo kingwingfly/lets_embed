@@ -18,6 +18,8 @@ use serde::{Deserialize, Serialize};
 //   POST /release-guest HoldReq   -> 200
 //   POST /credit        CreditReq -> 200 BalanceResp
 //   GET  /status                  -> 200 StatusResp
+//   GET  /status-readonly         -> 200 StatusResp (read-only)
+//   GET  /admin-inspect           -> 200 AdminInspectResp (read-only)
 //   POST /init          InitReq   -> 200 StatusResp
 //   POST /subscribe     SubscribeReq -> 200 StatusResp | 400 | 402
 //   POST /unsubscribe             -> 200 StatusResp
@@ -43,6 +45,26 @@ pub struct ChargeResp {
     pub window_reset: u64,
 }
 
+/// Credit classification for `/credit` mutations.
+/// - `Standard`: paid deposits or standard admin balance adjustments (transferable on merge).
+/// - `Airdrop`: promotional admin grants — free (distinct from paid revenue) yet transferable on merge.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum CreditType {
+    #[default]
+    Standard,
+    Airdrop,
+}
+
+impl CreditType {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Standard => "standard",
+            Self::Airdrop => "airdrop",
+        }
+    }
+}
+
 #[derive(Debug, Serialize, Deserialize)]
 pub struct CreditReq {
     /// May be negative (admin deduction); balance clamps at >= 0.
@@ -50,6 +72,16 @@ pub struct CreditReq {
     /// Idempotency key: "tx:{tx_hash}" or "admin:{uuid}". Replays are no-ops.
     pub key: String,
     pub reason: String,
+    /// `"standard"` (default) or `"airdrop"`.
+    #[serde(default)]
+    pub credit_type: CreditType,
+    /// Optional admin actor email recorded in DO `admin_events` audit log.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub actor: Option<String>,
+}
+
+fn default_credit_type_str() -> String {
+    CreditType::Standard.as_str().to_string()
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -57,6 +89,9 @@ pub struct BalanceResp {
     pub balance: i64,
     /// false = the idempotency key was already applied.
     pub applied: bool,
+    /// Authoritative credit bucket applied by the DO (`"standard"` or `"airdrop"`).
+    #[serde(default = "default_credit_type_str")]
+    pub credit_type: String,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -77,14 +112,20 @@ pub struct AdminPlanReq {
     pub plan: String,
     pub days: u32,
     pub token: String,
+    /// Optional admin actor email recorded in DO `admin_events` audit log.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub actor: Option<String>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
 pub struct BanReq {
     pub banned: bool,
+    /// Optional admin actor email recorded in DO `admin_events` audit log.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub actor: Option<String>,
 }
 
-#[derive(Debug, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct StatusResp {
     pub address: String,
     pub balance: i64,
@@ -245,6 +286,61 @@ pub struct LikesResp {
     pub items: Vec<LikeRow>,
     /// Pass back as `cursor` to fetch the next page (keyset on created_at).
     pub next_cursor: Option<i64>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct HideReq {
+    /// "post" | "image" | "video"
+    pub kind: String,
+    pub target_id: i64,
+    #[serde(default)]
+    pub reason: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct UnhideReq {
+    /// "post" | "image" | "video"
+    pub kind: String,
+    pub target_id: i64,
+}
+
+#[derive(Debug, Serialize)]
+pub struct HiddenResp {
+    pub hidden: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HiddenRow {
+    pub kind: String,
+    pub target_id: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    pub created_at: i64,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct HiddenListResp {
+    pub items: Vec<HiddenRow>,
+    /// Opaque composite keyset cursor `"<created_at>:<kind>:<target_id>"` for the next page.
+    pub next_cursor: Option<String>,
+    pub total: i64,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct BulkUnhideItem {
+    pub kind: String,
+    pub target_id: i64,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct BulkUnhideReq {
+    #[serde(default)]
+    pub items: Vec<BulkUnhideItem>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct BulkUnhideResp {
+    pub removed: usize,
 }
 
 #[derive(Debug, Serialize)]

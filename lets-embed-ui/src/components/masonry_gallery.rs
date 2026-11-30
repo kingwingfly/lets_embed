@@ -4,28 +4,38 @@ use crate::browser::{observe_element_width, read_window_width, wipe_media_elemen
 use crate::components::{ContentMaskCard, LikeButton, SpoilerOverlay};
 use crate::layout::{column_gap_for, column_pixel_width, format_duration, layout_masonry};
 use crate::models::{
-    Density, GalleryCard, GalleryCardKind, GalleryMask, GalleryMedia, GalleryMediaKind,
-    LikeTargetKind, LikeVariant, ReportTargetKind,
+    Density, EffectiveMediaVisibility, GalleryCard, GalleryCardKind, GalleryMask, GalleryMedia,
+    GalleryMediaKind, LikeTargetKind, LikeVariant, ReportTargetKind, resolve_effective_visibility,
 };
 
 /// Single gallery tile supporting `Clear`, `Spoiler` (via [`SpoilerOverlay`]),
-/// and `Locked` (via [`ContentMaskCard`]) states while preserving exact aspect
-/// ratios (`width / height`) and post badge counts (`Np Mv`) with zero layout shift.
+/// `Locked` (via [`ContentMaskCard`]), and per-user `Hidden` frosted blur cover
+/// states while preserving exact aspect ratios (`width / height`) and post badge
+/// counts (`Np Mv`) with zero layout shift.
+///
+/// **Policy v3 Precedence**: `Locked` and `Spoiler` states ALWAYS take precedence
+/// over `card.hidden` — unhiding a user-disliked item never bypasses Policy v3.
 #[component]
 pub fn MediaTile(
     card: GalleryCard,
     #[prop(optional)] panic_epoch: Option<Signal<u64>>,
     #[prop(default = false)] is_selected: bool,
     #[prop(default = false)] compact: bool,
+    #[prop(default = false)] parent_post_hidden: bool,
     #[prop(optional)] intrinsic_size: Option<Signal<(u32, u32)>>,
     #[prop(optional)] on_open: Option<Callback<GalleryCard>>,
     #[prop(optional)] on_unlock_click: Option<Callback<GalleryMask>>,
     #[prop(optional)] on_like_toggle: Option<Callback<(LikeTargetKind, i64, bool)>>,
+    #[prop(optional)] on_hide_toggle: Option<Callback<(LikeTargetKind, i64, bool)>>,
+    #[prop(optional)] on_unhide_post: Option<Callback<()>>,
     #[prop(optional)] on_details_click: Option<Callback<(GalleryCard, String)>>,
     #[prop(optional)] on_report_click: Option<Callback<(ReportTargetKind, i64)>>,
 ) -> impl IntoView {
     let is_post = card.kind == GalleryCardKind::Post;
-    let is_locked = card.media.is_locked();
+    let inherited_post_hidden = parent_post_hidden && !is_post;
+    let visibility = resolve_effective_visibility(&card.media, card.hidden || inherited_post_hidden);
+    let is_locked = visibility == EffectiveMediaVisibility::PolicyLocked;
+    let is_user_hidden = visibility == EffectiveMediaVisibility::UserHidden;
     let is_clear = card.media.is_clear();
     let frame_ref = NodeRef::<html::Div>::new();
 
@@ -62,6 +72,9 @@ pub fn MediaTile(
         }
         if is_locked {
             cls.push_str(" le-tile--locked");
+        }
+        if is_user_hidden {
+            cls.push_str(" le-tile--hidden");
         }
         cls
     };
@@ -102,7 +115,8 @@ pub fn MediaTile(
     } else {
         card.details_href.clone()
     };
-    let show_overlay = !is_locked && (!overlay_meta.is_empty() || details_href.is_some());
+    let show_overlay =
+        !is_locked && !is_user_hidden && (!overlay_meta.is_empty() || details_href.is_some());
 
     let media_view = match card.media.clone() {
         GalleryMedia::Clear {
@@ -124,56 +138,137 @@ pub fn MediaTile(
             } else {
                 alt
             };
-            let media_body = match kind {
-                GalleryMediaKind::Image => view! {
-                    <img
-                        loading="lazy"
-                        decoding="async"
-                        width=mw
-                        height=mh
-                        alt=alt_text
+            if is_user_hidden {
+                let item_unhide_label = match like_kind {
+                    LikeTargetKind::Post => "Unhide post",
+                    LikeTargetKind::Video => "Unhide video",
+                    LikeTargetKind::Image => "Unhide image",
+                };
+                let hidden_badge = if is_post {
+                    "Post hidden"
+                } else if inherited_post_hidden && card.hidden {
+                    "Post & item hidden"
+                } else if inherited_post_hidden {
+                    "Post hidden"
+                } else {
+                    "Hidden"
+                };
+                let show_post_unhide = inherited_post_hidden && on_unhide_post.is_some();
+                let show_item_unhide = (is_post || card.hidden) && on_hide_toggle.is_some();
+                view! {
+                    <div
+                        class="le-hidden-cover"
                         style=aspect_style.clone()
-                        class="gallery-img le-tile-img"
-                        src=url
-                    />
-                }
-                .into_any(),
-                GalleryMediaKind::Video => view! {
-                    <div class="le-tile-video-poster" style=aspect_style.clone()>
-                        {(!url.is_empty()).then(|| view! {
-                            <video
-                                class="le-tile-video"
-                                src=url
-                                muted
-                                playsinline
-                                preload="metadata"
-                                aria-label=alt_text
-                            />
-                        })}
-                        <span class="le-video-play-glyph" aria-hidden="true">"\u{25B6}"</span>
+                        data-hidden-item=format!("{}:{target_id}", like_kind.as_str())
+                        on:click=|ev: ev::MouseEvent| ev.stop_propagation()
+                    >
+                        {if kind == GalleryMediaKind::Image && !url.is_empty() {
+                            view! {
+                                <img
+                                    loading="lazy"
+                                    decoding="async"
+                                    width=mw
+                                    height=mh
+                                    alt=alt_text
+                                    class="gallery-img le-tile-img le-hidden-blur-img"
+                                    src=url
+                                />
+                            }
+                            .into_any()
+                        } else {
+                            view! { <div class="le-hidden-video-bg" aria-hidden="true" /> }.into_any()
+                        }}
+                        <div class="le-hidden-scrim" aria-hidden="true" />
+                        <div class="le-hidden-overlay">
+                            <span class="le-hidden-badge">{hidden_badge}</span>
+                            <div class="le-hidden-actions">
+                                {show_post_unhide.then(|| on_unhide_post.map(|cb| view! {
+                                    <button
+                                        type="button"
+                                        class="le-hidden-unhide-btn"
+                                        title="Unhide the parent post"
+                                        aria-label="Unhide post"
+                                        on:click=move |ev: ev::MouseEvent| {
+                                            ev.stop_propagation();
+                                            ev.prevent_default();
+                                            cb.run(());
+                                        }
+                                    >
+                                        "Unhide post"
+                                    </button>
+                                }))}
+                                {show_item_unhide.then(|| on_hide_toggle.map(|cb| view! {
+                                    <button
+                                        type="button"
+                                        class="le-hidden-unhide-btn"
+                                        title="Cancel blur and unhide this item"
+                                        aria-label=format!("Cancel blur and unhide {} #{target_id}", like_kind.as_str())
+                                        on:click=move |ev: ev::MouseEvent| {
+                                            ev.stop_propagation();
+                                            ev.prevent_default();
+                                            cb.run((like_kind, target_id, false));
+                                        }
+                                    >
+                                        {item_unhide_label}
+                                    </button>
+                                }))}
+                            </div>
+                        </div>
                     </div>
                 }
-                .into_any(),
-            };
-
-            let open_cb = on_open;
-            let open_item = card_for_open.clone();
-            view! {
-                <button
-                    type="button"
-                    aria-label=open_label
-                    class="le-media-btn"
-                    data-media-id=id
-                    on:click=move |_| {
-                        if let Some(cb) = open_cb {
-                            cb.run(open_item.clone());
-                        }
+                .into_any()
+            } else {
+                let media_body = match kind {
+                    GalleryMediaKind::Image => view! {
+                        <img
+                            loading="lazy"
+                            decoding="async"
+                            width=mw
+                            height=mh
+                            alt=alt_text
+                            style=aspect_style.clone()
+                            class="gallery-img le-tile-img"
+                            src=url
+                        />
                     }
-                >
-                    {media_body}
-                </button>
+                    .into_any(),
+                    GalleryMediaKind::Video => view! {
+                        <div class="le-tile-video-poster" style=aspect_style.clone()>
+                            {(!url.is_empty()).then(|| view! {
+                                <video
+                                    class="le-tile-video"
+                                    src=url
+                                    muted
+                                    playsinline
+                                    preload="metadata"
+                                    aria-label=alt_text
+                                />
+                            })}
+                            <span class="le-video-play-glyph" aria-hidden="true">"\u{25B6}"</span>
+                        </div>
+                    }
+                    .into_any(),
+                };
+
+                let open_cb = on_open;
+                let open_item = card_for_open.clone();
+                view! {
+                    <button
+                        type="button"
+                        aria-label=open_label
+                        class="le-media-btn"
+                        data-media-id=id
+                        on:click=move |_| {
+                            if let Some(cb) = open_cb {
+                                cb.run(open_item.clone());
+                            }
+                        }
+                    >
+                        {media_body}
+                    </button>
+                }
+                .into_any()
             }
-            .into_any()
         }
         GalleryMedia::Spoiler {
             id,
@@ -263,7 +358,7 @@ pub fn MediaTile(
                     </div>
                 })}
 
-                {(show_like || on_report_click.is_some()).then(|| view! {
+                {(show_like || on_hide_toggle.is_some() || on_report_click.is_some()).then(|| view! {
                     <div class="gallery-top-right">
                         {on_report_click.map(|cb| view! {
                             <button
@@ -279,6 +374,52 @@ pub fn MediaTile(
                             >
                                 "\u{2691}"
                             </button>
+                        })}
+                        {on_hide_toggle.map(|cb| {
+                            let next_hidden = !card.hidden;
+                            let btn_cls = if card.hidden {
+                                "le-hide-btn le-hide-btn--card is-hidden"
+                            } else {
+                                "le-hide-btn le-hide-btn--card"
+                            };
+                            let tip = match (card.hidden, like_kind) {
+                                (true, LikeTargetKind::Post) => "Unhide this post",
+                                (true, LikeTargetKind::Video) => "Unhide this video",
+                                (true, LikeTargetKind::Image) => "Unhide this image",
+                                (false, LikeTargetKind::Post) => "Hide / blur this post",
+                                (false, LikeTargetKind::Video) => "Hide / blur this video",
+                                (false, LikeTargetKind::Image) => "Hide / blur this image",
+                            };
+                            view! {
+                                <button
+                                    type="button"
+                                    class=btn_cls
+                                    aria-pressed=card.hidden.to_string()
+                                    title=tip
+                                    aria-label=tip
+                                    on:click=move |ev: ev::MouseEvent| {
+                                        ev.stop_propagation();
+                                        ev.prevent_default();
+                                        cb.run((like_kind, target_id, next_hidden));
+                                    }
+                                >
+                                    <svg
+                                        class="le-hide-icon"
+                                        viewBox="0 0 24 24"
+                                        fill="none"
+                                        stroke="currentColor"
+                                        stroke-width="2"
+                                        stroke-linecap="round"
+                                        stroke-linejoin="round"
+                                        aria-hidden="true"
+                                    >
+                                        <path d="M17.94 17.94A10.07 10.07 0 0 1 12 20c-7 0-11-8-11-8a18.45 18.45 0 0 1 5.06-5.94" />
+                                        <path d="M9.9 4.24A9.12 9.12 0 0 1 12 4c7 0 11 8 11 8a18.5 18.5 0 0 1-2.16 3.19" />
+                                        <path d="M14.12 14.12a3 3 0 1 1-4.24-4.24" />
+                                        <line x1="1" y1="1" x2="23" y2="23" />
+                                    </svg>
+                                </button>
+                            }
                         })}
                         {show_like.then(|| {
                             if let Some(cb) = on_like_toggle {
@@ -353,9 +494,12 @@ pub fn MasonryGallery(
     #[prop(default = false)] embedded: bool,
     #[prop(optional)] selected_id: Option<Signal<Option<i64>>>,
     #[prop(optional, into)] empty_message: Option<String>,
+    #[prop(optional)] parent_post_hidden: Option<Signal<bool>>,
     #[prop(optional)] on_open: Option<Callback<GalleryCard>>,
     #[prop(optional)] on_unlock_click: Option<Callback<GalleryMask>>,
     #[prop(optional)] on_like_toggle: Option<Callback<(LikeTargetKind, i64, bool)>>,
+    #[prop(optional)] on_hide_toggle: Option<Callback<(LikeTargetKind, i64, bool)>>,
+    #[prop(optional)] on_unhide_post: Option<Callback<()>>,
     #[prop(optional)] on_details_click: Option<Callback<(GalleryCard, String)>>,
     #[prop(optional)] on_report_click: Option<Callback<(ReportTargetKind, i64)>>,
 ) -> impl IntoView {
@@ -397,7 +541,7 @@ pub fn MasonryGallery(
         "gallery-wrap le-gallery-wrap"
     };
 
-    let render_tile_with_opts = move |card: GalleryCard, is_compact: bool| {
+    let render_tile_with_opts = move |card: GalleryCard, is_compact: bool, ph: bool| {
         let (w, h) = card.dimensions();
         let card_id = card.id;
         let is_sel = selected_id.is_some_and(|s| s.get_untracked() == Some(card_id));
@@ -417,10 +561,13 @@ pub fn MasonryGallery(
             panic_epoch,
             is_selected: is_sel,
             compact: is_compact,
+            parent_post_hidden: ph,
             intrinsic_size: Some(intrinsic),
             on_open,
             on_unlock_click,
             on_like_toggle,
+            on_hide_toggle,
+            on_unhide_post,
             on_details_click,
             on_report_click,
         })
@@ -459,12 +606,13 @@ pub fn MasonryGallery(
                             <For
                                 each=move || {
                                     let ep = render_epoch.get();
-                                    cards.get().into_iter().map(move |c| (c, ep))
+                                    let ph = parent_post_hidden.is_some_and(|s| s.get());
+                                    cards.get().into_iter().map(move |c| (c, ep, ph))
                                 }
-                                key=|(c, ep)| (c.clone(), *ep)
-                                let((card, _))
+                                key=|(c, ep, ph)| (c.clone(), *ep, *ph)
+                                let((card, _, ph))
                             >
-                                {render_tile_with_opts(card, is_compact)}
+                                {render_tile_with_opts(card, is_compact, ph)}
                             </For>
                         </div>
                     }
@@ -485,19 +633,20 @@ pub fn MasonryGallery(
                                     <For
                                         each=move || {
                                             let ep = render_epoch.get();
+                                            let ph = parent_post_hidden.is_some_and(|s| s.get());
                                             balanced_cols.with(|all| {
                                                 all.get(col_idx)
                                                     .cloned()
                                                     .unwrap_or_default()
                                                     .into_iter()
-                                                    .map(move |placed| (placed, ep))
+                                                    .map(move |placed| (placed, ep, ph))
                                                     .collect::<Vec<_>>()
                                             })
                                         }
-                                        key=|(placed, ep)| (placed.item.clone(), *ep)
-                                        let((placed, _))
+                                        key=|(placed, ep, ph)| (placed.item.clone(), *ep, *ph)
+                                        let((placed, _, ph))
                                     >
-                                        {render_tile_with_opts(placed.item, is_compact)}
+                                        {render_tile_with_opts(placed.item, is_compact, ph)}
                                     </For>
                                 </div>
                             </For>
