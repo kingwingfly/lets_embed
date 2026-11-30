@@ -2,7 +2,7 @@ mod account_widget;
 mod advanced_search;
 mod back2top;
 mod blurred_card;
-mod hide_button;
+pub(crate) mod hide_button;
 mod image_details;
 mod lightbox;
 mod like_button;

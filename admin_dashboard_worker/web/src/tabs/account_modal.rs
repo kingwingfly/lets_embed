@@ -96,8 +96,37 @@ fn parse_plan_days(raw: &str) -> Option<u32> {
     if (1..=3650).contains(&v) { Some(v) } else { None }
 }
 
-fn should_clear_intent_token(cur_val: &str, new_val: &str) -> bool {
-    cur_val != new_val
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct CreditIntentKey {
+    user_id: String,
+    credit_type: String,
+    points: i64,
+    reason_trimmed: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct PlanIntentKey {
+    user_id: String,
+    plan: String,
+    days: Option<u32>,
+}
+
+/// Resolve the client-side UUID idempotency token for a parsed admin mutation payload:
+/// reuses the cached UUID whenever the parsed payload matches the last unacknowledged
+/// attempt (even after formatting-only edits like `"5000"` -> `"05000"` or clicking presets),
+/// and generates a fresh UUID whenever the semantic payload changes.
+fn resolve_intent_token<K: PartialEq + Clone>(
+    cached: Option<(K, String)>,
+    key: K,
+    gen_uuid: impl FnOnce() -> String,
+) -> (String, (K, String)) {
+    if let Some((prev_key, tok)) = cached
+        && prev_key == key
+    {
+        return (tok.clone(), (prev_key, tok));
+    }
+    let fresh = gen_uuid();
+    (fresh.clone(), (key, fresh))
 }
 
 fn identity_assurance_expired(id: &IdentitySummary, now: i64) -> bool {
@@ -635,14 +664,14 @@ fn AccountManageDialog(
     let account_gen = RwSignal::new(0u64);
     let busy = RwSignal::new(false);
 
-    // Actions form state (raw strings + client-side UUID idempotency tokens per intent)
+    // Actions form state (raw strings + parsed-payload-keyed UUID idempotency tokens)
     let credit_type = RwSignal::new("standard".to_string());
     let credit_points_raw = RwSignal::new("1000".to_string());
     let credit_reason = RwSignal::new(String::new());
-    let credit_intent_token = RwSignal::new(Option::<String>::None);
+    let credit_intent_token = RwSignal::new(Option::<(CreditIntentKey, String)>::None);
     let plan_choice = RwSignal::new("none".to_string());
     let plan_days_raw = RwSignal::new("30".to_string());
-    let plan_intent_token = RwSignal::new(Option::<String>::None);
+    let plan_intent_token = RwSignal::new(Option::<(PlanIntentKey, String)>::None);
     let confirm_ban_step = RwSignal::new(false);
     let synced_plan_for_id = RwSignal::new(Option::<String>::None);
 
@@ -678,8 +707,12 @@ fn AccountManageDialog(
                         if synced_plan_for_id.try_get_untracked().flatten().as_deref()
                             != Some(resp.account.id.as_str())
                         {
-                            let _ = plan_choice.try_set(current_plan);
-                            let _ = plan_intent_token.try_set(None);
+                            // Preserve any unacknowledged `plan_intent_token` and operator's
+                            // pending `plan_choice` if they submitted from the cached row while
+                            // initial account details were still loading.
+                            if plan_intent_token.try_get_untracked().flatten().is_none() {
+                                let _ = plan_choice.try_set(current_plan);
+                            }
                             let _ = synced_plan_for_id.try_set(Some(resp.account.id.clone()));
                         }
                         let _ = detail.try_set(Some(resp));
@@ -794,18 +827,22 @@ fn AccountManageDialog(
         };
         let req_uid = acc.id.clone();
         let req_sel = selected_id.try_get_untracked().flatten();
-        let tok = credit_intent_token
-            .try_get_untracked()
-            .flatten()
-            .unwrap_or_else(|| {
-                let fresh = generate_uuid_v4();
-                let _ = credit_intent_token.try_set(Some(fresh.clone()));
-                fresh
-            });
-        let _ = busy.try_set(true);
         let ctype = credit_type
             .try_get_untracked()
             .unwrap_or_else(|| "standard".to_string());
+        let intent_key = CreditIntentKey {
+            user_id: req_uid.clone(),
+            credit_type: ctype.clone(),
+            points: pts,
+            reason_trimmed: reason.trim().to_string(),
+        };
+        let (tok, next_cached) = resolve_intent_token(
+            credit_intent_token.try_get_untracked().flatten(),
+            intent_key,
+            generate_uuid_v4,
+        );
+        let _ = credit_intent_token.try_set(Some(next_cached));
+        let _ = busy.try_set(true);
         let req = AdminCreditMutationReq {
             user_id: req_uid,
             points: pts,
@@ -877,14 +914,17 @@ fn AccountManageDialog(
         };
         let req_uid = acc.id.clone();
         let req_sel = selected_id.try_get_untracked().flatten();
-        let tok = plan_intent_token
-            .try_get_untracked()
-            .flatten()
-            .unwrap_or_else(|| {
-                let fresh = generate_uuid_v4();
-                let _ = plan_intent_token.try_set(Some(fresh.clone()));
-                fresh
-            });
+        let intent_key = PlanIntentKey {
+            user_id: req_uid.clone(),
+            plan: pl.clone(),
+            days,
+        };
+        let (tok, next_cached) = resolve_intent_token(
+            plan_intent_token.try_get_untracked().flatten(),
+            intent_key,
+            generate_uuid_v4,
+        );
+        let _ = plan_intent_token.try_set(Some(next_cached));
         let _ = busy.try_set(true);
         let req = AdminPlanMutationReq {
             user_id: req_uid,
@@ -2269,10 +2309,7 @@ fn AccountManageDialog(
                                                         disabled=locked
                                                         prop:checked=move || credit_type.get() == "standard"
                                                         on:change=move |_| {
-                                                            if should_clear_intent_token(&credit_type.get_untracked(), "standard") {
-                                                                credit_type.set("standard".to_string());
-                                                                credit_intent_token.set(None);
-                                                            }
+                                                            credit_type.set("standard".to_string());
                                                         }
                                                     />
                                                     <div class="adm-radio-copy">
@@ -2288,10 +2325,7 @@ fn AccountManageDialog(
                                                         disabled=locked
                                                         prop:checked=move || credit_type.get() == "airdrop"
                                                         on:change=move |_| {
-                                                            if should_clear_intent_token(&credit_type.get_untracked(), "airdrop") {
-                                                                credit_type.set("airdrop".to_string());
-                                                                credit_intent_token.set(None);
-                                                            }
+                                                            credit_type.set("airdrop".to_string());
                                                         }
                                                     />
                                                     <div class="adm-radio-copy">
@@ -2315,12 +2349,7 @@ fn AccountManageDialog(
                                                             class="adm-btn adm-btn--sm"
                                                             disabled=move || locked || busy.get()
                                                             on:click=move |_| {
-                                                                let next_val = val.to_string();
-                                                                let cur_val = credit_points_raw.get_untracked();
-                                                                if should_clear_intent_token(&cur_val, &next_val) {
-                                                                    credit_points_raw.set(next_val);
-                                                                    credit_intent_token.set(None);
-                                                                }
+                                                                credit_points_raw.set(val.to_string());
                                                             }
                                                         >
                                                             {label}
@@ -2338,7 +2367,6 @@ fn AccountManageDialog(
                                                         prop:value=move || credit_points_raw.get()
                                                         on:input=move |ev| {
                                                             credit_points_raw.set(event_target_value(&ev));
-                                                            credit_intent_token.set(None);
                                                         }
                                                     />
                                                 </label>
@@ -2352,7 +2380,6 @@ fn AccountManageDialog(
                                                         prop:value=move || credit_reason.get()
                                                         on:input=move |ev| {
                                                             credit_reason.set(event_target_value(&ev));
-                                                            credit_intent_token.set(None);
                                                         }
                                                     />
                                                     {move || {
@@ -2449,7 +2476,6 @@ fn AccountManageDialog(
                                                         prop:value=move || plan_choice.get()
                                                         on:change=move |ev| {
                                                             plan_choice.set(event_target_value(&ev));
-                                                            plan_intent_token.set(None);
                                                         }
                                                     >
                                                         <option value="none">"None (Free / PAYG)"</option>
@@ -2467,7 +2493,6 @@ fn AccountManageDialog(
                                                         prop:value=move || plan_days_raw.get()
                                                         on:input=move |ev| {
                                                             plan_days_raw.set(event_target_value(&ev));
-                                                            plan_intent_token.set(None);
                                                         }
                                                     />
                                                 </label>
@@ -2494,12 +2519,7 @@ fn AccountManageDialog(
                                                             class="adm-btn adm-btn--sm"
                                                             disabled=move || locked || busy.get()
                                                             on:click=move |_| {
-                                                                let next_val = d.to_string();
-                                                                let cur_val = plan_days_raw.get_untracked();
-                                                                if should_clear_intent_token(&cur_val, &next_val) {
-                                                                    plan_days_raw.set(next_val);
-                                                                    plan_intent_token.set(None);
-                                                                }
+                                                                plan_days_raw.set(d.to_string());
                                                             }
                                                         >
                                                             {format!("{d}d")}
@@ -2642,11 +2662,63 @@ mod tests {
     }
 
     #[test]
-    fn preset_click_only_clears_intent_token_when_value_changes() {
-        assert!(!should_clear_intent_token("5000", "5000"));
-        assert!(should_clear_intent_token("5000", "10000"));
-        assert!(!should_clear_intent_token("airdrop", "airdrop"));
-        assert!(should_clear_intent_token("standard", "airdrop"));
+    fn intent_token_reuses_uuid_across_formatting_edits_and_rotates_on_semantic_change() {
+        let key1 = CreditIntentKey {
+            user_id: "u1".into(),
+            credit_type: "airdrop".into(),
+            points: parse_credit_points("5000").unwrap(),
+            reason_trimmed: "promo".into(),
+        };
+        let (tok1, cached1) = resolve_intent_token(None, key1, || "uuid-1".into());
+        assert_eq!(tok1, "uuid-1");
+
+        // Formatting-only edit (`"05000"` + trailing spaces in reason) parses to the identical
+        // semantic `CreditIntentKey` and MUST reuse `uuid-1` so lost-response retries never duplicate.
+        let key_reformatted = CreditIntentKey {
+            user_id: "u1".into(),
+            credit_type: "airdrop".into(),
+            points: parse_credit_points(" 05000 ").unwrap(),
+            reason_trimmed: "  promo  ".trim().into(),
+        };
+        let (tok_retry, cached2) =
+            resolve_intent_token(Some(cached1), key_reformatted, || "uuid-should-not-mint".into());
+        assert_eq!(tok_retry, "uuid-1");
+
+        // Semantic change (different points or credit type) mints a fresh UUID.
+        let key_changed = CreditIntentKey {
+            user_id: "u1".into(),
+            credit_type: "airdrop".into(),
+            points: parse_credit_points("10000").unwrap(),
+            reason_trimmed: "promo".into(),
+        };
+        let (tok2, _) = resolve_intent_token(Some(cached2), key_changed, || "uuid-2".into());
+        assert_eq!(tok2, "uuid-2");
+
+        // Same parsed-payload comparison for plan durations (`"30"` vs `"030"`).
+        let pkey1 = PlanIntentKey {
+            user_id: "u1".into(),
+            plan: "pro".into(),
+            days: parse_plan_days("30"),
+        };
+        let (ptok1, pcached1) = resolve_intent_token(None, pkey1, || "plan-uuid-1".into());
+        assert_eq!(ptok1, "plan-uuid-1");
+        let pkey_reformatted = PlanIntentKey {
+            user_id: "u1".into(),
+            plan: "pro".into(),
+            days: parse_plan_days(" 030 "),
+        };
+        let (ptok_retry, pcached2) = resolve_intent_token(Some(pcached1), pkey_reformatted, || {
+            "plan-uuid-should-not-mint".into()
+        });
+        assert_eq!(ptok_retry, "plan-uuid-1");
+        let pkey_changed = PlanIntentKey {
+            user_id: "u1".into(),
+            plan: "basic".into(),
+            days: parse_plan_days("30"),
+        };
+        let (ptok2, _) =
+            resolve_intent_token(Some(pcached2), pkey_changed, || "plan-uuid-2".into());
+        assert_eq!(ptok2, "plan-uuid-2");
     }
 
     #[test]

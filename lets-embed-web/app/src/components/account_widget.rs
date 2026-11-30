@@ -431,6 +431,93 @@ fn fmt_usage(remaining: Option<i64>, has_plan: bool) -> (String, UsageKind) {
     }
 }
 
+/// Canonical account identifier used to scope client stores (`HideStore`, `LikeStore`) so
+/// two non-wallet accounts that share a fallback display name in `address` never collide.
+#[cfg_attr(not(any(feature = "hydrate", test)), allow(dead_code))]
+fn account_principal_key(acc: &Account) -> Option<String> {
+    acc.user_id.clone().or_else(|| acc.address.clone())
+}
+
+fn spawn_refresh_attempt(
+    state: RwSignal<Option<AccountState>>,
+    refresh_seq: StoredValue<u64>,
+    like_store: Option<LikeStore>,
+    hide_store: Option<HideStore>,
+    req_seq: u64,
+    hide_gen: Option<u64>,
+    attempt: u8,
+) {
+    spawn_local(async move {
+        let fetched = call_me_api().await;
+        if refresh_seq.try_get_value() != Some(req_seq) {
+            return;
+        }
+        if let (Some(store), Some(fetch_gen)) = (hide_store, hide_gen)
+            && !store.is_current_principal_gen(fetch_gen)
+        {
+            return;
+        }
+        let next = match fetched {
+            Ok(s) => s,
+            Err(e) => {
+                leptos::logging::error!(
+                    "account status fetch failed (attempt {}): {e}",
+                    attempt + 1
+                );
+                // If `HideStore` is revalidating after an `account_change`, do NOT treat a
+                // transient `/me` error as signed out or unlock writes under the stale UID.
+                // Retry with capped exponential backoff (1s -> 2s -> 4s -> 8s -> 8s...) while
+                // this refresh generation remains current so a focused tab always recovers
+                // automatically once service returns without needing a fresh focus event.
+                if hide_store.is_some_and(|s| s.is_revalidating_account_untracked()) {
+                    let delay_ms = 1_000u64 << attempt.min(3);
+                    set_timeout(
+                        move || {
+                            let still_req = refresh_seq.try_get_value() == Some(req_seq);
+                            let still_gen = match (hide_store, hide_gen) {
+                                (Some(store), Some(fg)) => store.is_current_principal_gen(fg),
+                                _ => true,
+                            };
+                            let still_reval = hide_store
+                                .is_some_and(|s| s.is_revalidating_account_untracked());
+                            if still_req && still_gen && still_reval {
+                                spawn_refresh_attempt(
+                                    state,
+                                    refresh_seq,
+                                    like_store,
+                                    hide_store,
+                                    req_seq,
+                                    hide_gen,
+                                    attempt.saturating_add(1),
+                                );
+                            }
+                        },
+                        std::time::Duration::from_millis(delay_ms),
+                    );
+                    return;
+                }
+                AccountState::SignedOut
+            }
+        };
+        let next_uid = match &next {
+            AccountState::Loaded(acc) => account_principal_key(acc),
+            AccountState::SignedOut => None,
+        };
+        if let (Some(store), Some(fetch_gen)) = (hide_store, hide_gen) {
+            // If an `account_change` revalidation or logout superseded `fetch_gen` while
+            // this `/me` request was in flight, discard the stale response completely
+            // so it cannot reinstall the previous account in either store or widget.
+            if !store.finish_principal_fetch(fetch_gen, next_uid.clone()) {
+                return;
+            }
+        }
+        if let Some(store) = like_store {
+            store.sync_principal(next_uid);
+        }
+        let _ = state.try_set(Some(next));
+    });
+}
+
 /// Account entry for the site header: a compact points chip with a click/tap-revealed
 /// frosted sky-glass popover card showing identity, tier, points, remaining usage,
 /// grouped quick navigation, and sign-in/sign-out controls.
@@ -450,42 +537,68 @@ pub fn AccountWidget() -> impl IntoView {
     let safety = use_context::<SafetyUiState>();
     let toast = use_toast_store();
     let last_refresh: StoredValue<f64> = StoredValue::new(0.0);
+    let refresh_seq: StoredValue<u64> = StoredValue::new(0);
 
     let refresh = move |force: bool| {
         let now = js_sys::Date::now();
-        if !force && now - last_refresh.get_value() < 2000.0 {
+        let revalidating = hide_store.is_some_and(|s| s.is_revalidating_account_untracked());
+        if !force && !revalidating && now - last_refresh.get_value() < 2000.0 {
             return;
         }
         last_refresh.set_value(now);
-        spawn_local(async move {
-            let next = match call_me_api().await {
-                Ok(s) => s,
-                Err(e) => {
-                    leptos::logging::error!("account status fetch failed: {e}");
-                    AccountState::SignedOut
-                }
-            };
-            if let Some(store) = like_store {
-                match &next {
-                    AccountState::Loaded(acc) => store.sync_principal(acc.address.clone()),
-                    AccountState::SignedOut => store.sync_principal(None),
-                }
-            }
-            if let Some(store) = hide_store {
-                match &next {
-                    AccountState::Loaded(acc) => {
-                        store.sync_principal(acc.user_id.clone().or_else(|| acc.address.clone()));
-                    }
-                    AccountState::SignedOut => store.sync_principal(None),
-                }
-            }
-            let _ = state.try_set(Some(next));
-        });
+        let req_seq = refresh_seq
+            .try_update_value(|s| {
+                *s = s.wrapping_add(1);
+                *s
+            })
+            .unwrap_or(0);
+        let hide_gen = hide_store.map(|store| store.begin_principal_fetch());
+        spawn_refresh_attempt(
+            state,
+            refresh_seq,
+            like_store,
+            hide_store,
+            req_seq,
+            hide_gen,
+            0,
+        );
     };
 
     // Initial account resolve in browser.
     Effect::new(move |_| {
         refresh(true);
+    });
+
+    // Whenever `HideStore` receives a cross-tab `account_change`, immediately clear stale
+    // rendered header/like state and trigger a full `AccountWidget` `/me` refresh (with
+    // retry on transient failure) so ALL THREE consumers (`HideStore`, `LikeStore`, and
+    // the header widget) converge on the winning account response.
+    Effect::new(move |_| {
+        if let Some(store) = hide_store
+            && store.account_change_epoch() > 0
+        {
+            let _ = open.try_set(false);
+            let _ = state.try_set(None);
+            if let Some(likes) = like_store {
+                likes.sync_principal(None);
+            }
+            refresh(true);
+        }
+    });
+
+    // Whenever `HideStore` observes an authoritative 401 (including before the initial `/me`
+    // response returns), immediately publish `SignedOut` to the header and `LikeStore` so the
+    // widget never stays stuck loading after its superseded `/me` response is discarded.
+    Effect::new(move |_| {
+        if let Some(store) = hide_store
+            && store.unauthorized_epoch() > 0
+        {
+            let _ = open.try_set(false);
+            if let Some(likes) = like_store {
+                likes.sync_principal(None);
+            }
+            let _ = state.try_set(Some(AccountState::SignedOut));
+        }
     });
 
     // Revalidate session on tab focus / bfcache restore, and close the dropdown when
@@ -535,6 +648,7 @@ pub fn AccountWidget() -> impl IntoView {
         spawn_local(async move {
             match call_logout_api().await {
                 Ok(()) => {
+                    let _ = refresh_seq.try_update_value(|s| *s = s.wrapping_add(1));
                     if let Some(store) = like_store {
                         store.sync_principal(None);
                     }
@@ -1212,5 +1326,14 @@ mod tests {
         assert_eq!(id.secondary.as_deref(), Some("kira@example.com"));
         assert_eq!(id.avatar_initial, Some('K'));
         assert!(!id.is_mono_primary);
+
+        // `account_principal_key` prefers canonical `user_id` over `address` (which can be a
+        // non-unique display-name fallback for OAuth/Telegram accounts), avoiding `LikeStore`
+        // principal collisions across users with the same display name.
+        assert_eq!(account_principal_key(&named).as_deref(), Some("usr_1"));
+        assert_eq!(
+            account_principal_key(&eth_only).as_deref(),
+            Some("0x71C7656EC7ab88b098defB751B7401B5f6d8976F")
+        );
     }
 }

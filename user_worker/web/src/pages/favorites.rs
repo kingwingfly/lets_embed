@@ -190,7 +190,7 @@ impl FavoritesLoadState {
             return FavoritesViewState::Loading;
         }
         if let Some(err) = &self.error
-            && card_count == 0
+            && (card_count == 0 || !self.has_loaded)
         {
             return FavoritesViewState::Error(err.clone());
         }
@@ -636,6 +636,79 @@ fn media_kind_str(kind: GalleryMediaKind) -> &'static str {
     }
 }
 
+fn effective_viewer_post_id(viewer_open: bool, viewer_post_id: Option<i64>) -> Option<i64> {
+    if viewer_open { viewer_post_id } else { None }
+}
+
+fn should_clear_hidden_keys_on_invalidation(reason: &str) -> bool {
+    matches!(reason, "logout" | "account_change")
+}
+
+/// Apply cross-tab `HiddenSyncEvent::Items` deltas ONLY when BOTH the local confirmed
+/// `current_user_id` and the incoming event `user_id` are present and identical.
+fn should_apply_hidden_items_delta(cur_uid: Option<&str>, ev_uid: Option<&str>) -> bool {
+    matches!(
+        (
+            cur_uid.map(str::trim).filter(|s| !s.is_empty()),
+            ev_uid.map(str::trim).filter(|s| !s.is_empty()),
+        ),
+        (Some(cur), Some(ev)) if cur == ev
+    )
+}
+
+/// Restore stashed `hidden_keys` after an `account_change` invalidation ONLY when `/me`
+/// confirms the exact same authenticated `user_id` (e.g. wallet linking), discarding them
+/// whenever the account switched or signed out.
+fn restore_stashed_hidden_if_same_uid(
+    stashed: Option<(String, HashSet<String>)>,
+    confirmed_uid: Option<&str>,
+) -> Option<HashSet<String>> {
+    let (prev_uid, keys) = stashed?;
+    let cur = confirmed_uid?.trim();
+    if !cur.is_empty() && cur == prev_uid {
+        Some(keys)
+    } else {
+        None
+    }
+}
+
+/// Capture originating parent post ID(s) when dispatching a Policy v3 click-to-reveal so
+/// closing the viewer/lightbox, changing filters, and hiding a parent post mid-request still
+/// blocks caching the clear URL on completion. When triggered from the grid where multiple
+/// posts can share the same cover asset, captures ALL matching grid post IDs fail-closed.
+fn capture_reveal_origin_post_ids(
+    media_kind: GalleryMediaKind,
+    asset_id: i64,
+    viewer_open: bool,
+    viewer_post_id: Option<i64>,
+    album: Option<&LightboxAlbum>,
+    cards: &[GalleryCard],
+) -> Vec<i64> {
+    if let Some(pid) = effective_viewer_post_id(viewer_open, viewer_post_id) {
+        return vec![pid];
+    }
+    if let Some(alb) = album {
+        let in_album = match media_kind {
+            GalleryMediaKind::Image => alb.images.iter().any(|im| im.id == asset_id),
+            GalleryMediaKind::Video => alb.videos.iter().any(|v| v.id() == asset_id),
+        };
+        if in_album {
+            return vec![alb.post_id];
+        }
+    }
+    let mut ids = Vec::new();
+    for c in cards {
+        if c.kind == GalleryCardKind::Post
+            && c.media.kind() == media_kind
+            && c.media.id() == asset_id
+            && !ids.contains(&c.id)
+        {
+            ids.push(c.id);
+        }
+    }
+    ids
+}
+
 fn is_reveal_blocked_by_hidden(
     media_kind: GalleryMediaKind,
     asset_id: i64,
@@ -643,9 +716,16 @@ fn is_reveal_blocked_by_hidden(
     cards: &[GalleryCard],
     album: Option<&LightboxAlbum>,
     viewer_post_id: Option<i64>,
+    origin_post_ids: &[i64],
 ) -> bool {
     let item_key = format!("{}:{asset_id}", media_kind_str(media_kind));
     if hidden_keys.contains(&item_key) {
+        return true;
+    }
+    if origin_post_ids
+        .iter()
+        .any(|pid| hidden_keys.contains(&format!("post:{pid}")))
+    {
         return true;
     }
     if let Some(pid) = viewer_post_id
@@ -673,6 +753,29 @@ fn is_reveal_blocked_by_hidden(
     })
 }
 
+#[derive(Clone, Debug)]
+struct PendingRevealGuard {
+    item_key: String,
+    parent_post_ids: Vec<i64>,
+    invalidated: bool,
+}
+
+fn invalidate_pending_reveals_for_key(
+    pending_reveals: &mut HashMap<u64, PendingRevealGuard>,
+    kind_str: &str,
+    target_id: i64,
+) {
+    let key = format!("{kind_str}:{target_id}");
+    for guard in pending_reveals.values_mut() {
+        if guard.item_key == key
+            || (kind_str == "post" && guard.parent_post_ids.contains(&target_id))
+        {
+            guard.invalidated = true;
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn apply_hidden_to_signals(
     kind_str: &str,
     target_id: i64,
@@ -682,6 +785,7 @@ fn apply_hidden_to_signals(
     base_album: RwSignal<Option<LightboxAlbum>>,
     base_viewer_items: RwSignal<Vec<ViewerItem>>,
     revealed_urls: RwSignal<HashMap<(GalleryMediaKind, i64), RevealedEntry>>,
+    pending_reveals: StoredValue<HashMap<u64, PendingRevealGuard>>,
 ) {
     let key = format!("{kind_str}:{target_id}");
     let _ = hidden_keys.try_update(|set| {
@@ -691,6 +795,12 @@ fn apply_hidden_to_signals(
             set.remove(&key);
         }
     });
+
+    if is_hidden {
+        let _ = pending_reveals.try_update_value(|map| {
+            invalidate_pending_reveals_for_key(map, kind_str, target_id);
+        });
+    }
 
     let mut evict_revealed: Vec<(GalleryMediaKind, i64)> = Vec::new();
     if is_hidden {
@@ -776,6 +886,7 @@ fn dispatch_hide_toggle(
     base_album: RwSignal<Option<LightboxAlbum>>,
     base_viewer_items: RwSignal<Vec<ViewerItem>>,
     revealed_urls: RwSignal<HashMap<(GalleryMediaKind, i64), RevealedEntry>>,
+    pending_reveals: StoredValue<HashMap<u64, PendingRevealGuard>>,
     invalidation_epoch: RwSignal<u64>,
     current_user_id: RwSignal<Option<String>>,
     toasts: ToastStore,
@@ -800,6 +911,7 @@ fn dispatch_hide_toggle(
         base_album,
         base_viewer_items,
         revealed_urls,
+        pending_reveals,
     );
 
     spawn_local(async move {
@@ -825,6 +937,7 @@ fn dispatch_hide_toggle(
                     base_album,
                     base_viewer_items,
                     revealed_urls,
+                    pending_reveals,
                 );
                 api::broadcast_hidden_change(
                     req_uid.as_deref(),
@@ -857,6 +970,7 @@ fn dispatch_hide_toggle(
                                     base_album,
                                     base_viewer_items,
                                     revealed_urls,
+                                    pending_reveals,
                                     invalidation_epoch,
                                     current_user_id,
                                     toasts,
@@ -882,6 +996,7 @@ fn dispatch_hide_toggle(
                     base_album,
                     base_viewer_items,
                     revealed_urls,
+                    pending_reveals,
                 );
                 toasts.error("Could not update hidden state", Some(e.display()));
             }
@@ -1049,6 +1164,10 @@ pub fn FavoritesPage() -> impl IntoView {
     let density = RwSignal::new(Density::Medium);
     let invalidation_epoch = RwSignal::new(0u64);
     let current_user_id = RwSignal::new(None::<String>);
+    let me_fetch_seq = StoredValue::new(0u64);
+    let stashed_hidden = StoredValue::new(Option::<(String, HashSet<String>)>::None);
+    let pending_reveals = StoredValue::new(HashMap::<u64, PendingRevealGuard>::new());
+    let pending_reveal_seq = StoredValue::new(0u64);
 
     // Authoritative server-projected cards/album/viewer state (Policy v3 `Locked`
     // entries NEVER get overwritten to `Clear`) + separate ephemeral click-to-reveal map.
@@ -1132,6 +1251,13 @@ pub fn FavoritesPage() -> impl IntoView {
     let base_viewer_items = RwSignal::new(Vec::<ViewerItem>::new());
     let viewer_index = RwSignal::new(None::<usize>);
     let viewer_post_id = RwSignal::new(None::<i64>);
+    // Clear `viewer_post_id` as soon as `<Viewer>` closes so a previously viewed hidden post
+    // cannot block clicking Reveal on an unrelated card.
+    Effect::new(move |_| {
+        if viewer_index.get().is_none() && viewer_post_id.get_untracked().is_some() {
+            viewer_post_id.set(None);
+        }
+    });
     let viewer_items: Signal<Vec<ViewerItem>> = Signal::derive(move || {
         let now = now_epoch_secs();
         hidden_keys.with(|hk| {
@@ -1306,6 +1432,15 @@ pub fn FavoritesPage() -> impl IntoView {
                         hidden_keys.update(|set| {
                             merge_hidden_status_update(set, &hidden_batch);
                         });
+                        let _ = pending_reveals.try_update_value(|map| {
+                            for k in &hidden_batch.hidden {
+                                if let Some((kind_str, id_str)) = k.split_once(':')
+                                    && let Ok(tid) = id_str.parse::<i64>()
+                                {
+                                    invalidate_pending_reveals_for_key(map, kind_str, tid);
+                                }
+                            }
+                        });
                         let effective_hidden = hidden_keys.get_untracked();
                         let batch = build_cards_from_previews(
                             &likes_resp.items,
@@ -1351,10 +1486,82 @@ pub fn FavoritesPage() -> impl IntoView {
     );
 
     let refresh_me_uid = Callback::new(move |()| {
+        let req_seq = me_fetch_seq
+            .try_update_value(|s| {
+                *s = s.wrapping_add(1);
+                *s
+            })
+            .unwrap_or(0);
+        let req_epoch = invalidation_epoch.try_get_untracked().unwrap_or(0);
         spawn_local(async move {
             if let Ok(me_resp) = api::get_json::<MeResp>("/user/api/me").await {
+                if me_fetch_seq.try_get_value() != Some(req_seq)
+                    || invalidation_epoch.try_get_untracked() != Some(req_epoch)
+                {
+                    return;
+                }
                 let uid = (!me_resp.user_id.trim().is_empty()).then_some(me_resp.user_id);
-                let _ = current_user_id.try_set(uid);
+                let _ = current_user_id.try_set(uid.clone());
+                let stash = stashed_hidden.try_update_value(Option::take).flatten();
+                if let Some(restored) =
+                    restore_stashed_hidden_if_same_uid(stash, uid.as_deref())
+                {
+                    let _ = hidden_keys.try_update(|set| set.extend(restored));
+                }
+            }
+        });
+    });
+
+    let resolve_me_and_load = Callback::new(move |next_filter: Option<FavFilter>| {
+        let req_epoch = invalidation_epoch.try_get_untracked().unwrap_or(0);
+        let req_seq = me_fetch_seq
+            .try_update_value(|s| {
+                *s = s.wrapping_add(1);
+                *s
+            })
+            .unwrap_or(0);
+        base_cards.set(Vec::new());
+        base_viewer_items.set(Vec::new());
+        next_cursor.set(None);
+        load_state.update(|st| {
+            let target = next_filter.unwrap_or(st.filter);
+            let _ = st.begin_full_load(target);
+        });
+        spawn_local(async move {
+            let me_res = api::get_json::<MeResp>("/user/api/me").await;
+            if me_fetch_seq.try_get_value() != Some(req_seq)
+                || invalidation_epoch.try_get_untracked() != Some(req_epoch)
+            {
+                return;
+            }
+            match me_res {
+                Ok(me_resp) => {
+                    let stash = stashed_hidden.try_update_value(Option::take).flatten();
+                    let uid = (!me_resp.user_id.trim().is_empty()).then_some(me_resp.user_id);
+                    let _ = current_user_id.try_set(uid.clone());
+                    if let Some(restored) =
+                        restore_stashed_hidden_if_same_uid(stash, uid.as_deref())
+                    {
+                        let _ = hidden_keys.try_set(restored);
+                    }
+                    load_page.run((next_filter, false, None));
+                }
+                Err(e) if e.status == 401 => {
+                    let _ = stashed_hidden.try_set_value(None);
+                    api::navigate_hard(
+                        "/user/login?next=/user/favorites&reason=session_expired",
+                    );
+                }
+                Err(e) => {
+                    // Keep `stashed_hidden` intact across transient `/me` errors and surface
+                    // the error without rendering unconfirmed cards that could lose blur.
+                    let msg = e.display();
+                    let _ = load_state.try_update(|st| {
+                        let cur = st.request_seq;
+                        let _ = st.finish_load_err(cur, false, msg.clone());
+                    });
+                    toasts.error("Could not refresh account state", Some(msg));
+                }
             }
         });
     });
@@ -1363,12 +1570,21 @@ pub fn FavoritesPage() -> impl IntoView {
     // immediately evicts DOM media sources, closes open modals/viewers, and reloads projected previews!
     api::use_safety_invalidation_listener(move |reason| {
         wipe_media_elements_in(None);
-        invalidation_epoch.update(|e| *e = e.wrapping_add(1));
+        let next_epoch = invalidation_epoch
+            .try_get_untracked()
+            .unwrap_or(0)
+            .wrapping_add(1);
+        invalidation_epoch.set(next_epoch);
+        let _ = me_fetch_seq.try_update_value(|s| *s = s.wrapping_add(1));
+        let _ = pending_reveals.try_update_value(HashMap::clear);
         album_open_seq.update(|s| *s = s.wrapping_add(1));
         base_album.set(None);
         revealed_urls.update(HashMap::clear);
         viewer_index.set(None);
+        viewer_post_id.set(None);
+        undo_item.set(None);
         if reason == "logout" {
+            let _ = stashed_hidden.try_set_value(None);
             api::purge_hidden_session_caches();
             current_user_id.set(None);
             load_state.update(|st| st.begin_logout_redirect());
@@ -1377,76 +1593,141 @@ pub fn FavoritesPage() -> impl IntoView {
             hidden_keys.update(HashSet::clear);
             next_cursor.set(None);
             api::navigate_hard("/user/login");
+        } else if should_clear_hidden_keys_on_invalidation(&reason) {
+            // Account change (either switching accounts OR linking a wallet on the same account):
+            // stash prior confirmed hidden keys under their UID (preserving an existing stash if
+            // a second `account_change` arrives while `current_user_id` is already `None`), clear
+            // active state immediately, resolve `/me` first, and consume the stash ONLY on a
+            // successful `/me` response (restoring for same UID, discarding on switch/sign-out).
+            let prev_uid = current_user_id.try_get_untracked().flatten();
+            let prev_hk = hidden_keys.try_get_untracked().unwrap_or_default();
+            if let Some(uid) = prev_uid {
+                if !prev_hk.is_empty() {
+                    let _ = stashed_hidden.try_set_value(Some((uid, prev_hk)));
+                } else {
+                    let _ = stashed_hidden.try_set_value(None);
+                }
+            }
+            current_user_id.set(None);
+            hidden_keys.update(HashSet::clear);
+            resolve_me_and_load.run(None);
         } else {
-            refresh_me_uid.run(());
-            load_page.run((None, false, None));
+            // If an earlier `account_change` is still awaiting `/me` recovery (unresolved UID or
+            // stashed hidden keys), keep routing through `resolve_me_and_load` so a policy/prefs
+            // invalidation can never bypass recovery and render cards with unconfirmed blur state.
+            let needs_me_recovery = current_user_id.try_get_untracked().flatten().is_none()
+                || stashed_hidden
+                    .try_with_value(Option::is_some)
+                    .unwrap_or(false);
+            if needs_me_recovery {
+                resolve_me_and_load.run(None);
+            } else {
+                refresh_me_uid.run(());
+                load_page.run((None, false, None));
+            }
         }
+    });
+
+    let refetch_loaded_hidden = Callback::new(move |()| {
+        let mut keys: Vec<String> = base_cards
+            .try_with_untracked(|list| list.iter().map(|c| c.key.clone()).collect())
+            .unwrap_or_default();
+        if let Some(alb) = base_album.try_get_untracked().flatten() {
+            keys.push(format!("post:{}", alb.post_id));
+            for im in &alb.images {
+                keys.push(format!("image:{}", im.id));
+            }
+            for vid in &alb.videos {
+                keys.push(format!("video:{}", vid.id()));
+            }
+        }
+        // Also include any in-flight reveal items and their captured parent posts (e.g. if a
+        // filter change removed those parent posts from `base_cards` before a storage ping).
+        let _ = pending_reveals.try_with_value(|map| {
+            for guard in map.values() {
+                if !keys.contains(&guard.item_key) {
+                    keys.push(guard.item_key.clone());
+                }
+                for &pid in &guard.parent_post_ids {
+                    let pk = format!("post:{pid}");
+                    if !keys.contains(&pk) {
+                        keys.push(pk);
+                    }
+                }
+            }
+        });
+        if keys.is_empty() {
+            return;
+        }
+        let req_epoch = invalidation_epoch.try_get_untracked().unwrap_or(0);
+        spawn_local(async move {
+            let latest = fetch_hidden_status(&keys).await;
+            if invalidation_epoch.try_get_untracked() != Some(req_epoch) {
+                return;
+            }
+            for k in &latest.confirmed_keys {
+                if let Some((kind_str, id_str)) = k.split_once(':')
+                    && let Ok(tid) = id_str.parse::<i64>()
+                {
+                    apply_hidden_to_signals(
+                        kind_str,
+                        tid,
+                        latest.hidden.contains(k),
+                        hidden_keys,
+                        base_cards,
+                        base_album,
+                        base_viewer_items,
+                        revealed_urls,
+                        pending_reveals,
+                    );
+                }
+            }
+        });
     });
 
     // Cross-tab per-user hidden/blurred synchronization (`BroadcastChannel("lets_embed_safety")`
     // `type: "hidden_change"` + `localStorage` minimal sync ping).
     api::use_hidden_change_listener(move |ev| {
         let cur_uid = current_user_id.try_get_untracked().flatten();
-        if let (Some(ev_uid), Some(cur)) = (ev.user_id(), cur_uid.as_deref())
-            && ev_uid != cur
-        {
-            return;
-        }
         match ev {
-            HiddenSyncEvent::Items { items, .. } => {
-                for (kind, target_id, is_hidden) in items {
-                    apply_hidden_to_signals(
-                        &kind,
-                        target_id,
-                        is_hidden,
-                        hidden_keys,
-                        base_cards,
-                        base_album,
-                        base_viewer_items,
-                        revealed_urls,
-                    );
+            HiddenSyncEvent::Items { user_id, items } => {
+                if should_apply_hidden_items_delta(cur_uid.as_deref(), user_id.as_deref()) {
+                    for (kind, target_id, is_hidden) in items {
+                        apply_hidden_to_signals(
+                            &kind,
+                            target_id,
+                            is_hidden,
+                            hidden_keys,
+                            base_cards,
+                            base_album,
+                            base_viewer_items,
+                            revealed_urls,
+                            pending_reveals,
+                        );
+                    }
+                } else if cur_uid.is_some()
+                    && user_id
+                        .as_deref()
+                        .map(str::trim)
+                        .unwrap_or("")
+                        .is_empty()
+                {
+                    // Unscoped event while signed in: fetch authoritative status instead of
+                    // trusting unattributed item deltas.
+                    refetch_loaded_hidden.run(());
                 }
             }
-            HiddenSyncEvent::Ping { .. } => {
-                // Storage fallback ping (no raw hidden IDs): re-fetch statuses for loaded keys.
-                let mut keys: Vec<String> = base_cards
-                    .try_with_untracked(|list| list.iter().map(|c| c.key.clone()).collect())
-                    .unwrap_or_default();
-                if let Some(alb) = base_album.try_get_untracked().flatten() {
-                    keys.push(format!("post:{}", alb.post_id));
-                    for im in &alb.images {
-                        keys.push(format!("image:{}", im.id));
-                    }
-                    for vid in &alb.videos {
-                        keys.push(format!("video:{}", vid.id()));
-                    }
-                }
-                if keys.is_empty() {
+            HiddenSyncEvent::Ping { user_id } => {
+                let Some(cur) = cur_uid.as_deref() else {
+                    return;
+                };
+                if let Some(ev_uid) = user_id.as_deref().map(str::trim).filter(|s| !s.is_empty())
+                    && ev_uid != cur
+                {
                     return;
                 }
-                let req_epoch = invalidation_epoch.try_get_untracked().unwrap_or(0);
-                spawn_local(async move {
-                    let latest = fetch_hidden_status(&keys).await;
-                    if invalidation_epoch.try_get_untracked() != Some(req_epoch) {
-                        return;
-                    }
-                    for k in &latest.confirmed_keys {
-                        if let Some((kind_str, id_str)) = k.split_once(':')
-                            && let Ok(tid) = id_str.parse::<i64>()
-                        {
-                            apply_hidden_to_signals(
-                                kind_str,
-                                tid,
-                                latest.hidden.contains(k),
-                                hidden_keys,
-                                base_cards,
-                                base_album,
-                                base_viewer_items,
-                                revealed_urls,
-                            );
-                        }
-                    }
-                });
+                // Storage fallback ping (no raw hidden IDs): re-fetch statuses for loaded keys.
+                refetch_loaded_hidden.run(());
             }
         }
     });
@@ -1650,6 +1931,7 @@ pub fn FavoritesPage() -> impl IntoView {
                 base_album,
                 base_viewer_items,
                 revealed_urls,
+                pending_reveals,
                 invalidation_epoch,
                 current_user_id,
                 toasts,
@@ -1658,6 +1940,8 @@ pub fn FavoritesPage() -> impl IntoView {
 
     let on_like_toggle =
         Callback::new(move |(kind, target_id, next_liked): (LikeTargetKind, i64, bool)| {
+            let req_epoch = invalidation_epoch.try_get_untracked().unwrap_or(0);
+            let req_uid = current_user_id.try_get_untracked().flatten();
             spawn_local(async move {
                 let payload = json!({ "kind": kind.as_str(), "target_id": target_id });
                 let res = if next_liked {
@@ -1665,6 +1949,11 @@ pub fn FavoritesPage() -> impl IntoView {
                 } else {
                     api::delete_json_empty("/user/api/like", &payload).await
                 };
+                let same_ctx = invalidation_epoch.try_get_untracked() == Some(req_epoch)
+                    && current_user_id.try_get_untracked().flatten() == req_uid;
+                if !same_ctx {
+                    return;
+                }
                 match res {
                     Ok(()) => {
                         if kind == LikeTargetKind::Post {
@@ -1696,12 +1985,41 @@ pub fn FavoritesPage() -> impl IntoView {
     // Supports both Policy v3 click-to-reveal (`POST /api/safety/reveal`) and account unlock links.
     // Ephemeral clear URLs live strictly in `revealed_urls` with `(url, policy_rev, expires_at)`
     // (never overwriting `GalleryMedia::Locked`), and async completions are guarded against
-    // invalidation, expiry, `policy_rev` mismatch, item hide, and parent-post hide.
+    // invalidation, expiry, `policy_rev` mismatch, item hide, parent-post hide, and hide+unhide.
     let on_unlock_click = Callback::new(move |mask: GalleryMask| {
         if let Some((kind_str, asset_id, policy_rev)) = parse_reveal_rule_id(&mask.rule_id) {
             let req_epoch = invalidation_epoch.get_untracked();
+            let media_kind = if kind_str == "video" {
+                GalleryMediaKind::Video
+            } else {
+                GalleryMediaKind::Image
+            };
+            let origin_post_ids = capture_reveal_origin_post_ids(
+                media_kind,
+                asset_id,
+                viewer_index.try_get_untracked().flatten().is_some(),
+                viewer_post_id.try_get_untracked().flatten(),
+                base_album.try_get_untracked().flatten().as_ref(),
+                &base_cards.try_get_untracked().unwrap_or_default(),
+            );
+            let reveal_seq = pending_reveal_seq
+                .try_update_value(|s| {
+                    *s = s.wrapping_add(1);
+                    *s
+                })
+                .unwrap_or(0);
+            let _ = pending_reveals.try_update_value(|map| {
+                map.insert(
+                    reveal_seq,
+                    PendingRevealGuard {
+                        item_key: format!("{kind_str}:{asset_id}"),
+                        parent_post_ids: origin_post_ids.clone(),
+                        invalidated: false,
+                    },
+                );
+            });
             spawn_local(async move {
-                match api::post_json::<_, RevealResponse>(
+                let res = api::post_json::<_, RevealResponse>(
                     "/api/safety/reveal",
                     &json!({
                         "kind": kind_str,
@@ -1709,17 +2027,17 @@ pub fn FavoritesPage() -> impl IntoView {
                         "policy_rev": policy_rev,
                     }),
                 )
-                .await
-                {
+                .await;
+                let guard = pending_reveals
+                    .try_update_value(|map| map.remove(&reveal_seq))
+                    .flatten();
+                match res {
                     Ok(resp) => {
-                        if invalidation_epoch.try_get_untracked() != Some(req_epoch) {
+                        if invalidation_epoch.try_get_untracked() != Some(req_epoch)
+                            || guard.is_none_or(|g| g.invalidated)
+                        {
                             return;
                         }
-                        let media_kind = if kind_str == "video" {
-                            GalleryMediaKind::Video
-                        } else {
-                            GalleryMediaKind::Image
-                        };
                         let effective_rev = if resp.policy_rev > 0 {
                             resp.policy_rev
                         } else {
@@ -1732,7 +2050,10 @@ pub fn FavoritesPage() -> impl IntoView {
                         let hk = hidden_keys.try_get_untracked().unwrap_or_default();
                         let cards_snap = base_cards.try_get_untracked().unwrap_or_default();
                         let album_snap = base_album.try_get_untracked().flatten();
-                        let v_post_id = viewer_post_id.try_get_untracked().flatten();
+                        let v_post_id = effective_viewer_post_id(
+                            viewer_index.try_get_untracked().flatten().is_some(),
+                            viewer_post_id.try_get_untracked().flatten(),
+                        );
                         if is_reveal_blocked_by_hidden(
                             media_kind,
                             asset_id,
@@ -1740,6 +2061,7 @@ pub fn FavoritesPage() -> impl IntoView {
                             &cards_snap,
                             album_snap.as_ref(),
                             v_post_id,
+                            &origin_post_ids,
                         ) {
                             return;
                         }
@@ -1828,11 +2150,24 @@ pub fn FavoritesPage() -> impl IntoView {
                                         aria-selected=move || if active_filter.get() == f { "true" } else { "false" }
                                         class=move || if active_filter.get() == f { "u-tab is-active" } else { "u-tab" }
                                         on:click=move |_| {
-                                            let skip = load_state.with_untracked(|s| s.filter == f && s.error.is_none());
+                                            let needs_me_recovery = current_user_id
+                                                .try_get_untracked()
+                                                .flatten()
+                                                .is_none()
+                                                || stashed_hidden
+                                                    .try_with_value(Option::is_some)
+                                                    .unwrap_or(false);
+                                            let skip = !needs_me_recovery
+                                                && load_state
+                                                    .with_untracked(|s| s.filter == f && s.error.is_none());
                                             if skip {
                                                 return;
                                             }
-                                            load_page.run((Some(f), false, None));
+                                            if needs_me_recovery {
+                                                resolve_me_and_load.run(Some(f));
+                                            } else {
+                                                load_page.run((Some(f), false, None));
+                                            }
                                         }
                                     >
                                         {f.label()}
@@ -1911,7 +2246,20 @@ pub fn FavoritesPage() -> impl IntoView {
                                 <button
                                     type="button"
                                     class="u-btn"
-                                    on:click=move |_| load_page.run((None, false, None))
+                                    on:click=move |_| {
+                                        let needs_me_recovery = current_user_id
+                                            .try_get_untracked()
+                                            .flatten()
+                                            .is_none()
+                                            || stashed_hidden
+                                                .try_with_value(Option::is_some)
+                                                .unwrap_or(false);
+                                        if needs_me_recovery {
+                                            resolve_me_and_load.run(None);
+                                        } else {
+                                            load_page.run((None, false, None));
+                                        }
+                                    }
                                 >
                                     "Try again"
                                 </button>
@@ -1945,7 +2293,20 @@ pub fn FavoritesPage() -> impl IntoView {
                                         <button
                                             type="button"
                                             class="u-btn"
-                                            on:click=move |_| load_page.run((Some(FavFilter::All), false, None))
+                                            on:click=move |_| {
+                                                let needs_me_recovery = current_user_id
+                                                    .try_get_untracked()
+                                                    .flatten()
+                                                    .is_none()
+                                                    || stashed_hidden
+                                                        .try_with_value(Option::is_some)
+                                                        .unwrap_or(false);
+                                                if needs_me_recovery {
+                                                    resolve_me_and_load.run(Some(FavFilter::All));
+                                                } else {
+                                                    load_page.run((Some(FavFilter::All), false, None));
+                                                }
+                                            }
                                         >
                                             "Show all favorites"
                                         </button>
@@ -2427,6 +2788,7 @@ mod tests {
             &[post_card],
             None,
             None,
+            &[],
         ));
         assert!(is_reveal_blocked_by_hidden(
             GalleryMediaKind::Image,
@@ -2435,6 +2797,109 @@ mod tests {
             &[],
             None,
             Some(50),
+            &[],
+        ));
+        // Closing viewer + album before reveal completes: captured `origin_post_ids` STILL
+        // blocks caching the clear URL for a non-cover album image whose parent was hidden!
+        let album_50 = LightboxAlbum {
+            post_id: 50,
+            title: "Post 50".into(),
+            authors: Vec::new(),
+            images: vec![GalleryCard {
+                key: "image:999".into(),
+                id: 999,
+                kind: GalleryCardKind::Image,
+                title: "Non-cover child".into(),
+                subtitle: None,
+                media: locked_blurred.clone(),
+                image_count: 0,
+                video_count: 0,
+                details_href: None,
+                liked: None,
+                hidden: false,
+            }],
+            videos: Vec::new(),
+            total_images: 1,
+            total_videos: 0,
+            liked: Some(true),
+            hidden: false,
+            hidden_video_ids: Vec::new(),
+            loading: false,
+            error: None,
+        };
+        let captured_from_viewer = capture_reveal_origin_post_ids(
+            GalleryMediaKind::Image,
+            999,
+            true,
+            Some(50),
+            None,
+            &[],
+        );
+        assert_eq!(captured_from_viewer, vec![50]);
+        let captured_from_album = capture_reveal_origin_post_ids(
+            GalleryMediaKind::Image,
+            999,
+            false,
+            None,
+            Some(&album_50),
+            &[],
+        );
+        assert_eq!(captured_from_album, vec![50]);
+        let post_grid_card_49 = GalleryCard {
+            key: "post:49".into(),
+            id: 49,
+            kind: GalleryCardKind::Post,
+            title: "Post 49 (shared cover)".into(),
+            subtitle: None,
+            media: locked_blurred.clone(),
+            image_count: 1,
+            video_count: 0,
+            details_href: None,
+            liked: Some(true),
+            hidden: false,
+        };
+        let post_grid_card_50 = GalleryCard {
+            key: "post:50".into(),
+            id: 50,
+            kind: GalleryCardKind::Post,
+            title: "Post 50 (shared cover)".into(),
+            subtitle: None,
+            media: locked_blurred.clone(),
+            image_count: 2,
+            video_count: 0,
+            details_href: None,
+            liked: Some(true),
+            hidden: false,
+        };
+        // Two posts sharing the same cover asset (`image:104`): MUST capture ALL matching
+        // grid post IDs so hiding the second post (`post:50`) after switching filters still
+        // blocks caching the clear URL fail-closed!
+        let captured_from_grid = capture_reveal_origin_post_ids(
+            GalleryMediaKind::Image,
+            104,
+            false,
+            None,
+            None,
+            &[post_grid_card_49, post_grid_card_50],
+        );
+        assert_eq!(captured_from_grid, vec![49, 50]);
+        assert!(is_reveal_blocked_by_hidden(
+            GalleryMediaKind::Image,
+            104,
+            &hidden_keys,
+            &[], // filter changed and removed post cards from grid!
+            None,
+            None,
+            &captured_from_grid,
+        ));
+        assert!(is_reveal_blocked_by_hidden(
+            GalleryMediaKind::Image,
+            999,
+            &hidden_keys,
+            &[],
+            None, // album closed
+            None, // viewer closed
+            &captured_from_viewer,
         ));
 
         // After hiding evicts entry, unhiding MUST remain Locked (never restores clear URL)
@@ -2488,5 +2953,65 @@ mod tests {
         assert!(existing_hidden.contains("image:3")); // confirmed hidden
         assert!(existing_hidden.contains("image:2")); // failed chunk -> preserved!
         assert!(existing_hidden.contains("post:9")); // failed chunk -> preserved!
+
+        // Closed viewer must never leak a stale `viewer_post_id` into reveal checks, and
+        // `account_change` / `logout` invalidations must clear previous principal's `hidden_keys`.
+        assert_eq!(effective_viewer_post_id(false, Some(50)), None);
+        assert_eq!(effective_viewer_post_id(true, Some(50)), Some(50));
+        assert!(should_clear_hidden_keys_on_invalidation("logout"));
+        assert!(should_clear_hidden_keys_on_invalidation("account_change"));
+        assert!(!should_clear_hidden_keys_on_invalidation("policy_change"));
+
+        // Direct `HiddenSyncEvent::Items` deltas MUST require confirmed matching UIDs.
+        assert!(!should_apply_hidden_items_delta(None, Some("user_a")));
+        assert!(!should_apply_hidden_items_delta(Some("user_b"), Some("user_a")));
+        assert!(!should_apply_hidden_items_delta(Some("user_b"), None));
+        assert!(should_apply_hidden_items_delta(Some("user_b"), Some("user_b")));
+
+        // Stashed hidden keys restore ONLY when `/me` confirms the exact same UID (wallet link).
+        let stash_set: HashSet<String> = ["post:50"].into_iter().map(String::from).collect();
+        assert_eq!(
+            restore_stashed_hidden_if_same_uid(
+                Some(("user_a".into(), stash_set.clone())),
+                Some("user_a")
+            ),
+            Some(stash_set.clone())
+        );
+        assert_eq!(
+            restore_stashed_hidden_if_same_uid(
+                Some(("user_a".into(), stash_set.clone())),
+                Some("user_b")
+            ),
+            None
+        );
+        assert_eq!(
+            restore_stashed_hidden_if_same_uid(Some(("user_a".into(), stash_set)), None),
+            None
+        );
+
+        // Hiding a captured shared-cover parent invalidates an in-flight reveal even if
+        // subsequently unhidden before completion, while hiding an unrelated post does not.
+        let mut pending_map: HashMap<u64, PendingRevealGuard> = HashMap::new();
+        pending_map.insert(
+            1,
+            PendingRevealGuard {
+                item_key: "image:104".into(),
+                parent_post_ids: vec![49, 50],
+                invalidated: false,
+            },
+        );
+        invalidate_pending_reveals_for_key(&mut pending_map, "post", 99);
+        assert!(!pending_map[&1].invalidated);
+        invalidate_pending_reveals_for_key(&mut pending_map, "post", 50);
+        assert!(pending_map[&1].invalidated);
+
+        // Failed recovery (`!has_loaded`) renders Error + Retry even if stale cards remained.
+        let mut failed_recovery = FavoritesLoadState::initial();
+        let seq = failed_recovery.begin_full_load(FavFilter::Image);
+        assert!(failed_recovery.finish_load_err(seq, false, "network down".into()));
+        assert_eq!(
+            failed_recovery.view_state(3, false),
+            FavoritesViewState::Error("network down".into())
+        );
     }
 }

@@ -1263,7 +1263,7 @@ try {
         const rows = [...document.querySelectorAll('tbody tr')];
         const matchingRow = rows.find((tr) =>
           [...tr.querySelectorAll('[title]')].some((el) => el.getAttribute('title') === targetUserId) ||
-          tr.innerText.includes(targetUserId)
+          [...tr.querySelectorAll('code, td, span')].some((el) => el.textContent.trim() === targetUserId)
         );
         if (matchingRow) {
           manageBtn = [...matchingRow.querySelectorAll('button')].find(

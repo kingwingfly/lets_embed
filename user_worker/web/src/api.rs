@@ -832,11 +832,52 @@ impl Drop for LocalCleanup {
     }
 }
 
+/// Parse `SAFETY_INVALIDATE_STORAGE_KEY` (`"{reason}:{ts}"` or `"{reason}:{ts}:{nonce}"`)
+/// into `(reason, dedupe_key)` so `BroadcastChannel` and `storage` deliveries of the same
+/// invalidation event share one exact dedupe key while staying backwards-compatible with
+/// older `{reason}:{ts}` payloads.
+pub(crate) fn parse_safety_invalidation_storage_value(raw: &str) -> (String, String) {
+    let mut parts = raw.splitn(3, ':');
+    let reason = parts
+        .next()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("invalidate")
+        .to_string();
+    let ts_part = parts.next().map(str::trim).filter(|s| !s.is_empty());
+    let nonce_part = parts.next().map(str::trim).filter(|s| !s.is_empty());
+    let dedupe_key = if let Some(n) = nonce_part {
+        format!("inv:{n}")
+    } else if let Some(t) = ts_part {
+        format!("inv:{reason}:{t}")
+    } else {
+        String::new()
+    };
+    (reason, dedupe_key)
+}
+
+pub(crate) fn safety_invalidation_channel_dedupe_key(
+    reason: &str,
+    ts: Option<f64>,
+    nonce: Option<&str>,
+) -> String {
+    if let Some(n) = nonce.map(str::trim).filter(|s| !s.is_empty()) {
+        return format!("inv:{n}");
+    }
+    if let Some(t) = ts.filter(|v| v.is_finite()) {
+        return format!("inv:{reason}:{t:.0}");
+    }
+    String::new()
+}
+
 /// Broadcast a cross-tab invalidation event (`logout`, `account_change`,
 /// `opt_out`, `prefs_change`, `policy_change`) via both
-/// `BroadcastChannel("lets_embed_safety")` and `localStorage` fallback.
+/// `BroadcastChannel("lets_embed_safety")` and `localStorage` fallback with a shared
+/// dedupe `nonce` so receiving tabs process each event at most once.
 pub fn broadcast_safety_invalidation(reason: &str) {
     let ts = js_sys::Date::now();
+    let nonce = next_event_nonce();
+    let sender = local_tab_sender_id();
     if let Ok(ch) =
         web_sys::BroadcastChannel::new(lets_embed_ui::browser::SAFETY_CHANNEL_NAME)
     {
@@ -856,21 +897,55 @@ pub fn broadcast_safety_invalidation(reason: &str) {
             &JsValue::from_str("ts"),
             &JsValue::from_f64(ts),
         );
+        let _ = js_sys::Reflect::set(
+            &payload,
+            &JsValue::from_str("nonce"),
+            &JsValue::from_str(&nonce),
+        );
+        let _ = js_sys::Reflect::set(
+            &payload,
+            &JsValue::from_str("sender"),
+            &JsValue::from_str(&sender),
+        );
         let _ = ch.post_message(&payload);
         ch.close();
     }
     if let Some(storage) = web_sys::window().and_then(|w| w.local_storage().ok().flatten()) {
-        let _ = storage.set_item(SAFETY_INVALIDATE_STORAGE_KEY, &format!("{reason}:{ts:.0}"));
+        let _ = storage.set_item(
+            SAFETY_INVALIDATE_STORAGE_KEY,
+            &format!("{reason}:{ts:.0}:{nonce}"),
+        );
     }
 }
 
 /// Subscribe to cross-tab safety invalidation events (`BroadcastChannel("lets_embed_safety")`
-/// + `storage` events on `SAFETY_INVALIDATE_STORAGE_KEY`). Cleans up automatically on unmount.
+/// + `storage` events on `SAFETY_INVALIDATE_STORAGE_KEY`), deduplicating dual channel +
+/// storage deliveries per listener instance. Cleans up automatically on unmount.
 pub fn use_safety_invalidation_listener(on_invalidate: impl Fn(String) + Clone + 'static) {
+    let seen: std::rc::Rc<std::cell::RefCell<VecDeque<String>>> =
+        std::rc::Rc::new(std::cell::RefCell::new(VecDeque::new()));
+    let record_unique = move |seen_ref: &std::rc::Rc<std::cell::RefCell<VecDeque<String>>>,
+                              key: &str|
+          -> bool {
+        if key.is_empty() {
+            return true;
+        }
+        let mut q = seen_ref.borrow_mut();
+        if q.iter().any(|existing| existing == key) {
+            return false;
+        }
+        if q.len() >= MAX_SEEN_EVENT_NONCES {
+            q.pop_front();
+        }
+        q.push_back(key.to_string());
+        true
+    };
+
     if let Ok(ch) =
         web_sys::BroadcastChannel::new(lets_embed_ui::browser::SAFETY_CHANNEL_NAME)
     {
         let on_bc = on_invalidate.clone();
+        let seen_bc = std::rc::Rc::clone(&seen);
         let cb = Closure::<dyn Fn(web_sys::MessageEvent)>::new(move |ev: web_sys::MessageEvent| {
             let data = ev.data();
             if !data.is_object() {
@@ -889,6 +964,17 @@ pub fn use_safety_invalidation_listener(on_invalidate: impl Fn(String) + Clone +
                     .and_then(|v| v.as_string())
                     .filter(|s| !s.is_empty())
                     .unwrap_or(kind);
+                let ts = js_sys::Reflect::get(&data, &JsValue::from_str("ts"))
+                    .ok()
+                    .and_then(|v| v.as_f64());
+                let nonce = js_sys::Reflect::get(&data, &JsValue::from_str("nonce"))
+                    .ok()
+                    .and_then(|v| v.as_string());
+                let dedupe_key =
+                    safety_invalidation_channel_dedupe_key(&reason, ts, nonce.as_deref());
+                if !record_unique(&seen_bc, &dedupe_key) {
+                    return;
+                }
                 on_bc(reason);
             }
         });
@@ -902,11 +988,15 @@ pub fn use_safety_invalidation_listener(on_invalidate: impl Fn(String) + Clone +
 
     if let Some(win) = web_sys::window() {
         let on_st = on_invalidate;
+        let seen_st = seen;
         let cb = Closure::<dyn Fn(web_sys::StorageEvent)>::new(move |ev: web_sys::StorageEvent| {
             if ev.key().as_deref() == Some(SAFETY_INVALIDATE_STORAGE_KEY)
                 && let Some(raw) = ev.new_value()
             {
-                let reason = raw.split(':').next().unwrap_or("invalidate").to_string();
+                let (reason, dedupe_key) = parse_safety_invalidation_storage_value(&raw);
+                if !record_unique(&seen_st, &dedupe_key) {
+                    return;
+                }
                 on_st(reason);
             }
         });
@@ -1330,5 +1420,25 @@ mod tests {
         let nonce = next_event_nonce();
         assert!(record_and_check_new_nonce(&nonce));
         assert!(!record_and_check_new_nonce(&nonce));
+
+        // Channel and storage deliveries of the same safety invalidation share an exact dedupe key.
+        let raw_with_nonce = format!("account_change:1764000000000:{nonce}");
+        let (reason, storage_key) = parse_safety_invalidation_storage_value(&raw_with_nonce);
+        let chan_key = safety_invalidation_channel_dedupe_key(
+            "account_change",
+            Some(1_764_000_000_000.0),
+            Some(&nonce),
+        );
+        assert_eq!(reason, "account_change");
+        assert_eq!(storage_key, chan_key);
+        assert_eq!(storage_key, format!("inv:{nonce}"));
+
+        // Legacy `{reason}:{ts}` payloads without nonce still deduplicate across transports.
+        let (legacy_reason, legacy_st_key) =
+            parse_safety_invalidation_storage_value("logout:1764000000123");
+        let legacy_ch_key =
+            safety_invalidation_channel_dedupe_key("logout", Some(1_764_000_000_123.0), None);
+        assert_eq!(legacy_reason, "logout");
+        assert_eq!(legacy_st_key, legacy_ch_key);
     }
 }
