@@ -164,6 +164,8 @@ pub(crate) fn broadcast_safety_invalidation(reason: &str) {
         use wasm_bindgen::JsValue;
 
         let ts = js_sys::Date::now();
+        let nonce = components::hide_button::next_event_nonce();
+        let sender = components::hide_button::local_tab_sender_id();
         if let Ok(ch) = web_sys::BroadcastChannel::new(lets_embed_ui::browser::SAFETY_CHANNEL_NAME)
         {
             let payload = js_sys::Object::new();
@@ -182,11 +184,24 @@ pub(crate) fn broadcast_safety_invalidation(reason: &str) {
                 &JsValue::from_str("ts"),
                 &JsValue::from_f64(ts),
             );
+            let _ = js_sys::Reflect::set(
+                &payload,
+                &JsValue::from_str("nonce"),
+                &JsValue::from_str(&nonce),
+            );
+            let _ = js_sys::Reflect::set(
+                &payload,
+                &JsValue::from_str("sender"),
+                &JsValue::from_str(&sender),
+            );
             let _ = ch.post_message(&payload);
             ch.close();
         }
         if let Some(storage) = web_sys::window().and_then(|w| w.local_storage().ok().flatten()) {
-            let _ = storage.set_item("lets-embed:safety-invalidate", &format!("{reason}:{ts:.0}"));
+            let _ = storage.set_item(
+                "lets-embed:safety-invalidate",
+                &format!("{reason}:{ts:.0}:{nonce}"),
+            );
         }
     }
     #[cfg(not(feature = "hydrate"))]

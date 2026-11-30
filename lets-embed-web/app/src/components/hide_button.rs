@@ -157,7 +157,7 @@ fn random_hex_token() -> String {
 }
 
 #[cfg(any(test, feature = "hydrate"))]
-fn local_tab_sender_id() -> String {
+pub(crate) fn local_tab_sender_id() -> String {
     thread_local! {
         static SENDER_ID: std::cell::OnceCell<String> = const { std::cell::OnceCell::new() };
     }
@@ -165,7 +165,7 @@ fn local_tab_sender_id() -> String {
 }
 
 #[cfg(any(test, feature = "hydrate"))]
-fn next_event_nonce() -> String {
+pub(crate) fn next_event_nonce() -> String {
     thread_local! {
         static NONCE_SEQ: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
     }
@@ -175,6 +175,42 @@ fn next_event_nonce() -> String {
         next
     });
     format!("{}:{seq}:{}", local_tab_sender_id(), random_hex_token())
+}
+
+#[cfg(any(test, feature = "hydrate"))]
+fn parse_safety_invalidation_storage_value(raw: &str) -> (String, String) {
+    let mut parts = raw.splitn(3, ':');
+    let reason = parts
+        .next()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("")
+        .to_string();
+    let ts_part = parts.next().map(str::trim).filter(|s| !s.is_empty());
+    let nonce_part = parts.next().map(str::trim).filter(|s| !s.is_empty());
+    let dedupe_key = if let Some(n) = nonce_part {
+        format!("inv:{n}")
+    } else if let Some(t) = ts_part {
+        format!("inv:{reason}:{t}")
+    } else {
+        String::new()
+    };
+    (reason, dedupe_key)
+}
+
+#[cfg(any(test, feature = "hydrate"))]
+fn safety_invalidation_channel_dedupe_key(
+    reason: &str,
+    ts: Option<f64>,
+    nonce: Option<&str>,
+) -> String {
+    if let Some(n) = nonce.map(str::trim).filter(|s| !s.is_empty()) {
+        return format!("inv:{n}");
+    }
+    if let Some(t) = ts.filter(|v| v.is_finite()) {
+        return format!("inv:{reason}:{t:.0}");
+    }
+    String::new()
 }
 
 #[cfg(any(test, feature = "hydrate"))]
@@ -196,6 +232,29 @@ fn record_and_check_new_nonce(nonce: &str) -> bool {
         q.push_back(nonce.to_string());
         true
     })
+}
+
+#[cfg(any(test, feature = "hydrate"))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RemoteHiddenAction {
+    ApplyDelta,
+    Refetch,
+    Ignore,
+}
+
+#[cfg(any(test, feature = "hydrate"))]
+fn can_commit_hide_mutation(
+    same_epoch: bool,
+    revalidating: bool,
+    req_uid: Option<&str>,
+    cur_uid: Option<&str>,
+    req_gen: u64,
+    cur_gen: u64,
+) -> bool {
+    same_epoch
+        && !revalidating
+        && req_gen == cur_gen
+        && matches!((req_uid, cur_uid), (Some(a), Some(b)) if !a.is_empty() && a == b)
 }
 
 #[cfg(feature = "hydrate")]
@@ -379,12 +438,53 @@ pub struct HideStore {
     pending: RwSignal<HashSet<(&'static str, i64)>>,
     failed: RwSignal<HashSet<(&'static str, i64)>>,
     signed_out: RwSignal<bool>,
+    /// True while a cross-tab `account_change` is revalidating `/user/api/me`.
+    /// Blocks new hide/unhide mutations, Undo triggers, and cross-tab attribution until
+    /// `/me` confirms the active principal.
+    revalidating_account: RwSignal<bool>,
     /// Reactive epoch bumped on principal switch / sign-in / sign-out so mounted
     /// effects re-fetch cleanly for the active account.
     epoch_sig: RwSignal<u64>,
+    /// Reactive counter bumped on every cross-tab `account_change` so `AccountWidget`
+    /// can fetch full `/user/api/me` and update `HideStore`, `LikeStore`, and the header
+    /// card together (never leaving `AccountWidget` or `LikeStore` stale).
+    account_change_epoch: RwSignal<u64>,
+    /// Reactive counter bumped when `handle_unauthorized` fires (e.g. a hidden-status 401
+    /// arriving before initial `/me` completes) so `AccountWidget` transitions cleanly to
+    /// `SignedOut` instead of staying stuck on loading after its stale `/me` is discarded.
+    unauthorized_epoch: RwSignal<u64>,
     principal: StoredValue<Option<Option<String>>>,
     undo_toasts: StoredValue<Vec<(ToastStore, u64)>>,
-    revalidate_seq: StoredValue<u64>,
+    /// Monotonic generation token ordering ALL `/user/api/me` fetches (startup, focus, and
+    /// `account_change` revalidations) so stale `/me` responses can never reinstall an older account.
+    principal_gen: StoredValue<u64>,
+    /// Generation bumped ONLY on `account_change`, 401, or actual principal switch — NOT on
+    /// ordinary focus-triggered same-account `/me` refreshes — so routine refreshes do not
+    /// suppress cross-tab broadcasts for overlapping confirmed writes.
+    account_switch_gen: StoredValue<u64>,
+    /// Set when an incoming remote `hidden_change` event was suppressed while
+    /// `revalidating_account == true`, triggering a full loaded-keys refresh once `/me` settles.
+    #[cfg_attr(not(feature = "hydrate"), allow(dead_code))]
+    suppressed_remote_sync: StoredValue<bool>,
+    /// Per-key monotonic mutation counter incremented on every `set_hidden` and remote delta
+    /// so delayed status reads or stale local completions never overwrite a newer toggle.
+    #[cfg_attr(not(feature = "hydrate"), allow(dead_code))]
+    key_versions: StoredValue<HashMap<(&'static str, i64), u64>>,
+    /// Monotonic counter and per-key latest read sequence so overlapping status batches
+    /// (e.g. back-to-back storage pings) never overwrite each other out of order.
+    #[cfg_attr(not(feature = "hydrate"), allow(dead_code))]
+    read_seq: StoredValue<u64>,
+    #[cfg_attr(not(feature = "hydrate"), allow(dead_code))]
+    key_read_seqs: StoredValue<HashMap<(&'static str, i64), u64>>,
+    /// Keys whose in-flight mutations settled while the active principal was unresolved or
+    /// revalidating; removed ONLY once an authoritative `/user/api/hidden/status` read succeeds.
+    #[cfg_attr(not(feature = "hydrate"), allow(dead_code))]
+    needs_reconcile: StoredValue<HashSet<(&'static str, i64)>>,
+    /// Read-only status keys whose batch lookup was deferred/discarded while
+    /// `revalidating_account == true`; refetched once `/me` confirms the same user without
+    /// emitting spurious cross-tab mutation broadcasts.
+    #[cfg_attr(not(feature = "hydrate"), allow(dead_code))]
+    needs_status_reload: StoredValue<HashSet<(&'static str, i64)>>,
     #[cfg_attr(not(feature = "hydrate"), allow(dead_code))]
     queued: StoredValue<Vec<(&'static str, i64)>>,
     #[cfg_attr(not(feature = "hydrate"), allow(dead_code))]
@@ -407,10 +507,20 @@ impl HideStore {
             pending: RwSignal::new(HashSet::new()),
             failed: RwSignal::new(HashSet::new()),
             signed_out: RwSignal::new(false),
+            revalidating_account: RwSignal::new(false),
             epoch_sig: RwSignal::new(0),
+            account_change_epoch: RwSignal::new(0),
+            unauthorized_epoch: RwSignal::new(0),
             principal: StoredValue::new(None),
             undo_toasts: StoredValue::new(Vec::new()),
-            revalidate_seq: StoredValue::new(0),
+            principal_gen: StoredValue::new(0),
+            account_switch_gen: StoredValue::new(0),
+            suppressed_remote_sync: StoredValue::new(false),
+            key_versions: StoredValue::new(HashMap::new()),
+            read_seq: StoredValue::new(0),
+            key_read_seqs: StoredValue::new(HashMap::new()),
+            needs_reconcile: StoredValue::new(HashSet::new()),
+            needs_status_reload: StoredValue::new(HashSet::new()),
             queued: StoredValue::new(Vec::new()),
             in_flight: StoredValue::new(HashSet::new()),
             flush_scheduled: StoredValue::new(false),
@@ -419,6 +529,116 @@ impl HideStore {
 
     pub fn epoch(&self) -> u64 {
         self.epoch_sig.get()
+    }
+
+    pub fn account_change_epoch(&self) -> u64 {
+        self.account_change_epoch.get()
+    }
+
+    pub fn unauthorized_epoch(&self) -> u64 {
+        self.unauthorized_epoch.get()
+    }
+
+    pub fn is_revalidating_account(&self) -> bool {
+        self.revalidating_account.get()
+    }
+
+    pub fn is_revalidating_account_untracked(&self) -> bool {
+        self.revalidating_account
+            .try_get_untracked()
+            .unwrap_or(false)
+    }
+
+    #[cfg_attr(not(feature = "hydrate"), allow(dead_code))]
+    fn alloc_read_seq(&self, keys: &[(&'static str, i64)]) -> u64 {
+        let seq = self
+            .read_seq
+            .try_update_value(|s| {
+                *s = s.wrapping_add(1);
+                if *s == 0 {
+                    *s = 1;
+                }
+                *s
+            })
+            .unwrap_or(1);
+        let _ = self.key_read_seqs.try_update_value(|m| {
+            for &k in keys {
+                m.insert(k, seq);
+            }
+        });
+        seq
+    }
+
+    #[cfg_attr(not(feature = "hydrate"), allow(dead_code))]
+    fn is_latest_read_seq(&self, key: (&'static str, i64), seq: u64) -> bool {
+        self.key_read_seqs
+            .try_with_value(|m| m.get(&key).copied() == Some(seq))
+            .unwrap_or(false)
+    }
+
+    fn current_account_switch_gen(&self) -> u64 {
+        self.account_switch_gen.try_get_value().unwrap_or(0)
+    }
+
+    fn bump_account_switch_gen(&self) -> u64 {
+        self.account_switch_gen
+            .try_update_value(|g| {
+                *g = g.wrapping_add(1);
+                if *g == 0 {
+                    *g = 1;
+                }
+                *g
+            })
+            .unwrap_or(0)
+    }
+
+    #[cfg_attr(not(feature = "hydrate"), allow(dead_code))]
+    fn key_version(&self, key: (&'static str, i64)) -> u64 {
+        self.key_versions
+            .try_with_value(|m| m.get(&key).copied().unwrap_or(0))
+            .unwrap_or(0)
+    }
+
+    fn bump_key_version(&self, key: (&'static str, i64)) -> u64 {
+        self.key_versions
+            .try_update_value(|m| {
+                let next = m.get(&key).copied().unwrap_or(0).wrapping_add(1);
+                m.insert(key, next);
+                next
+            })
+            .unwrap_or(0)
+    }
+
+    /// Reserve the latest monotonic `/me` fetch generation before dispatching `GET /user/api/me`.
+    /// Callers MUST publish results through [`Self::finish_principal_fetch`] so stale `/me`
+    /// responses from an earlier account can never overwrite a newer session or cancel a newer
+    /// revalidation.
+    pub fn begin_principal_fetch(&self) -> u64 {
+        self.principal_gen
+            .try_update_value(|g| {
+                *g = g.wrapping_add(1);
+                if *g == 0 {
+                    *g = 1;
+                }
+                *g
+            })
+            .unwrap_or(0)
+    }
+
+    /// Returns `true` when `fetch_gen` is still the latest active `/me` fetch generation.
+    pub fn is_current_principal_gen(&self, fetch_gen: u64) -> bool {
+        fetch_gen != 0 && self.principal_gen.try_get_value() == Some(fetch_gen)
+    }
+
+    /// Publish the result of a `/me` fetch started with [`Self::begin_principal_fetch`].
+    /// Returns `false` and ignores the update if a newer `/me` fetch, `account_change`,
+    /// logout, or 401 superseded `fetch_gen` while this request was in flight.
+    pub fn finish_principal_fetch(&self, fetch_gen: u64, next: Option<String>) -> bool {
+        if !self.is_current_principal_gen(fetch_gen) {
+            return false;
+        }
+        self.apply_principal_update(next, false);
+        true
     }
 
     fn current_uid(&self) -> Option<String> {
@@ -450,24 +670,46 @@ impl HideStore {
         }
     }
 
-    /// Immediately invalidate active Undo toasts and bump `revalidate_seq` as soon as an
-    /// `account_change` signal arrives (before the async `/me` refresh completes).
+    /// Mark an `account_change` revalidation in progress (regardless of whether `principal`
+    /// was already resolved or still `None`): immediately dismisses Undo toasts, sets
+    /// `revalidating_account = true`, advances `account_switch_gen`, `account_change_epoch`,
+    /// and `principal_gen`. If the initial `/me` had not yet resolved (`principal == None`),
+    /// also clears unconfirmed startup `items`/`cached_hidden` and bumps `epoch_sig` so a
+    /// delayed startup status read from Account A can never populate Account B's cache.
     #[cfg_attr(not(feature = "hydrate"), allow(dead_code))]
     fn begin_account_change_revalidation(&self) -> u64 {
         self.dismiss_undo_toasts();
-        self.revalidate_seq
-            .try_update_value(|s| {
-                *s = s.wrapping_add(1);
-                *s
-            })
-            .unwrap_or(0)
+        let _ = self.revalidating_account.try_set(true);
+        let _ = self.bump_account_switch_gen();
+        let principal_unresolved = self
+            .principal
+            .try_with_value(|p| p.is_none())
+            .unwrap_or(false);
+        if principal_unresolved {
+            let next_epoch = self.epoch_sig.get_untracked().wrapping_add(1);
+            let _ = self.items.try_update(HashMap::clear);
+            let _ = self.cached_hidden.try_update(HashSet::clear);
+            let _ = self.pending.try_update(HashSet::clear);
+            let _ = self.failed.try_update(HashSet::clear);
+            let _ = self.key_read_seqs.try_update_value(HashMap::clear);
+            let _ = self.needs_status_reload.try_update_value(HashSet::clear);
+            let _ = self.queued.try_update_value(Vec::clear);
+            let _ = self.in_flight.try_update_value(HashSet::clear);
+            let _ = self.flush_scheduled.try_set_value(false);
+            let _ = self.epoch_sig.try_set(next_epoch);
+        }
+        let _ = self.account_change_epoch.try_update(|e| *e = e.wrapping_add(1));
+        self.begin_principal_fetch()
     }
 
     /// Clear principal, cached hidden items, pending state, and Undo toasts on HTTP 401
     /// so stale principal state cannot suppress a subsequent sign-in transition.
     pub fn handle_unauthorized(&self) {
         let prev_uid = self.current_uid();
-        let _ = self.revalidate_seq.try_update_value(|s| *s = s.wrapping_add(1));
+        let _ = self.begin_principal_fetch();
+        let _ = self.bump_account_switch_gen();
+        let _ = self.revalidating_account.try_set(false);
+        let _ = self.suppressed_remote_sync.try_set_value(false);
         self.dismiss_undo_toasts();
         self.principal.set_value(Some(None));
         let next_epoch = self.epoch_sig.get_untracked().wrapping_add(1);
@@ -475,6 +717,9 @@ impl HideStore {
         let _ = self.cached_hidden.try_update(HashSet::clear);
         let _ = self.pending.try_update(HashSet::clear);
         let _ = self.failed.try_update(HashSet::clear);
+        let _ = self.key_read_seqs.try_update_value(HashMap::clear);
+        let _ = self.needs_reconcile.try_update_value(HashSet::clear);
+        let _ = self.needs_status_reload.try_update_value(HashSet::clear);
         let _ = self.queued.try_update_value(Vec::clear);
         let _ = self.in_flight.try_update_value(HashSet::clear);
         let _ = self.flush_scheduled.try_set_value(false);
@@ -483,6 +728,9 @@ impl HideStore {
         clear_session_cache(prev_uid.as_deref());
         let _ = prev_uid;
         let _ = self.epoch_sig.try_set(next_epoch);
+        let _ = self
+            .unauthorized_epoch
+            .try_update(|e| *e = e.wrapping_add(1));
     }
 
     /// Install cross-tab `BroadcastChannel("lets_embed_safety")` + `storage` listeners
@@ -538,8 +786,15 @@ impl HideStore {
                                 .ok()
                                 .and_then(|v| v.as_string())
                                 .filter(|s| !s.trim().is_empty());
-                            if !store.matches_remote_principal(ev_uid.as_deref()) {
-                                return;
+                            match store.classify_remote_hidden_event(ev_uid.as_deref()) {
+                                RemoteHiddenAction::Ignore => return,
+                                RemoteHiddenAction::Refetch => {
+                                    // Unscoped (`user_id: None`) delta: never mutate local cache
+                                    // directly; fetch authoritative status for loaded keys instead.
+                                    store.refresh_loaded_keys();
+                                    return;
+                                }
+                                RemoteHiddenAction::ApplyDelta => {}
                             }
 
                             let mut parsed = Vec::new();
@@ -590,21 +845,43 @@ impl HideStore {
                             if !parsed.is_empty() {
                                 store.apply_remote_changes(&parsed);
                             }
-                        } else if msg_type == "invalidate" {
-                            let reason =
+                        } else if matches!(
+                            msg_type.as_str(),
+                            "invalidate" | "logout" | "account_change"
+                        ) {
+                            let sender = js_sys::Reflect::get(&data, &JsValue::from_str("sender"))
+                                .ok()
+                                .and_then(|v| v.as_string());
+                            if sender.as_deref() == Some(my_sender_bc.as_str()) {
+                                return;
+                            }
+                            let reason = if msg_type == "invalidate" {
                                 js_sys::Reflect::get(&data, &JsValue::from_str("reason"))
                                     .ok()
                                     .and_then(|v| v.as_string())
-                                    .unwrap_or_default();
+                                    .unwrap_or_default()
+                            } else {
+                                msg_type
+                            };
+                            let ts = js_sys::Reflect::get(&data, &JsValue::from_str("ts"))
+                                .ok()
+                                .and_then(|v| v.as_f64());
+                            let nonce = js_sys::Reflect::get(&data, &JsValue::from_str("nonce"))
+                                .ok()
+                                .and_then(|v| v.as_string());
+                            let dedupe_key = safety_invalidation_channel_dedupe_key(
+                                &reason,
+                                ts,
+                                nonce.as_deref(),
+                            );
+                            if !dedupe_key.is_empty() && !record_and_check_new_nonce(&dedupe_key) {
+                                return;
+                            }
                             if reason == "logout" {
                                 store.sync_principal(None);
                             } else if reason == "account_change" {
                                 store.revalidate_principal_from_me();
                             }
-                        } else if msg_type == "logout" {
-                            store.sync_principal(None);
-                        } else if msg_type == "account_change" {
-                            store.revalidate_principal_from_me();
                         }
                     });
                 ch.set_onmessage(Some(cb.as_ref().unchecked_ref()));
@@ -637,7 +914,10 @@ impl HideStore {
                                 .get("user_id")
                                 .and_then(|v| v.as_str())
                                 .filter(|s| !s.trim().is_empty());
-                            if !store.matches_remote_principal(ev_uid) {
+                            if matches!(
+                                store.classify_remote_hidden_event(ev_uid),
+                                RemoteHiddenAction::Ignore
+                            ) {
                                 return;
                             }
                             // Storage ping carries no raw hidden IDs: refresh loaded keys via API.
@@ -645,7 +925,10 @@ impl HideStore {
                         } else if key.as_deref() == Some(SAFETY_INVALIDATE_STORAGE_KEY)
                             && let Some(raw) = ev.new_value()
                         {
-                            let reason = raw.split(':').next().unwrap_or("");
+                            let (reason, dedupe_key) = parse_safety_invalidation_storage_value(&raw);
+                            if !dedupe_key.is_empty() && !record_and_check_new_nonce(&dedupe_key) {
+                                return;
+                            }
                             if reason == "logout" {
                                 store.sync_principal(None);
                             } else if reason == "account_change" {
@@ -667,41 +950,71 @@ impl HideStore {
         }
     }
 
-    #[cfg(feature = "hydrate")]
-    fn matches_remote_principal(&self, ev_uid: Option<&str>) -> bool {
+    #[cfg(any(test, feature = "hydrate"))]
+    fn classify_remote_hidden_event(&self, ev_uid: Option<&str>) -> RemoteHiddenAction {
         if self.signed_out.try_get_untracked().unwrap_or(true) {
-            return false;
+            return RemoteHiddenAction::Ignore;
+        }
+        if self.revalidating_account.try_get_untracked().unwrap_or(false) {
+            // Remember that a remote hidden update arrived while revalidating so we refresh
+            // loaded keys once `/me` confirms the same user (never losing cross-tab updates).
+            let _ = self.suppressed_remote_sync.try_set_value(true);
+            return RemoteHiddenAction::Ignore;
         }
         let Some(cur_uid) = self.current_uid() else {
-            return false;
+            return RemoteHiddenAction::Ignore;
         };
-        match ev_uid {
-            Some(uid) => uid == cur_uid,
-            None => true,
+        match ev_uid.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(uid) if uid == cur_uid => RemoteHiddenAction::ApplyDelta,
+            Some(_) => RemoteHiddenAction::Ignore,
+            None => RemoteHiddenAction::Refetch,
         }
     }
 
     #[cfg(feature = "hydrate")]
     fn revalidate_principal_from_me(&self) {
-        let seq = self.begin_account_change_revalidation();
-        if seq == 0 {
+        let fetch_gen = self.begin_account_change_revalidation();
+        if fetch_gen == 0 {
             return;
         }
+        self.spawn_principal_revalidation_attempt(fetch_gen, 0);
+    }
+
+    #[cfg(feature = "hydrate")]
+    fn spawn_principal_revalidation_attempt(&self, fetch_gen: u64, attempt: u8) {
         let store = *self;
         spawn_local(async move {
             match call_me_principal().await {
                 Ok(MePrincipal::SignedIn(uid)) => {
-                    if store.revalidate_seq.try_get_value() == Some(seq) {
-                        store.sync_principal(Some(uid));
-                    }
+                    let _ = store.finish_principal_fetch(fetch_gen, Some(uid));
                 }
                 Ok(MePrincipal::SignedOut) => {
-                    if store.revalidate_seq.try_get_value() == Some(seq) {
-                        store.sync_principal(None);
-                    }
+                    let _ = store.finish_principal_fetch(fetch_gen, None);
                 }
                 Err(e) => {
-                    leptos::logging::warn!("hidden store /me refresh failed: {e}");
+                    leptos::logging::warn!(
+                        "hidden store /me refresh failed (attempt {}): {e}",
+                        attempt + 1
+                    );
+                    // NEVER clear `revalidating_account` on a failed `/me` — doing so would
+                    // reopen writes/broadcasts under the stale previous UID. Retry with capped
+                    // exponential backoff while this generation remains current.
+                    if store.is_current_principal_gen(fetch_gen) {
+                        let delay_ms = 1_000u64 << attempt.min(3);
+                        set_timeout(
+                            move || {
+                                if store.is_current_principal_gen(fetch_gen)
+                                    && store.revalidating_account.try_get_untracked().unwrap_or(false)
+                                {
+                                    store.spawn_principal_revalidation_attempt(
+                                        fetch_gen,
+                                        attempt.saturating_add(1),
+                                    );
+                                }
+                            },
+                            std::time::Duration::from_millis(delay_ms),
+                        );
+                    }
                 }
             }
         });
@@ -709,7 +1022,9 @@ impl HideStore {
 
     #[cfg(feature = "hydrate")]
     fn refresh_loaded_keys(&self) {
-        if self.signed_out.try_get_untracked().unwrap_or(true) {
+        if self.signed_out.try_get_untracked().unwrap_or(true)
+            || self.revalidating_account.try_get_untracked().unwrap_or(false)
+        {
             return;
         }
         let keys: Vec<(&'static str, i64)> = self
@@ -729,8 +1044,19 @@ impl HideStore {
     /// principal from `GET /user/api/me`). Resets cached hidden state and increments `epoch_sig`
     /// whenever the account switches principals, signs in after 401, or signs out.
     pub fn sync_principal(&self, next: Option<String>) {
-        // Invalidate any in-flight `/me` revalidation so stale responses cannot revert this update.
-        let _ = self.revalidate_seq.try_update_value(|s| *s = s.wrapping_add(1));
+        self.apply_principal_update(next, true);
+    }
+
+    fn apply_principal_update(&self, next: Option<String>, advance_gen: bool) {
+        if advance_gen {
+            // Invalidate any in-flight `/me` fetch so stale responses cannot revert this update.
+            let _ = self.begin_principal_fetch();
+        }
+        let _ = self.revalidating_account.try_set(false);
+        let had_suppressed_remote = self
+            .suppressed_remote_sync
+            .try_update_value(|flag| std::mem::replace(flag, false))
+            .unwrap_or(false);
 
         let prev_opt: Option<Option<String>> = self.principal.with_value(Clone::clone);
         let prev_uid = prev_opt.as_ref().and_then(|p| p.clone());
@@ -740,12 +1066,16 @@ impl HideStore {
         self.principal.set_value(Some(next.clone()));
 
         if changed || first_signed_in_after_401 {
+            let _ = self.bump_account_switch_gen();
             self.dismiss_undo_toasts();
             let next_epoch = self.epoch_sig.get_untracked().wrapping_add(1);
             let _ = self.items.try_update(HashMap::clear);
             let _ = self.cached_hidden.try_update(HashSet::clear);
             let _ = self.pending.try_update(HashSet::clear);
             let _ = self.failed.try_update(HashSet::clear);
+            let _ = self.key_read_seqs.try_update_value(HashMap::clear);
+            let _ = self.needs_reconcile.try_update_value(HashSet::clear);
+            let _ = self.needs_status_reload.try_update_value(HashSet::clear);
             let _ = self.queued.try_update_value(Vec::clear);
             let _ = self.in_flight.try_update_value(HashSet::clear);
             let _ = self.flush_scheduled.try_set_value(false);
@@ -766,10 +1096,14 @@ impl HideStore {
             let _ = prev_uid;
             let _ = self.epoch_sig.try_set(next_epoch);
         } else if next.is_none() {
+            let _ = self.bump_account_switch_gen();
             self.dismiss_undo_toasts();
             let _ = self.signed_out.try_set(true);
             let _ = self.cached_hidden.try_update(HashSet::clear);
             let _ = self.pending.try_update(HashSet::clear);
+            let _ = self.key_read_seqs.try_update_value(HashMap::clear);
+            let _ = self.needs_reconcile.try_update_value(HashSet::clear);
+            let _ = self.needs_status_reload.try_update_value(HashSet::clear);
             let _ = self.flush_scheduled.try_set_value(false);
             #[cfg(feature = "hydrate")]
             clear_session_cache(prev_uid.as_deref());
@@ -784,8 +1118,43 @@ impl HideStore {
                 // Principal confirmed by `/me`: now safe to load this user's session cache.
                 let cached = read_session_cache(uid);
                 let _ = self.cached_hidden.try_set(cached);
+                // Keep `needs_reconcile` and `needs_status_reload` populated until `run_batch`
+                // succeeds so transient read failures retain retry eligibility.
+                let mut reconcile_keys: Vec<(&'static str, i64)> = self
+                    .needs_reconcile
+                    .try_with_value(|set| set.iter().copied().collect())
+                    .unwrap_or_default();
+                let deferred_reads: Vec<(&'static str, i64)> = self
+                    .needs_status_reload
+                    .try_with_value(|set| set.iter().copied().collect())
+                    .unwrap_or_default();
+                for k in deferred_reads {
+                    if !reconcile_keys.contains(&k) {
+                        reconcile_keys.push(k);
+                    }
+                }
+                if prev_opt.is_none() {
+                    // Also reconcile any unconfirmed pre-`/me` loaded keys under confirmed `uid`.
+                    let loaded: Vec<(&'static str, i64)> = self
+                        .items
+                        .try_with_untracked(|m| m.keys().copied().collect())
+                        .unwrap_or_default();
+                    for k in loaded {
+                        if !reconcile_keys.contains(&k) {
+                            reconcile_keys.push(k);
+                        }
+                    }
+                }
+                if !reconcile_keys.is_empty()
+                    && let Some(epoch) = self.epoch_sig.try_get_untracked()
+                {
+                    self.run_batch(reconcile_keys, epoch, true);
+                }
+                if had_suppressed_remote {
+                    self.refresh_loaded_keys();
+                }
             }
-            let _ = uid;
+            let _ = (uid, had_suppressed_remote);
         }
     }
 
@@ -793,6 +1162,9 @@ impl HideStore {
     pub fn apply_remote_changes(&self, changes: &[(&'static str, i64, bool)]) {
         if self.signed_out.get_untracked() || changes.is_empty() {
             return;
+        }
+        for &(k, id, _) in changes {
+            let _ = self.bump_key_version((k, id));
         }
         let _ = self.items.try_update(|map| {
             for &(k, id, hidden) in changes {
@@ -923,7 +1295,18 @@ impl HideStore {
 
     #[cfg(feature = "hydrate")]
     fn run_batch(self, keys: Vec<(&'static str, i64)>, epoch: u64, overwrite_non_pending: bool) {
-        if !self.is_current_epoch(epoch) || self.signed_out.get_untracked() {
+        let revalidating_now = self.revalidating_account.try_get_untracked().unwrap_or(false);
+        let signed_out_now = self.signed_out.get_untracked();
+        if !self.is_current_epoch(epoch) || signed_out_now || revalidating_now {
+            if self.is_current_epoch(epoch) && !signed_out_now && revalidating_now {
+                // Defer read-only keys while `revalidating_account == true` so same-account
+                // `/me` settlement reloads them without leaving unqueried cards unblurred.
+                let _ = self.needs_status_reload.try_update_value(|set| {
+                    for &k in &keys {
+                        set.insert(k);
+                    }
+                });
+            }
             let _ = self.in_flight.try_update_value(|s| {
                 for k in &keys {
                     s.remove(k);
@@ -931,11 +1314,46 @@ impl HideStore {
             });
             return;
         }
+        let batch_switch_gen = self.current_account_switch_gen();
         for chunk in keys.chunks(80) {
             let chunk = chunk.to_vec();
+            let batch_read_seq = self.alloc_read_seq(&chunk);
+            let start_versions: Vec<((&'static str, i64), u64)> = chunk
+                .iter()
+                .map(|&k| (k, self.key_version(k)))
+                .collect();
             spawn_local(async move {
                 let outcome = call_batch_status(&chunk).await;
-                if !self.is_current_epoch(epoch) {
+                let revalidating = self.revalidating_account.try_get_untracked().unwrap_or(false);
+                let signed_out = self.signed_out.try_get_untracked().unwrap_or(true);
+                let still_valid = self.is_current_epoch(epoch)
+                    && self.current_account_switch_gen() == batch_switch_gen
+                    && !revalidating
+                    && !signed_out;
+                if !still_valid {
+                    let _ = self.in_flight.try_update_value(|s| {
+                        for k in &chunk {
+                            s.remove(k);
+                        }
+                    });
+                    if self.is_current_epoch(epoch) && !signed_out {
+                        if revalidating {
+                            // A batch discarded because `account_change` started revalidating MUST
+                            // be re-queued for reload if `/me` confirms the same user (epoch stays
+                            // unchanged so mounted cards will not re-invoke `ensure_loaded`).
+                            let _ = self.needs_status_reload.try_update_value(|set| {
+                                for &k in &chunk {
+                                    set.insert(k);
+                                }
+                            });
+                        } else {
+                            // Same-account revalidation already settled (`account_switch_gen`
+                            // changed while `epoch` stayed identical and `revalidating` is now
+                            // false): immediately re-dispatch under the settled switch generation
+                            // so uncached mounted cards are never dropped unblurred.
+                            self.run_batch(chunk, epoch, overwrite_non_pending);
+                        }
+                    }
                     return;
                 }
                 match outcome {
@@ -946,16 +1364,45 @@ impl HideStore {
                             .unwrap_or_default();
                         let mut accepted: Vec<((&'static str, i64), bool)> =
                             Vec::with_capacity(chunk.len());
+                        let mut reconciled_broadcast: Vec<(&'static str, i64, bool)> = Vec::new();
                         let _ = self.items.try_update(|map| {
-                            for &k in &chunk {
+                            for &(k, start_ver) in &start_versions {
+                                if !self.is_latest_read_seq(k, batch_read_seq) {
+                                    continue;
+                                }
                                 let server_val = hidden_set.contains(&k);
-                                let effective = if overwrite_non_pending && !pending_snap.contains(&k) {
+                                let unchanged_ver = self.key_version(k) == start_ver;
+                                let effective = if overwrite_non_pending
+                                    && !pending_snap.contains(&k)
+                                    && unchanged_ver
+                                {
                                     map.insert(k, server_val);
                                     server_val
                                 } else {
                                     *map.entry(k).or_insert(server_val)
                                 };
                                 accepted.push((k, effective));
+                            }
+                        });
+                        // Remove keys from `needs_reconcile` and `needs_status_reload` ONLY now
+                        // that the authoritative latest read succeeded (keeping failed or
+                        // superseded reads queued for retry), and publish a UID-scoped broadcast
+                        // for reconciled local writes.
+                        let _ = self.needs_reconcile.try_update_value(|set| {
+                            for &(k, start_ver) in &start_versions {
+                                if self.key_version(k) == start_ver
+                                    && self.is_latest_read_seq(k, batch_read_seq)
+                                    && set.remove(&k)
+                                {
+                                    reconciled_broadcast.push((k.0, k.1, hidden_set.contains(&k)));
+                                }
+                            }
+                        });
+                        let _ = self.needs_status_reload.try_update_value(|set| {
+                            for &(k, _) in &start_versions {
+                                if self.is_latest_read_seq(k, batch_read_seq) {
+                                    set.remove(&k);
+                                }
                             }
                         });
                         // Derive `cached_hidden` strictly from accepted `items` so a slower
@@ -970,6 +1417,11 @@ impl HideStore {
                             }
                         });
                         self.persist_cache_if_signed_in();
+                        if !reconciled_broadcast.is_empty()
+                            && let Some(uid) = self.current_uid()
+                        {
+                            broadcast_hidden_change(Some(&uid), &reconciled_broadcast);
+                        }
                     }
                     Ok(BatchOutcome::Unauthorized) => {
                         self.handle_unauthorized();
@@ -1002,6 +1454,13 @@ impl HideStore {
         next_hidden: bool,
         toast: Option<ToastStore>,
     ) {
+        // Defer/ignore new mutations while a cross-tab `account_change` is confirming `/me`
+        // so toggles cannot race an account switch or be attributed to the previous user.
+        if self.revalidating_account.try_get_untracked().unwrap_or(false)
+            || self.signed_out.try_get_untracked().unwrap_or(false)
+        {
+            return;
+        }
         let key = (kind, target_id);
         if self.pending.with_untracked(|s| s.contains(&key)) {
             return;
@@ -1012,6 +1471,8 @@ impl HideStore {
         let method = if next_hidden { "POST" } else { "DELETE" };
         let req_epoch = self.epoch_sig.get_untracked();
         let req_uid = self.current_uid();
+        let req_switch_gen = self.current_account_switch_gen();
+        let dispatch_ver = self.bump_key_version(key);
 
         let _ = self.pending.try_update(|s| {
             s.insert(key);
@@ -1019,26 +1480,47 @@ impl HideStore {
         let _ = self.items.try_update(|m| {
             m.insert(key, next_hidden);
         });
-        let _ = self.cached_hidden.try_update(|s| {
-            if next_hidden {
-                s.insert(key);
-            } else {
-                s.remove(&key);
-            }
-        });
+        if req_uid.is_some() {
+            let _ = self.cached_hidden.try_update(|s| {
+                if next_hidden {
+                    s.insert(key);
+                } else {
+                    s.remove(&key);
+                }
+            });
+        }
         #[cfg(feature = "hydrate")]
         {
-            self.persist_cache_if_signed_in();
+            if req_uid.is_some() {
+                self.persist_cache_if_signed_in();
+            }
             let store = *self;
             spawn_local(async move {
                 let outcome = call_hidden_mutate(method, kind, target_id).await;
                 let same_epoch = store.is_current_epoch(req_epoch);
+                // Clear `key` from `pending` BEFORE triggering any authoritative `run_batch`
+                // reconciliation so `run_batch` never treats this completed key as still pending.
+                if same_epoch {
+                    let _ = store.pending.try_update(|s| {
+                        s.remove(&key);
+                    });
+                }
+                let revalidating = store.revalidating_account.try_get_untracked().unwrap_or(false);
                 let cur_uid = store.current_uid();
-                let same_or_resolved_uid =
-                    cur_uid == req_uid || (req_uid.is_none() && cur_uid.is_some());
-                if same_epoch && same_or_resolved_uid {
-                    match outcome {
-                        Ok(ApiResult::Hidden(confirmed)) => {
+                let cur_switch_gen = store.current_account_switch_gen();
+                let version_unchanged = store.key_version(key) == dispatch_ver;
+                let confirmed_attribution = can_commit_hide_mutation(
+                    same_epoch,
+                    revalidating,
+                    req_uid.as_deref(),
+                    cur_uid.as_deref(),
+                    req_switch_gen,
+                    cur_switch_gen,
+                );
+                match outcome {
+                    Ok(ApiResult::Hidden(confirmed)) => {
+                        if confirmed_attribution && version_unchanged {
+                            let _ = store.bump_key_version(key);
                             let effective_uid = cur_uid.clone();
                             let _ = store.items.try_update(|m| {
                                 m.insert(key, confirmed);
@@ -1051,16 +1533,17 @@ impl HideStore {
                                 }
                             });
                             store.persist_cache_if_signed_in();
-                            broadcast_hidden_change(
-                                effective_uid.as_deref(),
-                                &[(kind, target_id, confirmed)],
-                            );
+                            if let Some(uid) = effective_uid.as_deref() {
+                                broadcast_hidden_change(
+                                    Some(uid),
+                                    &[(kind, target_id, confirmed)],
+                                );
+                            }
                             if let Some(t) = toast {
                                 let title_kind = kind_title_case(kind);
                                 if confirmed {
                                     let undo_uid = effective_uid;
-                                    let undo_reval_seq =
-                                        store.revalidate_seq.try_get_value().unwrap_or(0);
+                                    let undo_switch_gen = req_switch_gen;
                                     let toast_id = t.info_with_action(
                                         format!("{title_kind} hidden"),
                                         Some(
@@ -1070,9 +1553,13 @@ impl HideStore {
                                         "Undo",
                                         Callback::new(move |()| {
                                             if store.is_current_epoch(req_epoch)
+                                                && !store
+                                                    .revalidating_account
+                                                    .try_get_untracked()
+                                                    .unwrap_or(true)
                                                 && store.current_uid() == undo_uid
-                                                && store.revalidate_seq.try_get_value()
-                                                    == Some(undo_reval_seq)
+                                                && store.current_account_switch_gen()
+                                                    == undo_switch_gen
                                                 && !store.signed_out.try_get_untracked().unwrap_or(true)
                                             {
                                                 store.set_hidden(kind, target_id, false, Some(t));
@@ -1087,8 +1574,38 @@ impl HideStore {
                                     );
                                 }
                             }
+                        } else if confirmed_attribution && !version_unchanged {
+                            // A newer remote `hidden_change` arrived while this mutation was in
+                            // flight: do NOT overwrite or rebroadcast a stale value; reconcile
+                            // authoritatively with the server instead.
+                            if !store.signed_out.try_get_untracked().unwrap_or(true)
+                                && let Some(cur_epoch) = store.epoch_sig.try_get_untracked()
+                            {
+                                let _ = store.needs_status_reload.try_update_value(|set| {
+                                    set.insert(key);
+                                });
+                                store.run_batch(vec![key], cur_epoch, true);
+                            }
+                        } else if revalidating || cur_uid.is_none() {
+                            // Principal was unresolved or revalidating: never broadcast an
+                            // unscoped/misattributed delta; reconcile once `/me` confirms UID.
+                            let _ = store.needs_reconcile.try_update_value(|set| {
+                                set.insert(key);
+                            });
+                        } else if !store.signed_out.try_get_untracked().unwrap_or(true)
+                            && let Some(cur_epoch) = store.epoch_sig.try_get_untracked()
+                        {
+                            // Principal already settled (e.g. pre-`/me` click or same-account
+                            // `account_change`): keep `key` in `needs_reconcile` until `run_batch`
+                            // succeeds so it also broadcasts the confirmed state to other tabs.
+                            let _ = store.needs_reconcile.try_update_value(|set| {
+                                set.insert(key);
+                            });
+                            store.run_batch(vec![key], cur_epoch, true);
                         }
-                        Ok(ApiResult::Unauthorized) => {
+                    }
+                    Ok(ApiResult::Unauthorized) => {
+                        if same_epoch && !revalidating && cur_switch_gen == req_switch_gen {
                             store.handle_unauthorized();
                             if let Some(t) = toast {
                                 t.error(
@@ -1096,11 +1613,29 @@ impl HideStore {
                                     Some("Please sign in to hide or unhide items.".to_string()),
                                 );
                             }
+                        } else if revalidating || cur_uid.is_none() {
+                            // 401 from an old rotated session while `account_change` is pending:
+                            // do NOT mark the new session signed out; reconcile the optimistic key.
+                            let _ = store.needs_reconcile.try_update_value(|set| {
+                                set.insert(key);
+                            });
+                        } else if !store.signed_out.try_get_untracked().unwrap_or(true)
+                            && let Some(cur_epoch) = store.epoch_sig.try_get_untracked()
+                        {
+                            // Stale 401 arrived after same-account rotation already settled:
+                            // reconcile `key` against the live session without signing out.
+                            let _ = store.needs_reconcile.try_update_value(|set| {
+                                set.insert(key);
+                            });
+                            store.run_batch(vec![key], cur_epoch, true);
                         }
-                        Err(e) => {
-                            leptos::logging::error!(
-                                "hidden toggle ({method} {kind} {target_id}) failed: {e}"
-                            );
+                    }
+                    Err(e) => {
+                        leptos::logging::error!(
+                            "hidden toggle ({method} {kind} {target_id}) failed: {e}"
+                        );
+                        if confirmed_attribution && version_unchanged {
+                            let _ = store.bump_key_version(key);
                             let _ = store.items.try_update(|m| {
                                 m.insert(key, prev_hidden);
                             });
@@ -1118,21 +1653,50 @@ impl HideStore {
                                     Some(e),
                                 );
                             }
+                        } else if confirmed_attribution && !version_unchanged {
+                            // A newer remote hide/unhide landed while this request failed: do NOT
+                            // revert to `prev_hidden` and clobber it; notify and reconcile from server.
+                            if let Some(t) = toast {
+                                t.error(
+                                    "Could not update hidden state",
+                                    Some(e),
+                                );
+                            }
+                            if !store.signed_out.try_get_untracked().unwrap_or(true)
+                                && let Some(cur_epoch) = store.epoch_sig.try_get_untracked()
+                            {
+                                let _ = store.needs_status_reload.try_update_value(|set| {
+                                    set.insert(key);
+                                });
+                                store.run_batch(vec![key], cur_epoch, true);
+                            }
+                        } else if revalidating || cur_uid.is_none() {
+                            let _ = store.needs_reconcile.try_update_value(|set| {
+                                set.insert(key);
+                            });
+                        } else if !store.signed_out.try_get_untracked().unwrap_or(true)
+                            && let Some(cur_epoch) = store.epoch_sig.try_get_untracked()
+                        {
+                            let _ = store.needs_reconcile.try_update_value(|set| {
+                                set.insert(key);
+                            });
+                            store.run_batch(vec![key], cur_epoch, true);
                         }
                     }
-                }
-                // Always clear `key` from `pending` when this toggle finishes in the same epoch
-                // (even if `/me` resolved `None -> Some(uid)` mid-flight) so buttons never wedge.
-                if same_epoch {
-                    let _ = store.pending.try_update(|s| {
-                        s.remove(&key);
-                    });
                 }
             });
         }
         #[cfg(not(feature = "hydrate"))]
         {
-            let _ = (method, req_epoch, req_uid, prev_hidden, toast);
+            let _ = (
+                method,
+                req_epoch,
+                req_uid,
+                req_switch_gen,
+                dispatch_ver,
+                prev_hidden,
+                toast,
+            );
             let _ = self.pending.try_update(|s| {
                 s.remove(&key);
             });
@@ -1860,6 +2424,108 @@ mod tests {
             assert!(!store.signed_out.get_untracked());
             assert_eq!(store.current_uid().as_deref(), Some("user_a"));
             assert_eq!(store.epoch(), ep_before_relogin.wrapping_add(1));
+
+            // 4. Stale `/me` generation guard + `account_change` pending gate + remote UID scope:
+            //    (a) A slow startup `/me` returning Account A during B's `account_change`
+            //        revalidation MUST be ignored (cannot overwrite B or discard B's fetch).
+            let gen_store = HideStore::new();
+            let startup_gen = gen_store.begin_principal_fetch();
+            let reval_gen = gen_store.begin_account_change_revalidation();
+            assert!(gen_store.is_revalidating_account());
+            assert_ne!(startup_gen, reval_gen);
+            // Startup `/me` (A) arrives late -> rejected, does NOT advance `principal_gen`!
+            assert!(!gen_store.finish_principal_fetch(startup_gen, Some("user_a".into())));
+            assert!(gen_store.is_revalidating_account());
+            assert_eq!(gen_store.current_uid(), None);
+            // Revalidation `/me` (B) arrives -> accepted, clears `revalidating_account`!
+            assert!(gen_store.finish_principal_fetch(reval_gen, Some("user_b".into())));
+            assert!(!gen_store.is_revalidating_account());
+            assert_eq!(gen_store.current_uid().as_deref(), Some("user_b"));
+
+            //    (b) While `revalidating_account == true`, `set_hidden` refuses new toggles
+            //        and remote `hidden_change` events are ignored; once confirmed for `user_b`,
+            //        exact UID deltas apply, wrong UID is ignored, and `None` UID degrades to Refetch.
+            assert_eq!(
+                gen_store.classify_remote_hidden_event(Some("user_b")),
+                RemoteHiddenAction::ApplyDelta
+            );
+            assert_eq!(
+                gen_store.classify_remote_hidden_event(Some("user_a")),
+                RemoteHiddenAction::Ignore
+            );
+            assert_eq!(
+                gen_store.classify_remote_hidden_event(None),
+                RemoteHiddenAction::Refetch
+            );
+
+            let switch_gen_before_focus = gen_store.current_account_switch_gen();
+            let focus_gen = gen_store.begin_principal_fetch();
+            assert!(gen_store.finish_principal_fetch(focus_gen, Some("user_b".into())));
+            // Routine focus `/me` for the same user MUST NOT bump `account_switch_gen`!
+            assert_eq!(gen_store.current_account_switch_gen(), switch_gen_before_focus);
+
+            let reval2 = gen_store.begin_account_change_revalidation();
+            assert!(gen_store.is_revalidating_account());
+            assert!(gen_store.account_change_epoch() >= 2);
+            assert_ne!(gen_store.current_account_switch_gen(), switch_gen_before_focus);
+            assert_eq!(
+                gen_store.classify_remote_hidden_event(Some("user_b")),
+                RemoteHiddenAction::Ignore
+            );
+            assert!(gen_store.suppressed_remote_sync.get_value());
+            gen_store.set_hidden("post", 42, true, None);
+            assert!(!gen_store.is_hidden("post", 42));
+            // Same-account revalidation preserves epoch, clears suppressed flag & finishes cleanly!
+            let ep_before_same = gen_store.epoch();
+            assert!(gen_store.finish_principal_fetch(reval2, Some("user_b".into())));
+            assert_eq!(gen_store.epoch(), ep_before_same);
+            assert!(!gen_store.is_revalidating_account());
+            assert!(!gen_store.suppressed_remote_sync.get_value());
+            // Per-key mutation version increments monotonically on every `set_hidden` AND
+            // every `apply_remote_changes` so delayed status reads never overwrite newer toggles.
+            let v0 = gen_store.key_version(("post", 42));
+            gen_store.set_hidden("post", 42, true, None);
+            assert_eq!(gen_store.key_version(("post", 42)), v0 + 1);
+            gen_store.apply_remote_changes(&[("post", 42, false)]);
+            assert_eq!(gen_store.key_version(("post", 42)), v0 + 2);
+            // Deferred read-only reload keys clear cleanly on principal switch, and per-key
+            // read sequences strictly order overlapping reads (preventing out-of-order overwrites).
+            let r1 = gen_store.alloc_read_seq(&[("post", 42)]);
+            let r2 = gen_store.alloc_read_seq(&[("post", 42)]);
+            assert!(!gen_store.is_latest_read_seq(("post", 42), r1));
+            assert!(gen_store.is_latest_read_seq(("post", 42), r2));
+            gen_store.needs_status_reload.update_value(|s| {
+                s.insert(("image", 88));
+            });
+            gen_store.sync_principal(Some("user_c".into()));
+            assert!(gen_store.needs_status_reload.with_value(HashSet::is_empty));
+            assert!(!gen_store.is_latest_read_seq(("post", 42), r2));
+            let unauth_before = gen_store.unauthorized_epoch();
+            gen_store.handle_unauthorized();
+            assert_eq!(gen_store.unauthorized_epoch(), unauth_before + 1);
+
+            //    (c) `can_commit_hide_mutation` refuses unscoped (`req_uid = None`), revalidating,
+            //        gen-mismatched, or switched-UID attribution so toggles never cache/broadcast
+            //        under the wrong account or `user_id: None`.
+            assert!(!can_commit_hide_mutation(true, false, None, None, 1, 1));
+            assert!(!can_commit_hide_mutation(true, false, None, Some("user_b"), 1, 1));
+            assert!(!can_commit_hide_mutation(true, true, Some("user_a"), Some("user_a"), 1, 1));
+            assert!(!can_commit_hide_mutation(true, false, Some("user_a"), Some("user_a"), 1, 2));
+            assert!(!can_commit_hide_mutation(true, false, Some("user_a"), Some("user_b"), 1, 1));
+            assert!(can_commit_hide_mutation(true, false, Some("user_a"), Some("user_a"), 2, 2));
+
+            //    (d) Channel and storage invalidation dedupe keys match across transports.
+            let n = next_event_nonce();
+            let (r, st_k) = parse_safety_invalidation_storage_value(&format!(
+                "account_change:1764000000000:{n}"
+            ));
+            let ch_k = safety_invalidation_channel_dedupe_key(
+                "account_change",
+                Some(1_764_000_000_000.0),
+                Some(&n),
+            );
+            assert_eq!(r, "account_change");
+            assert_eq!(st_k, ch_k);
         });
     }
 }
