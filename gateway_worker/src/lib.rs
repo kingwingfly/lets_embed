@@ -6573,4 +6573,41 @@ mod tests {
         assert!(outage_resp.headers().get("set-cookie").is_none());
         assert!(backend.upstream_calls.borrow().is_empty());
     }
+
+    #[test]
+    fn private_no_store_preserves_no_transform_only_when_requested() {
+        let plain = private_no_store(
+            (
+                StatusCode::OK,
+                [
+                    ("cache-control", "public, max-age=60"),
+                    ("cdn-cache-control", "public, max-age=60"),
+                ],
+                "ok",
+            )
+                .into_response(),
+        );
+        assert_eq!(
+            plain.headers().get("cache-control").unwrap(),
+            "private, no-store"
+        );
+        assert!(plain.headers().get("cdn-cache-control").is_none());
+
+        let html = private_no_store(
+            (
+                StatusCode::OK,
+                [
+                    ("cache-control", "private, no-store, no-transform"),
+                    ("cdn-cache-control", "max-age=60"),
+                ],
+                "<!doctype html>",
+            )
+                .into_response(),
+        );
+        assert_eq!(
+            html.headers().get("cache-control").unwrap(),
+            "private, no-store, no-transform"
+        );
+        assert!(html.headers().get("cdn-cache-control").is_none());
+    }
 }

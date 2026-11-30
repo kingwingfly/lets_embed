@@ -98,10 +98,19 @@ pub fn points_at_rate(
 /// `latestRoundData()` function selector.
 const LATEST_ROUND_DATA: &str = "0xfeaf968c";
 
-/// Single `eth_call` JSON-RPC POST; returns the `result` hex string. A non-2xx
-/// HTTP response, a JSON-RPC-level `error`, or a missing/non-string `result`
-/// becomes `Err`. Private to this module (mirrors `payments::rpc`).
-async fn eth_call(rpc_url: &str, to: &str, data: &str) -> worker::Result<String> {
+/// Parse a comma-separated list of JSON-RPC endpoints (trimming whitespace and
+/// skipping empty entries) so `RPC_URL` / `SOL_RPC_URL` can specify fallbacks.
+pub(crate) fn parse_rpc_urls(raw: &str) -> Vec<&str> {
+    raw.split(',')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .collect()
+}
+
+/// Single `eth_call` JSON-RPC POST to one endpoint; returns the `result` hex string.
+/// A non-2xx HTTP response, a JSON-RPC-level `error`, or a missing/non-string
+/// `result` becomes `Err`.
+async fn eth_call_single(rpc_url: &str, to: &str, data: &str) -> worker::Result<String> {
     let body = serde_json::json!({
         "jsonrpc": "2.0",
         "id": 1,
@@ -173,15 +182,39 @@ fn decode_latest_round_data(result_hex: &str, now: u64) -> Result<u128, &'static
     Ok(answer)
 }
 
-/// Read a Chainlink aggregator's latest USD price (8 decimals) over `rpc_url`.
+/// Read a Chainlink aggregator's latest USD price (8 decimals) over `rpc_urls`
+/// (comma-separated fallback list).
 ///
 /// Calls `latestRoundData()` via `eth_call { to: feed, data: 0xfeaf968c }`,
 /// decodes the 5 x 32-byte words, takes `answer` (word 1, rejecting <= 0), and
 /// rejects if `updatedAt` (word 3) is older than `CHAINLINK_MAX_STALE_SECS`.
-pub async fn chainlink_price(rpc_url: &str, feed: &str, now: u64) -> worker::Result<u128> {
-    let result = eth_call(rpc_url, feed, LATEST_ROUND_DATA).await?;
-    decode_latest_round_data(&result, now)
-        .map_err(|e| worker::Error::RustError(format!("chainlink {feed}: {e}")))
+/// Falls back to the next configured RPC if an endpoint errors or serves a stale round.
+pub async fn chainlink_price(rpc_urls: &str, feed: &str, now: u64) -> worker::Result<u128> {
+    let urls = parse_rpc_urls(rpc_urls);
+    if urls.is_empty() {
+        return Err(worker::Error::RustError(
+            "chainlink: no RPC_URL configured".into(),
+        ));
+    }
+    let mut last_err = None;
+    for url in urls {
+        match eth_call_single(url, feed, LATEST_ROUND_DATA).await {
+            Ok(result) => match decode_latest_round_data(&result, now) {
+                Ok(answer) => return Ok(answer),
+                Err(e) => {
+                    worker::console_warn!("chainlink {feed} via {url} rejected: {e}");
+                    last_err = Some(worker::Error::RustError(format!("chainlink {feed}: {e}")));
+                }
+            },
+            Err(e) => {
+                worker::console_warn!("chainlink {feed} via {url} failed: {e:?}");
+                last_err = Some(e);
+            }
+        }
+    }
+    Err(last_err.unwrap_or_else(|| {
+        worker::Error::RustError(format!("chainlink {feed}: all RPC endpoints failed"))
+    }))
 }
 
 #[worker::send]
@@ -316,5 +349,24 @@ mod tests {
         assert!(decode_latest_round_data(&"a".repeat(322), NOW).is_err());
         // 0x + 320 non-hex chars
         assert!(decode_latest_round_data(&format!("0x{}", "z".repeat(320)), NOW).is_err());
+    }
+
+    #[test]
+    fn parse_rpc_urls_handles_single_and_comma_fallback_lists() {
+        assert_eq!(
+            parse_rpc_urls("https://ethereum-rpc.publicnode.com"),
+            vec!["https://ethereum-rpc.publicnode.com"]
+        );
+        assert_eq!(
+            parse_rpc_urls(
+                " https://ethereum-rpc.publicnode.com , , https://eth.drpc.org,https://1rpc.io/eth "
+            ),
+            vec![
+                "https://ethereum-rpc.publicnode.com",
+                "https://eth.drpc.org",
+                "https://1rpc.io/eth",
+            ]
+        );
+        assert!(parse_rpc_urls("  ,  ").is_empty());
     }
 }

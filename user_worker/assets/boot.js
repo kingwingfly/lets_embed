@@ -1,3 +1,3 @@
 import init from "/user/assets/pkg/user_worker_web.js";
 
-init("/user/assets/pkg/user_worker_web_bg.wasm");
+init({ module_or_path: "/user/assets/pkg/user_worker_web_bg.wasm" });

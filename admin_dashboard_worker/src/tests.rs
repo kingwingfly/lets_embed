@@ -1184,6 +1184,10 @@ fn admin_guard_and_csrf_enforce_binding_header_origin_sec_fetch_and_custom_heade
     // Static asset path mapping blocks traversal & percent encoding
     assert_eq!(map_admin_asset_path("/admin"), Some("/index.html".into()));
     assert_eq!(
+        crate::security::ADMIN_HTML_CACHE_CONTROL,
+        "private, no-store, no-transform"
+    );
+    assert_eq!(
         map_admin_asset_path("/admin/pkg/admin_web.js"),
         Some("/pkg/admin_web.js".into())
     );

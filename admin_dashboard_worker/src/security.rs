@@ -28,6 +28,9 @@ pub const MAX_ADMIN_BODY_BYTES: usize = 2 * 1024 * 1024;
 pub const ADMIN_CSP: &str = "default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; font-src 'self'; connect-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'";
 
 pub const ADMIN_CACHE_CONTROL: &str = "private, no-store";
+/// HTML SPA shell adds `no-transform` so Cloudflare edge HTML rewriters
+/// never inject inline `<script>` tags that violate `ADMIN_CSP`.
+pub const ADMIN_HTML_CACHE_CONTROL: &str = "private, no-store, no-transform";
 pub const ADMIN_ROBOTS_TAG: &str = "noindex, nofollow";
 
 /// Verified administrator identity explicitly carried into every API handler

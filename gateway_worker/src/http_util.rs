@@ -90,6 +90,15 @@ impl Upstreams {
 
 pub(crate) fn private_no_store(mut response: Response) -> Response {
     let headers = response.headers_mut();
+    // Preserve `no-transform` when an upstream SPA HTML shell explicitly sets it
+    // to prevent Cloudflare HTML rewriters (e.g. Bot Fight Mode JS Detections)
+    // from injecting inline scripts that violate our strict CSP.
+    let preserve_no_transform = headers.get_all(CACHE_CONTROL).iter().any(|val| {
+        val.to_str().is_ok_and(|s| {
+            s.split(',')
+                .any(|d| d.trim().eq_ignore_ascii_case("no-transform"))
+        })
+    });
     // Strip CDN-specific override headers that take precedence over `Cache-Control`
     // at Cloudflare / downstream CDNs so private responses can never be edge-cached.
     headers.remove("cdn-cache-control");
@@ -97,7 +106,12 @@ pub(crate) fn private_no_store(mut response: Response) -> Response {
     headers.remove("surrogate-control");
     headers.remove("expires");
     headers.remove("pragma");
-    headers.insert(CACHE_CONTROL, "private, no-store".parse().unwrap());
+    let value = if preserve_no_transform {
+        "private, no-store, no-transform"
+    } else {
+        "private, no-store"
+    };
+    headers.insert(CACHE_CONTROL, value.parse().unwrap());
     response
 }
 

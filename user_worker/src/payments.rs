@@ -27,12 +27,12 @@ pub use checkout::prepare;
 // JSON-RPC over worker::Fetch (no alloy/ethers)
 // ---------------------------------------------------------------------------
 
-/// Single JSON-RPC call; returns the `result` field. A non-2xx HTTP response
-/// or a JSON-RPC-level `error` is turned into `Err`.
-async fn rpc(
+/// Single JSON-RPC call against one endpoint; returns the `result` field.
+/// A non-2xx HTTP response or a JSON-RPC-level `error` is turned into `Err`.
+async fn rpc_single(
     url: &str,
     method: &str,
-    params: serde_json::Value,
+    params: &serde_json::Value,
 ) -> worker::Result<serde_json::Value> {
     let body = serde_json::json!({
         "jsonrpc": "2.0",
@@ -57,6 +57,34 @@ async fn rpc(
         return Err(worker::Error::RustError(format!("rpc {method} error: {e}")));
     }
     Ok(v.get("result").cloned().unwrap_or(serde_json::Value::Null))
+}
+
+/// JSON-RPC call over a comma-separated fallback list of endpoints; tries each
+/// endpoint in order until one succeeds.
+async fn rpc(
+    urls: &str,
+    method: &str,
+    params: serde_json::Value,
+) -> worker::Result<serde_json::Value> {
+    let endpoints = rates::parse_rpc_urls(urls);
+    if endpoints.is_empty() {
+        return Err(worker::Error::RustError(format!(
+            "rpc {method}: no RPC URL configured"
+        )));
+    }
+    let mut last_err = None;
+    for endpoint in endpoints {
+        match rpc_single(endpoint, method, &params).await {
+            Ok(res) => return Ok(res),
+            Err(e) => {
+                worker::console_warn!("rpc {method} via {endpoint} failed: {e:?}");
+                last_err = Some(e);
+            }
+        }
+    }
+    Err(last_err.unwrap_or_else(|| {
+        worker::Error::RustError(format!("rpc {method}: all RPC endpoints failed"))
+    }))
 }
 
 /// Ethereum quantity ("0x"-prefixed hex) -> u128.

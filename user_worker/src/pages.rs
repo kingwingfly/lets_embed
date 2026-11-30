@@ -18,6 +18,10 @@ use crate::{AppState, identity};
 
 const ROBOTS_HEADER: HeaderName = HeaderName::from_static("x-robots-tag");
 const NO_STORE: &str = "private, no-store";
+/// HTML SPA shells add `no-transform` so Cloudflare edge HTML rewriters
+/// (Bot Fight Mode JavaScript Detections, Rocket Loader, Email Obfuscation)
+/// never inject inline `<script>` tags that violate our strict `SPA_CSP`.
+const HTML_NO_STORE: &str = "private, no-store, no-transform";
 const NO_INDEX: &str = "noindex, nofollow";
 
 /// Strict CSP allowing same-origin ES modules, Leptos CSR WASM instantiation
@@ -117,6 +121,14 @@ pub fn sanitize_asset_path(raw: &str) -> Option<String> {
     Some(trimmed.to_string())
 }
 
+fn apply_spa_shell_security_headers(resp: &mut Response) {
+    apply_html_security_headers(resp);
+    resp.headers_mut().insert(
+        header::CACHE_CONTROL,
+        HeaderValue::from_static(HTML_NO_STORE),
+    );
+}
+
 async fn serve_spa_shell(st: &AppState) -> Response {
     if let Ok(assets) = st.env.assets(crate::ASSETS_BINDING)
         && let Ok(http_resp) = assets.fetch("https://assets.local/index.html", None).await
@@ -127,11 +139,11 @@ async fn serve_spa_shell(st: &AppState) -> Response {
             header::CONTENT_TYPE,
             HeaderValue::from_static("text/html; charset=utf-8"),
         );
-        apply_html_security_headers(&mut resp);
+        apply_spa_shell_security_headers(&mut resp);
         return resp;
     }
     let mut resp = Html(FALLBACK_SPA_HTML).into_response();
-    apply_html_security_headers(&mut resp);
+    apply_spa_shell_security_headers(&mut resp);
     resp
 }
 
@@ -346,6 +358,24 @@ mod tests {
         assert_eq!(
             HIDDEN_LOGIN_REDIRECT,
             "/user/login?next=/user/hidden&reason=auth_required"
+        );
+    }
+
+    #[test]
+    fn spa_shell_sets_no_transform_alongside_strict_csp() {
+        let mut resp = Html(FALLBACK_SPA_HTML).into_response();
+        apply_spa_shell_security_headers(&mut resp);
+        assert_eq!(
+            resp.headers()
+                .get(header::CACHE_CONTROL)
+                .and_then(|v| v.to_str().ok()),
+            Some("private, no-store, no-transform")
+        );
+        assert_eq!(
+            resp.headers()
+                .get(header::CONTENT_SECURITY_POLICY)
+                .and_then(|v| v.to_str().ok()),
+            Some(SPA_CSP)
         );
     }
 }

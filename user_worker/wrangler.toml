@@ -24,11 +24,11 @@ SIWE_DOMAIN = "lets-embed.louisfly.icu"
 PUBLIC_URL = "https://lets-embed.louisfly.icu"
 # Deployment identifier bound into AES-256-GCM AAD for `provider_secrets` (M3).
 DEPLOYMENT_ID = "lets-embed-prod"
-# Ethereum JSON-RPC endpoint used to verify ETH/ERC-20 top-ups + Chainlink prices.
-RPC_URL = "https://cloudflare-eth.com"
+# Ethereum JSON-RPC endpoint(s) (comma-separated fallback list) used for ETH/ERC-20 top-ups + Chainlink prices.
+RPC_URL = "https://ethereum-rpc.publicnode.com,https://eth.drpc.org,https://1rpc.io/eth"
 CHAIN_ID = "1"
-# Solana JSON-RPC endpoint used to verify SOL / SPL top-ups.
-SOL_RPC_URL = "https://api.mainnet-beta.solana.com"
+# Solana JSON-RPC endpoint(s) (comma-separated fallback list) used to verify SOL / SPL top-ups.
+SOL_RPC_URL = "https://api.mainnet-beta.solana.com,https://solana-rpc.publicnode.com"
 
 # Worker secrets (configure via `wrangler secret put <NAME>`).
 # Recommended single-secret setup (RFC 5869 HKDF-SHA256 via `site_access::kdf`):

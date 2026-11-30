@@ -286,6 +286,12 @@ async fn serve_static_asset(env: &Env, method: &Method, req_path: &str) -> Respo
         return json_error(StatusCode::BAD_GATEWAY, "Unexpected static asset redirect");
     }
     apply_security_headers(resp.headers_mut());
+    if asset_path == "/index.html" {
+        resp.headers_mut().insert(
+            axum::http::header::CACHE_CONTROL,
+            axum::http::HeaderValue::from_static(security::ADMIN_HTML_CACHE_CONTROL),
+        );
+    }
     resp
 }
 

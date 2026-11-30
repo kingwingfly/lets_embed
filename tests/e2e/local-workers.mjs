@@ -231,8 +231,8 @@ const mf = new Miniflare({
           PUBLIC_URL: `http://127.0.0.1:${PORT}`,
           DEPLOYMENT_ID: 'lets-embed-local',
           CHAIN_ID: '1',
-          RPC_URL: 'https://cloudflare-eth.com',
-          SOL_RPC_URL: 'https://api.mainnet-beta.solana.com',
+          RPC_URL: 'https://ethereum-rpc.publicnode.com,https://eth.drpc.org,https://1rpc.io/eth',
+          SOL_RPC_URL: 'https://api.mainnet-beta.solana.com,https://solana-rpc.publicnode.com',
         },
         d1Databases: { DB: 'lets-embed-local-db' },
         durableObjects: {

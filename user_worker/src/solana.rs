@@ -36,11 +36,8 @@ pub fn valid_signature(sig: &str) -> bool {
 // JSON-RPC over worker::Fetch (no solana-sdk on wasm)
 // ---------------------------------------------------------------------------
 
-/// `getTransaction(signature, {encoding:"jsonParsed", commitment:"finalized",
-/// maxSupportedTransactionVersion:1})`. Returns the `result` field (which may be
-/// JSON `null`). A non-2xx HTTP response, a JSON-RPC-level `error`, or a decode
-/// failure is turned into `Err`.
-pub(crate) async fn get_transaction(url: &str, signature: &str) -> worker::Result<Value> {
+/// Single-endpoint `getTransaction` JSON-RPC call.
+async fn get_transaction_single(url: &str, signature: &str) -> worker::Result<Value> {
     let body = serde_json::json!({
         "jsonrpc": "2.0",
         "id": 1,
@@ -73,6 +70,31 @@ pub(crate) async fn get_transaction(url: &str, signature: &str) -> worker::Resul
         )));
     }
     Ok(v.get("result").cloned().unwrap_or(Value::Null))
+}
+
+/// `getTransaction(signature, {encoding:"jsonParsed", commitment:"finalized",
+/// maxSupportedTransactionVersion:1})` over a comma-separated fallback list of
+/// Solana RPC endpoints. Returns the `result` field (which may be JSON `null`).
+pub(crate) async fn get_transaction(urls: &str, signature: &str) -> worker::Result<Value> {
+    let endpoints = crate::rates::parse_rpc_urls(urls);
+    if endpoints.is_empty() {
+        return Err(worker::Error::RustError(
+            "getTransaction: no SOL_RPC_URL configured".into(),
+        ));
+    }
+    let mut last_err = None;
+    for endpoint in endpoints {
+        match get_transaction_single(endpoint, signature).await {
+            Ok(res) => return Ok(res),
+            Err(e) => {
+                worker::console_warn!("getTransaction via {endpoint} failed: {e:?}");
+                last_err = Some(e);
+            }
+        }
+    }
+    Err(last_err.unwrap_or_else(|| {
+        worker::Error::RustError("getTransaction: all RPC endpoints failed".into())
+    }))
 }
 
 // ---------------------------------------------------------------------------
