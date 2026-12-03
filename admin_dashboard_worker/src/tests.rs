@@ -2122,3 +2122,73 @@ fn admin_accounts_revoke_scope_credit_validation_and_payment_offset_clamping() {
     assert_eq!(with_totals.total_sessions_count, Some(42));
     assert_eq!(with_totals.total_admin_events_count, Some(77));
 }
+
+#[test]
+fn policy_grant_high_water_folds_current_policies_and_diffs_minimal_writes() {
+    use std::collections::HashMap;
+    use crate::settings::{
+        diff_policy_grant_high_water, fold_policy_generations_from_policies,
+        prepare_safety_update_with_history,
+    };
+
+    let mut pol = compact_admin_safety_presets().into_iter().next().unwrap();
+    pol.id = "r18".into();
+    pol.grant_generation = 7;
+    pol.bypass.require_age_18 = false;
+
+    // 1. Folding loaded policies into persisted HWM preserves higher historical deleted slugs
+    //    and adds any loaded policy missing from persisted table.
+    let persisted = HashMap::from([("deleted_slug".to_string(), 50u64), ("r18".to_string(), 7u64)]);
+    let mut effective = persisted.clone();
+    fold_policy_generations_from_policies(&[pol.clone()], &mut effective);
+    assert_eq!(effective.get("deleted_slug"), Some(&50));
+    assert_eq!(effective.get("r18"), Some(&7));
+
+    // 2. Non-policy save (e.g. Geo edit) produces ZERO HWM diff writes.
+    let mut base = PublicSitePolicy {
+        schema_version: SITE_POLICY_SCHEMA_VERSION,
+        revision: 10,
+        min_enforce_rev: 10,
+        safety_enabled: true,
+        policies: vec![pol.clone()],
+        ..PublicSitePolicy::fresh_bootstrap()
+    };
+    base.refresh_policy_digest();
+
+    let mut geo_req = SaveSafetyReq {
+        revision: 10,
+        safety_enabled: base.safety_enabled,
+        policies: base.policies.clone(),
+        unclassified_mode: base.unclassified_mode,
+        fixed_blur_enabled: base.fixed_blur_enabled,
+        age_policy: base.age_policy,
+        age_gate_trigger: base.age_gate_trigger,
+        similarity: base.similarity,
+        geo: base.geo.clone(),
+        legal: base.legal.clone(),
+        confirm_policy_v3_migration: true,
+    };
+    geo_req.geo.blocked_countries = vec!["KP".into()];
+    let geo_upd = prepare_safety_update_with_history(&base, &geo_req, 11, &effective).unwrap();
+    assert!(
+        diff_policy_grant_high_water(&persisted, &geo_upd.grant_high_water).is_empty(),
+        "geo-only edit must not emit redundant policy_grant_generations upserts"
+    );
+
+    // 3. Tightening `r18` emits ONLY the single incremented slug (`deleted_slug` is NOT rewritten).
+    let mut tighten_req = geo_req.clone();
+    tighten_req.policies[0].default_tag_min = 0.60;
+    let tighten_upd =
+        prepare_safety_update_with_history(&base, &tighten_req, 11, &effective).unwrap();
+    assert_eq!(
+        diff_policy_grant_high_water(&persisted, &tighten_upd.grant_high_water),
+        vec![("r18".to_string(), 8u64)]
+    );
+
+    // 4. Healing case: if `r18` was missing from `persisted`, diff emits it so D1 catches up.
+    let missing_r18 = HashMap::from([("deleted_slug".to_string(), 50u64)]);
+    assert_eq!(
+        diff_policy_grant_high_water(&missing_r18, &geo_upd.grant_high_water),
+        vec![("r18".to_string(), 7u64)]
+    );
+}

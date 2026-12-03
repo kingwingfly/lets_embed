@@ -357,9 +357,51 @@ pub(crate) const POLICY_GRANT_HIGH_WATER_UPSERT_SQL: &str =
        END, \
        updated_at = unixepoch()";
 
+/// Folds `policies[].{id, grant_generation}` from an already-loaded [`ContentPolicy`]
+/// slice into `high_water` in memory (defense-in-depth without scanning `site_settings`).
+pub fn fold_policy_generations_from_policies(
+    policies: &[ContentPolicy],
+    high_water: &mut HashMap<String, u64>,
+) {
+    for pol in policies {
+        let id = pol.id.trim().to_ascii_lowercase();
+        if id.is_empty() {
+            continue;
+        }
+        let gen_val = pol.grant_generation.max(1);
+        let entry = high_water.entry(id).or_insert(0);
+        if gen_val > *entry {
+            *entry = gen_val;
+        }
+    }
+}
+
+/// Returns only the sorted `(policy_id, max_generation)` entries that are newly added
+/// or strictly increased relative to `persisted`, so saves without policy generation
+/// changes emit zero redundant D1 upserts.
+pub fn diff_policy_grant_high_water(
+    persisted: &HashMap<String, u64>,
+    updated: &HashMap<String, u64>,
+) -> Vec<(String, u64)> {
+    let mut changed = Vec::new();
+    for (policy_id, &raw_gen) in updated {
+        let id = policy_id.trim().to_ascii_lowercase();
+        if id.is_empty() {
+            continue;
+        }
+        let next_gen = raw_gen.max(1);
+        if persisted.get(&id).copied().unwrap_or(0) < next_gen {
+            changed.push((id, next_gen));
+        }
+    }
+    changed.sort_by(|a, b| a.0.cmp(&b.0));
+    changed
+}
+
 /// Folds any `policies[].{id, grant_generation}` entries found in a persisted
-/// `site_settings.document` JSON string into `high_water` (backfilling historical
-/// or deleted policy slugs across pre-existing revisions).
+/// `site_settings.document` JSON string into `high_water` (used by unit tests and
+/// legacy JSON helpers).
+#[cfg(test)]
 pub fn fold_policy_generations_from_document_json(
     raw_json: &str,
     high_water: &mut HashMap<String, u64>,
@@ -1093,6 +1135,14 @@ pub fn decode_site_settings_document(
     Ok((SiteSettingsDocument { access, public }, Some(notice)))
 }
 
+#[derive(Debug, Clone, Default)]
+pub struct PolicyGrantHighWater {
+    /// Rows currently persisted in D1 `policy_grant_generations` (used to diff minimal writes).
+    pub persisted: HashMap<String, u64>,
+    /// Effective high-water marks combining `persisted` with the currently loaded policies.
+    pub effective: HashMap<String, u64>,
+}
+
 impl LoadedSettings {
     pub async fn load(env: &Env) -> Result<Self> {
         #[derive(Deserialize)]
@@ -1129,22 +1179,22 @@ impl LoadedSettings {
         })
     }
 
-    /// Loads server-authoritative per-slug `grant_generation` high-water marks by
-    /// combining `policy_grant_generations` with all historical `site_settings` rows
-    /// (covering pre-migration revisions and deleted policy slugs).
-    pub async fn load_policy_grant_high_water(env: &Env) -> Result<HashMap<String, u64>> {
+    /// Loads server-authoritative per-slug `grant_generation` high-water marks from
+    /// `policy_grant_generations` (backfilled once by D1 migration 0014) and folds
+    /// `current_policies` in memory as defense-in-depth, avoiding any runtime full-table
+    /// scan of `site_settings`.
+    pub async fn load_policy_grant_high_water(
+        env: &Env,
+        current_policies: &[ContentPolicy],
+    ) -> Result<PolicyGrantHighWater> {
         #[derive(Deserialize)]
         struct HwmRow {
             policy_id: String,
             max_generation: String,
         }
-        #[derive(Deserialize)]
-        struct DocRow {
-            document: String,
-        }
 
         let db = env.d1(D1_BINDING)?;
-        let mut high_water: HashMap<String, u64> = HashMap::new();
+        let mut persisted: HashMap<String, u64> = HashMap::new();
 
         let hwm_res = db
             .prepare("SELECT policy_id, max_generation FROM policy_grant_generations")
@@ -1168,44 +1218,35 @@ impl LoadedSettings {
                     row.max_generation, id
                 ))
             })?;
-            let entry = high_water.entry(id).or_insert(0);
+            let entry = persisted.entry(id).or_insert(0);
             if parsed > *entry {
                 *entry = parsed;
             }
         }
 
-        // Fold historical `site_settings` revisions so any previously issued generation
-        // (including slugs deleted prior to migration 0011) is strictly accounted for.
-        let hist_res = db
-            .prepare("SELECT document FROM site_settings")
-            .all()
-            .await?;
-        if !hist_res.success() {
-            return Err(worker::Error::RustError(
-                hist_res
-                    .error()
-                    .unwrap_or_else(|| "site_settings history query failed".into()),
-            ));
-        }
-        for row in hist_res.results::<DocRow>()? {
-            fold_policy_generations_from_document_json(&row.document, &mut high_water);
-        }
+        let mut effective = persisted.clone();
+        fold_policy_generations_from_policies(current_policies, &mut effective);
 
-        Ok(high_water)
+        Ok(PolicyGrantHighWater {
+            persisted,
+            effective,
+        })
     }
 
-    /// Builds atomic D1 statements persisting updated per-slug `grant_generation`
-    /// high-water marks in `policy_grant_generations`.
+    /// Builds atomic D1 statements persisting ONLY newly added or strictly increased
+    /// per-slug `grant_generation` high-water marks in `policy_grant_generations`.
     pub fn build_policy_grant_high_water_writes(
         env: &Env,
-        high_water: &HashMap<String, u64>,
+        persisted: &HashMap<String, u64>,
+        updated: &HashMap<String, u64>,
     ) -> Result<Vec<worker::D1PreparedStatement>> {
+        let changed = diff_policy_grant_high_water(persisted, updated);
+        if changed.is_empty() {
+            return Ok(Vec::new());
+        }
         let db = env.d1(D1_BINDING)?;
-        let mut keys: Vec<&String> = high_water.keys().collect();
-        keys.sort();
-        let mut stmts = Vec::with_capacity(keys.len());
-        for policy_id in keys {
-            let gen_val = high_water[policy_id].max(1);
+        let mut stmts = Vec::with_capacity(changed.len());
+        for (policy_id, gen_val) in changed {
             stmts.push(
                 db.prepare(POLICY_GRANT_HIGH_WATER_UPSERT_SQL)
                     .bind(&[policy_id.as_str().into(), gen_val.to_string().into()])?,

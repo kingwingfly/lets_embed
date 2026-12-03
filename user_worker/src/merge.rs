@@ -28,7 +28,7 @@ use tower_cookies::Cookies;
 use crate::{
     AppState, auth, challenge_do,
     do_client::{
-        self, MergeCreditBreakdown, MergeDrainDoReq, MergeDrainDoResp, MergeReceiveDoReq,
+        self, MergeCreditBreakdown, MergeDrainDoReq, MergeDrainOutcome, MergeReceiveDoReq,
         MergeReceiveDoResp,
     },
     identity::{self, ActiveSession, IdentityView, ResolvedAccount, VerifiedExternalIdentity},
@@ -1032,7 +1032,16 @@ const COMPLETE_MERGE_SQL: &str =
     "UPDATE account_merges SET status='completed', paid_credits_moved=?2, plan_refund_moved=?3,
        free_credits_forfeited=?4, completed_at=unixepoch(),
        identities_moved=(SELECT COUNT(*) FROM user_identities WHERE user_id=abandoned_user_id)
-     WHERE merge_id=?1";
+     WHERE merge_id=?1 AND aborted_at IS NULL";
+
+// Releases an undrained pre-drain merge lock when the source DO permanently refused the merge
+// (banned, suspended/merged elsewhere, or previously tombstoned). Clearing `legacy_paid_deposits`
+// releases all 0009 identity/merge locks while `aborted_at` distinguishes the aborted row from
+// pre-0009 legacy rows without violating 0006's `CHECK (status IN ('started', 'completed'))`.
+const ABORT_UNDRAINED_MERGE_SQL: &str =
+    "UPDATE account_merges SET legacy_paid_deposits = NULL, aborted_at = unixepoch()
+     WHERE merge_id = ?1 AND status = 'started' AND legacy_paid_deposits IS NOT NULL
+       AND aborted_at IS NULL";
 
 const SAVE_MERGE_RESULT_SQL: &str = "UPDATE account_merges SET result_json=json_set(?2,
        '$.favorites_count',(SELECT COUNT(*) FROM likes WHERE address=preserved_user_id),
@@ -1044,7 +1053,7 @@ async fn load_operation(
     id: &str,
 ) -> Result<Option<MergeOperation>, Response> {
     db.prepare(
-        "SELECT * FROM account_merges WHERE merge_id=?1 AND legacy_paid_deposits IS NOT NULL",
+        "SELECT * FROM account_merges WHERE merge_id=?1 AND legacy_paid_deposits IS NOT NULL AND aborted_at IS NULL",
     )
     .bind(&[id.into()])
     .map_err(merge_db_error)?
@@ -1057,13 +1066,23 @@ fn decode_result(raw: &str) -> Result<ConfirmMergeResp, Response> {
     serde_json::from_str(raw).map_err(|_| auth::internal_error())
 }
 
+enum MergeTransferOutcome {
+    Completed(ConfirmMergeResp),
+    PermanentReject(String),
+}
+
+enum ResumeOutcome {
+    Completed(ConfirmMergeResp),
+    Aborted(String),
+}
+
 /// Each retry sends the original operation ID and accounting inputs to both DOs.
 async fn transfer_credits(
     op: &MergeOperation,
-    drain: impl AsyncFnOnce(&str, MergeDrainDoReq) -> Result<MergeDrainDoResp, Response>,
+    drain: impl AsyncFnOnce(&str, MergeDrainDoReq) -> Result<MergeDrainOutcome, Response>,
     receive: impl AsyncFnOnce(&str, MergeReceiveDoReq) -> Result<MergeReceiveDoResp, Response>,
-) -> Result<ConfirmMergeResp, Response> {
-    let drained = drain(
+) -> Result<MergeTransferOutcome, Response> {
+    let drained = match drain(
         &op.abandoned_do_key,
         MergeDrainDoReq {
             merge_id: op.merge_id.clone(),
@@ -1071,7 +1090,19 @@ async fn transfer_credits(
             legacy_paid_deposits: op.legacy_paid_deposits,
         },
     )
-    .await?;
+    .await?
+    {
+        MergeDrainOutcome::Drained(resp) => resp,
+        MergeDrainOutcome::PermanentReject(reason) => {
+            return Ok(MergeTransferOutcome::PermanentReject(reason));
+        }
+        MergeDrainOutcome::TransientErr(_) => {
+            return Err(auth::api_error(
+                StatusCode::CONFLICT,
+                "Could not drain the account. Retry after active requests finish.",
+            ));
+        }
+    };
     let credits = drained.credits;
     let received = receive(
         &op.preserved_do_key,
@@ -1088,7 +1119,7 @@ async fn transfer_credits(
         },
     )
     .await?;
-    Ok(ConfirmMergeResp {
+    Ok(MergeTransferOutcome::Completed(ConfirmMergeResp {
         merge_id: op.merge_id.clone(),
         preserved_user_id: op.preserved_user_id.clone(),
         abandoned_user_id: op.abandoned_user_id.clone(),
@@ -1101,18 +1132,20 @@ async fn transfer_credits(
         new_balance: received.balance,
         favorites_count: 0,
         identities_count: 0,
-    })
+    }))
 }
 
 /// Replay both DO receipts using the committed inputs. Phase 3 writes the result, tombstone,
 /// and all transferred D1 data in the same batch; a duplicate completion rolls back in full.
+/// If `do_merge_drain` returns a permanent pre-drain refusal (having durably recorded its DO
+/// abort tombstone), releases the undrained D1 merge lock so the surviving account is never bricked.
 async fn resume_merge(
     st: &AppState,
     db: &worker::D1Database,
     op: &MergeOperation,
-) -> Result<ConfirmMergeResp, Response> {
+) -> Result<ResumeOutcome, Response> {
     if let Some(raw) = &op.result_json {
-        return decode_result(raw);
+        return Ok(ResumeOutcome::Completed(decode_result(raw)?));
     }
     let has_hidden_table = db
         .prepare("SELECT name FROM sqlite_master WHERE type='table' AND name='user_hidden_items'")
@@ -1132,18 +1165,22 @@ async fn resume_merge(
         stmts.push(db.prepare(sql).bind(&args).map_err(merge_db_error)?);
     }
 
-    let result = transfer_credits(
+    let result = match transfer_credits(
         op,
         async |key, req| {
-            do_client::do_merge_drain(&st.env, key, &req)
+            let outcome = do_client::do_merge_drain(&st.env, key, &req)
                 .await
                 .map_err(|e| {
-                    worker::console_error!("merge drain failed for {}: {e:?}", op.merge_id);
+                    worker::console_error!("merge drain transport error for {}: {e:?}", op.merge_id);
                     auth::api_error(
                         StatusCode::CONFLICT,
                         "Could not drain the account. Retry after active requests finish.",
                     )
-                })
+                })?;
+            if let MergeDrainOutcome::TransientErr(ref msg) = outcome {
+                worker::console_error!("merge drain transient failure for {}: {msg}", op.merge_id);
+            }
+            Ok(outcome)
         },
         async |key, req| {
             do_client::do_merge_receive(&st.env, key, &req)
@@ -1157,7 +1194,23 @@ async fn resume_merge(
                 })
         },
     )
-    .await?;
+    .await?
+    {
+        MergeTransferOutcome::Completed(resp) => resp,
+        MergeTransferOutcome::PermanentReject(reason) => {
+            worker::console_warn!(
+                "aborting undrained merge {} after permanent DO rejection: {reason}",
+                op.merge_id
+            );
+            db.prepare(ABORT_UNDRAINED_MERGE_SQL)
+                .bind(&[op.merge_id.as_str().into()])
+                .map_err(merge_db_error)?
+                .run()
+                .await
+                .map_err(merge_db_error)?;
+            return Ok(ResumeOutcome::Aborted(reason));
+        }
+    };
 
     // Mark completed first within the batch to release its identity locks and fence other
     // Phase-3 attempts (especially keep_abandoned's destructive replacement of favorites).
@@ -1188,7 +1241,7 @@ async fn resume_merge(
         .await?
         .and_then(|m| m.result_json)
     {
-        return decode_result(&raw);
+        return Ok(ResumeOutcome::Completed(decode_result(&raw)?));
     }
     commit.map_err(merge_db_error)?;
     Err(auth::internal_error())
@@ -1203,6 +1256,7 @@ const RECOVER_LEGACY_MERGE_SQL: &str =
          AND address IN (m.abandoned_user_id,m.abandoned_do_key))
      WHERE m.merge_id=?1 AND m.abandoned_do_key=?2 AND m.preserved_do_key=?3
        AND m.abandoned_user_id=?4 AND m.status='started' AND m.legacy_paid_deposits IS NULL
+       AND m.aborted_at IS NULL
        AND EXISTS (SELECT 1 FROM users_v2 WHERE id=m.abandoned_user_id AND merged_into IS NULL)
        AND EXISTS (SELECT 1 FROM users_v2 WHERE id=m.preserved_user_id AND merged_into IS NULL AND banned=0)
        AND EXISTS (SELECT 1 FROM user_identities WHERE user_id=m.abandoned_user_id AND purpose='login')
@@ -1210,6 +1264,12 @@ const RECOVER_LEGACY_MERGE_SQL: &str =
        AND NOT EXISTS (SELECT 1 FROM account_merges o WHERE o.status='started' AND o.legacy_paid_deposits IS NOT NULL
            AND (o.abandoned_user_id IN (m.preserved_user_id,m.abandoned_user_id)
              OR o.preserved_user_id IN (m.preserved_user_id,m.abandoned_user_id)))";
+
+const RESUME_LOGIN_CANDIDATE_SQL: &str =
+    "SELECT merge_id,abandoned_do_key,legacy_paid_deposits FROM account_merges
+     WHERE status='started' AND aborted_at IS NULL
+       AND (abandoned_user_id=?1 OR (legacy_paid_deposits IS NOT NULL AND preserved_user_id=?1))
+     ORDER BY legacy_paid_deposits IS NOT NULL DESC LIMIT 1";
 
 /// A verified sign-in can finish a committed operation after the ticket or source session expires.
 pub(crate) async fn resume_for_login(st: &AppState, user_id: &str) -> Result<bool, Response> {
@@ -1220,11 +1280,13 @@ pub(crate) async fn resume_for_login(st: &AppState, user_id: &str) -> Result<boo
         legacy_paid_deposits: Option<i64>,
     }
     let db = st.env.d1(crate::D1_BINDING).map_err(merge_db_error)?;
-    let candidate = db.prepare(
-        "SELECT merge_id,abandoned_do_key,legacy_paid_deposits FROM account_merges WHERE status='started'
-         AND (abandoned_user_id=?1 OR (legacy_paid_deposits IS NOT NULL AND preserved_user_id=?1))
-         ORDER BY legacy_paid_deposits IS NOT NULL DESC LIMIT 1",
-    ).bind(&[user_id.into()]).map_err(merge_db_error)?.first::<Candidate>(None).await.map_err(merge_db_error)?;
+    let candidate = db
+        .prepare(RESUME_LOGIN_CANDIDATE_SQL)
+        .bind(&[user_id.into()])
+        .map_err(merge_db_error)?
+        .first::<Candidate>(None)
+        .await
+        .map_err(merge_db_error)?;
     let Some(candidate) = candidate else {
         return Ok(false);
     };
@@ -1256,8 +1318,10 @@ pub(crate) async fn resume_for_login(st: &AppState, user_id: &str) -> Result<boo
             "This interrupted merge needs reconciliation before sign-in.",
         )
     })?;
-    resume_merge(st, &db, &op).await?;
-    Ok(op.abandoned_user_id == user_id)
+    match resume_merge(st, &db, &op).await? {
+        ResumeOutcome::Completed(_) => Ok(op.abandoned_user_id == user_id),
+        ResumeOutcome::Aborted(_) => Ok(false),
+    }
 }
 
 #[worker::send]
@@ -1311,7 +1375,13 @@ async fn confirm_inner(
                 "Merge choices have already been confirmed.",
             ));
         }
-        return resume_merge(st, &db, &op).await;
+        return match resume_merge(st, &db, &op).await? {
+            ResumeOutcome::Completed(resp) => Ok(resp),
+            ResumeOutcome::Aborted(reason) => Err(auth::api_error(
+                StatusCode::CONFLICT,
+                format!("Merge could not proceed and was aborted: {reason}"),
+            )),
+        };
     }
 
     let active = identity::require_revocable_v2_session(st, cookies).await?;
@@ -1360,7 +1430,15 @@ async fn confirm_inner(
             )
         })?;
 
-    let result = resume_merge(st, &db, &op).await?;
+    let result = match resume_merge(st, &db, &op).await? {
+        ResumeOutcome::Completed(resp) => resp,
+        ResumeOutcome::Aborted(reason) => {
+            return Err(auth::api_error(
+                StatusCode::CONFLICT,
+                format!("Merge could not proceed and was aborted: {reason}"),
+            ));
+        }
+    };
     let (final_assurance, final_strict) = resolve_merge_session_assurance(
         &policy,
         cur_info.assurance_level,

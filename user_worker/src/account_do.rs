@@ -20,8 +20,9 @@ use crate::{
         AdminInspectHoldSummary, AdminInspectHolds, AdminInspectPreviewBudget, AdminInspectResp,
         AdminInspectSafetyState, AdminInspectSession, AdminInspectWindow, AgeConfirmReq,
         BillingPrefsReq, BillingPrefsResp, DoPrefsConflictResp, MergeCreditBreakdown,
-        MergeDrainDoReq, MergeDrainDoResp, MergePreviewDoReq, MergePreviewDoResp,
-        MergeReceiveDoReq, MergeReceiveDoResp, PrefsUpdateReq, PreviewBudgetReq, PreviewBudgetResp,
+        MergeDrainDoReq, MergeDrainDoResp, MergeDrainRejectResp, MergePreviewDoReq,
+        MergePreviewDoResp, MergeReceiveDoReq, MergeReceiveDoResp, PrefsUpdateReq,
+        PreviewBudgetReq, PreviewBudgetResp,
         SessionContextReq, SessionInfoResp, SessionIssueReq, SessionIssueResp, SessionRevokeAllReq,
         SessionRevokeAllResp, SessionRevokeReq, TermsAcceptReq,
     },
@@ -44,6 +45,62 @@ fn is_recent_view(path: &str, now: u64, maps: [&HashMap<String, u64>; 2]) -> boo
     let cutoff = now.saturating_sub(config::DEDUPE_WINDOW_SECS);
     maps.iter()
         .any(|m| m.get(path).is_some_and(|&first_seen| first_seen > cutoff))
+}
+
+fn merge_abort_key(merge_id: &str) -> String {
+    format!("merge_aborted:{merge_id}")
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MergeDrainPrecheck {
+    Replay,
+    PermanentReject {
+        status: u16,
+        message: &'static str,
+        write_tombstone: bool,
+    },
+    Proceed,
+}
+
+fn classify_merge_drain_precheck(
+    prev_merge_id: Option<&str>,
+    req_merge_id: &str,
+    prior_aborted: bool,
+    banned: bool,
+    closed_or_merged: bool,
+) -> MergeDrainPrecheck {
+    if let Some(prev_id) = prev_merge_id {
+        if prev_id == req_merge_id {
+            return MergeDrainPrecheck::Replay;
+        }
+        return MergeDrainPrecheck::PermanentReject {
+            status: 409,
+            message: "account was already merged",
+            write_tombstone: true,
+        };
+    }
+    if prior_aborted {
+        return MergeDrainPrecheck::PermanentReject {
+            status: 409,
+            message: "merge was permanently aborted",
+            write_tombstone: false,
+        };
+    }
+    if banned {
+        return MergeDrainPrecheck::PermanentReject {
+            status: 403,
+            message: "banned account cannot be merged",
+            write_tombstone: true,
+        };
+    }
+    if closed_or_merged {
+        return MergeDrainPrecheck::PermanentReject {
+            status: 409,
+            message: "suspended or merged account cannot be merged",
+            write_tombstone: true,
+        };
+    }
+    MergeDrainPrecheck::Proceed
 }
 
 /// Returns every `seen:<day>` KV key strictly older than `min_keep_day`.
@@ -4432,19 +4489,56 @@ impl UserAccount {
 
     /// Atomically freeze & drain an abandoned account during fusion.
     /// Idempotent per `merge_id` so crash/retry can safely finish crediting the preserved DO.
+    /// Permanent pre-drain refusals (`banned`, `suspended`/`merged_into`, different `merge_id`,
+    /// or prior abort tombstone) durably record `merge_aborted:{merge_id}` before returning
+    /// `MergeDrainRejectResp { permanent: true }` so D1 can safely abort the undrained lock
+    /// without a stale retry ever draining the account after a later unban.
     async fn merge_drain(&self, req: MergeDrainDoReq, policy: &Policy) -> Result<Response> {
         let storage = self.state.storage();
-        if let Some(prev) = storage.get::<MergeDrainDoResp>("merge_drain").await? {
-            if prev.merge_id == req.merge_id {
-                return self.finish_merge_drain(&prev).await;
+        let prev = storage.get::<MergeDrainDoResp>("merge_drain").await?;
+        let abort_key = merge_abort_key(&req.merge_id);
+        let prior_aborted = if prev.is_none() {
+            storage.get::<bool>(&abort_key).await?.unwrap_or(false)
+        } else {
+            false
+        };
+        let (banned, closed_or_merged) = if prev.is_none() && !prior_aborted {
+            (
+                self.get_or("banned", false).await?,
+                self.is_closed_or_merged().await?,
+            )
+        } else {
+            (false, false)
+        };
+        match classify_merge_drain_precheck(
+            prev.as_ref().map(|p| p.merge_id.as_str()),
+            &req.merge_id,
+            prior_aborted,
+            banned,
+            closed_or_merged,
+        ) {
+            MergeDrainPrecheck::Replay => {
+                return self
+                    .finish_merge_drain(prev.as_ref().expect("replay has prev receipt"))
+                    .await;
             }
-            return Response::error("account was already merged", 409);
-        }
-        if self.get_or("banned", false).await? {
-            return Response::error("banned account cannot be merged", 403);
-        }
-        if self.is_closed_or_merged().await? {
-            return Response::error("suspended or merged account cannot be merged", 409);
+            MergeDrainPrecheck::PermanentReject {
+                status,
+                message,
+                write_tombstone,
+            } => {
+                if write_tombstone {
+                    storage.put(&abort_key, true).await?;
+                }
+                return json(
+                    &MergeDrainRejectResp {
+                        error: message.into(),
+                        permanent: true,
+                    },
+                    status,
+                );
+            }
+            MergeDrainPrecheck::Proceed => {}
         }
 
         let now = now_secs();
@@ -4452,7 +4546,13 @@ impl UserAccount {
         let holds_db = self.ensure_holds_table()?;
         let live_holds = self.count_live_user_holds(&holds_db)?;
         if let Err(msg) = check_merge_drain_holds_gate(live_holds) {
-            return Response::error(msg, 409);
+            return json(
+                &MergeDrainRejectResp {
+                    error: msg.into(),
+                    permanent: false,
+                },
+                409,
+            );
         }
         let total_views: i64 = self.get_or("total_views", 0).await?;
         let (_, _, credits) = self
@@ -7439,5 +7539,91 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(r_leg.get::<Option<String>, _>("plan"), None);
+    }
+
+    #[test]
+    fn merge_drain_precheck_distinguishes_permanent_tombstones_unban_retries_and_transient_holds() {
+        use crate::do_client::{MergeDrainOutcome, classify_merge_drain_http_error};
+
+        // 1. Same merge_id replays idempotently even if already closed/banned.
+        assert_eq!(
+            classify_merge_drain_precheck(Some("m1"), "m1", true, true, true),
+            MergeDrainPrecheck::Replay
+        );
+
+        // 2. Different merge_id -> permanent reject + writes tombstone.
+        assert_eq!(
+            classify_merge_drain_precheck(Some("m1"), "m2", false, false, true),
+            MergeDrainPrecheck::PermanentReject {
+                status: 409,
+                message: "account was already merged",
+                write_tombstone: true,
+            }
+        );
+
+        // 3. Banned or suspended/merged -> permanent reject + writes tombstone.
+        assert_eq!(
+            classify_merge_drain_precheck(None, "m1", false, true, false),
+            MergeDrainPrecheck::PermanentReject {
+                status: 403,
+                message: "banned account cannot be merged",
+                write_tombstone: true,
+            }
+        );
+        assert_eq!(
+            classify_merge_drain_precheck(None, "m1", false, false, true),
+            MergeDrainPrecheck::PermanentReject {
+                status: 409,
+                message: "suspended or merged account cannot be merged",
+                write_tombstone: true,
+            }
+        );
+
+        // 4. Post-abort retry AFTER admin unbans account (`banned=false`, `prior_aborted=true`):
+        //    tombstone STILL permanently rejects so stale retries can never drain it!
+        assert_eq!(
+            classify_merge_drain_precheck(None, "m1", true, false, false),
+            MergeDrainPrecheck::PermanentReject {
+                status: 409,
+                message: "merge was permanently aborted",
+                write_tombstone: false,
+            }
+        );
+        //    A brand-new merge_id after unban (`prior_aborted=false`) proceeds cleanly.
+        assert_eq!(
+            classify_merge_drain_precheck(None, "m-new", false, false, false),
+            MergeDrainPrecheck::Proceed
+        );
+        assert_eq!(merge_abort_key("m1"), "merge_aborted:m1");
+
+        // 5. Wire classification: permanent JSON rejects -> PermanentReject;
+        //    live-hold `permanent: false`, plain text 409, or 500 -> TransientErr.
+        let perm_body = serde_json::to_string(&MergeDrainRejectResp {
+            error: "banned account cannot be merged".into(),
+            permanent: true,
+        })
+        .unwrap();
+        assert!(matches!(
+            classify_merge_drain_http_error(403, &perm_body),
+            MergeDrainOutcome::PermanentReject(msg) if msg.contains("banned")
+        ));
+
+        let hold_body = serde_json::to_string(&MergeDrainRejectResp {
+            error: "Active media requests in progress".into(),
+            permanent: false,
+        })
+        .unwrap();
+        assert!(matches!(
+            classify_merge_drain_http_error(409, &hold_body),
+            MergeDrainOutcome::TransientErr(_)
+        ));
+        assert!(matches!(
+            classify_merge_drain_http_error(409, "plain legacy error"),
+            MergeDrainOutcome::TransientErr(_)
+        ));
+        assert!(matches!(
+            classify_merge_drain_http_error(500, &perm_body),
+            MergeDrainOutcome::TransientErr(_)
+        ));
     }
 }

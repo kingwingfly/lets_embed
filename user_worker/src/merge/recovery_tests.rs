@@ -1,5 +1,6 @@
 use super::*;
 use crate::{
+    do_client::MergeDrainDoResp,
     payments::{FINALIZE_PAYMENT_SQL, RESERVE_PAYMENT_SQL},
     test_db::migrated_d1,
 };
@@ -187,9 +188,9 @@ async fn lost_drain_receive_and_batch_acknowledgements_replay_one_transfer() {
                 });
                 assert_eq!(req.merge_id, receipt.merge_id);
                 if attempt == 1 {
-                    return Err(StatusCode::SERVICE_UNAVAILABLE.into_response());
+                    return Ok(MergeDrainOutcome::TransientErr("temporary".into()));
                 }
-                Ok(receipt.clone())
+                Ok(MergeDrainOutcome::Drained(receipt.clone()))
             },
             async |key, req| {
                 assert_eq!(key, "usr:keep");
@@ -215,7 +216,9 @@ async fn lost_drain_receive_and_batch_acknowledgements_replay_one_transfer() {
             assert!(transfer.is_err());
             continue;
         }
-        let result = transfer.unwrap();
+        let MergeTransferOutcome::Completed(result) = transfer.unwrap() else {
+            panic!("expected completed transfer");
+        };
         if attempt == 3 {
             sqlx::raw_sql(
                 "CREATE TRIGGER unavailable BEFORE UPDATE OF result_json ON account_merges
@@ -456,4 +459,211 @@ fn ticket_proof_must_remain_eligible_under_the_policy_at_confirmation() {
     assert!(ticket.verified_assurance(&policy).is_ok());
     policy.age_policy = AgeVerificationPolicy::StrictProviderVerified18;
     assert!(ticket.verified_assurance(&policy).is_err());
+}
+
+#[tokio::test]
+async fn permanent_pre_drain_reject_aborts_merge_and_unbricks_preserved_account() {
+    let mut db = accounts().await;
+    issue_ticket(&mut db).await;
+    assert!(start(&mut db).await.unwrap().is_some());
+    let op = operation(&mut db).await;
+
+    // While merge is open, identity unlink on `keep` is blocked and login sees the pending merge.
+    assert!(
+        sqlx::query("DELETE FROM user_identities WHERE user_id='keep'")
+            .execute(&mut db)
+            .await
+            .is_err()
+    );
+    assert!(
+        sqlx::query(RESUME_LOGIN_CANDIDATE_SQL)
+            .bind("keep")
+            .fetch_optional(&mut db)
+            .await
+            .unwrap()
+            .is_some()
+    );
+
+    // 1. Transient drain failure (e.g. active live hold) returns Err and MUST NOT abort D1.
+    let transient = transfer_credits(
+        &op,
+        async |_, _| Ok(MergeDrainOutcome::TransientErr("active holds".into())),
+        async |_, _| unreachable!("receive must not run when drain fails"),
+    )
+    .await;
+    assert!(transient.is_err());
+    let still_open: (Option<i64>, Option<i64>) = sqlx::query_as(
+        "SELECT legacy_paid_deposits, aborted_at FROM account_merges WHERE merge_id='merge'",
+    )
+    .fetch_one(&mut db)
+    .await
+    .unwrap();
+    assert_eq!(still_open, (Some(0), None));
+
+    // 2. Permanent pre-drain refusal (e.g. `source` DO was banned) returns PermanentReject,
+    //    allowing `resume_merge` to execute `ABORT_UNDRAINED_MERGE_SQL`.
+    let perm = transfer_credits(
+        &op,
+        async |_, _| {
+            Ok(MergeDrainOutcome::PermanentReject(
+                "banned account cannot be merged".into(),
+            ))
+        },
+        async |_, _| unreachable!("receive must not run when drain is permanently rejected"),
+    )
+    .await
+    .unwrap();
+    assert!(matches!(perm, MergeTransferOutcome::PermanentReject(_)));
+
+    let aborted = sqlx::query(ABORT_UNDRAINED_MERGE_SQL)
+        .bind(&op.merge_id)
+        .execute(&mut db)
+        .await
+        .unwrap();
+    assert_eq!(aborted.rows_affected(), 1);
+
+    // Row retains `status='started'` (satisfying 0006 CHECK), clears `legacy_paid_deposits`,
+    // and records non-NULL `aborted_at`.
+    let row: (String, Option<i64>, Option<i64>) = sqlx::query_as(
+        "SELECT status, legacy_paid_deposits, aborted_at FROM account_merges WHERE merge_id='merge'",
+    )
+    .fetch_one(&mut db)
+    .await
+    .unwrap();
+    assert_eq!(row.0, "started");
+    assert_eq!(row.1, None);
+    assert!(row.2.is_some());
+
+    // Login candidate query ignores aborted row for BOTH `keep` and `source`.
+    for uid in ["keep", "source"] {
+        assert!(
+            sqlx::query(RESUME_LOGIN_CANDIDATE_SQL)
+                .bind(uid)
+                .fetch_optional(&mut db)
+                .await
+                .unwrap()
+                .is_none(),
+            "aborted merge must not match resume_for_login for {uid}"
+        );
+    }
+
+    // Legacy recovery query ALSO ignores aborted row (never treats it as pre-0009 interrupted merge).
+    let recovered = sqlx::query(RECOVER_LEGACY_MERGE_SQL)
+        .bind("merge")
+        .bind("usr:source")
+        .bind("usr:keep")
+        .bind("source")
+        .execute(&mut db)
+        .await
+        .unwrap();
+    assert_eq!(recovered.rows_affected(), 0);
+
+    // Healthy `keep` account is completely unbricked: future merge tickets and identity changes work!
+    sqlx::query("INSERT INTO user_identities(provider_id,issuer,subject,user_id,purpose,created_at) VALUES ('github','gh','gh-1','keep','login',0)")
+        .execute(&mut db)
+        .await
+        .unwrap();
+    sqlx::query("DELETE FROM user_identities WHERE subject='gh-1'")
+        .execute(&mut db)
+        .await
+        .unwrap();
+    let second_binding: String =
+        sqlx::query_scalar("SELECT binding_id FROM user_identities WHERE subject='wallet'")
+            .fetch_one(&mut db)
+            .await
+            .unwrap();
+    let reissue = sqlx::query(ISSUE_TICKET_SQL)
+        .bind("merge-2")
+        .bind("keep")
+        .bind("source")
+        .bind("siwe")
+        .bind("eth")
+        .bind("wallet")
+        .bind(&second_binding)
+        .bind("none")
+        .bind(0)
+        .bind(i64::MAX)
+        .execute(&mut db)
+        .await
+        .unwrap();
+    assert_eq!(reissue.rows_affected(), 1);
+}
+
+#[tokio::test]
+async fn migration_0014_backfills_policy_grant_generations_with_numeric_max() {
+    use crate::test_db::{
+        ACCOUNT_MIGRATION, ACTIVATION_MIGRATION, BACKFILL_POLICY_GENERATIONS_MIGRATION,
+        MERGE_ABORTED_AT_MIGRATION, PLAN_PERIOD_END_MIGRATION, POLICY_GENERATIONS_MIGRATION,
+        existing_d1,
+    };
+
+    let mut db = existing_d1().await;
+    for m in [
+        ACCOUNT_MIGRATION,
+        ACTIVATION_MIGRATION,
+        POLICY_GENERATIONS_MIGRATION,
+        PLAN_PERIOD_END_MIGRATION,
+        MERGE_ABORTED_AT_MIGRATION,
+    ] {
+        sqlx::raw_sql(m).execute(&mut db).await.unwrap();
+    }
+
+    // Seed diverse historical `site_settings` rows BEFORE migration 0014 runs:
+    // - rev 0 already exists with `{}`
+    // - rev 1: legacy pre-v3 schema (no `policies` array)
+    // - rev 2: non-array `policies` field and malformed entries (must be skipped safely)
+    // - rev 3: numeric `'50'` vs rev 4 `'9'` (lexical MAX would pick `'9'` wrongly!)
+    // - rev 4: deleted slug `deleted_slug` with gen 12, uppercase/spaced ` NSFW `, zero & missing gen
+    // - rev 5: `deleted_slug` removed completely
+    for (rev, doc) in [
+        (1_i64, r#"{"login_required":false,"rules":[{"id":"old"}]}"#),
+        (2_i64, r#"{"schema_version":3,"policies":"not-an-array"}"#),
+        (
+            3_i64,
+            r#"{"schema_version":3,"policies":[123,{"id":456},{"id":" NSFW ","grant_generation":50},{"id":"deleted_slug","grant_generation":12},{"id":"pre_high","grant_generation":7}]}"#,
+        ),
+        (
+            4_i64,
+            r#"{"schema_version":3,"policies":[{"id":"nsfw","grant_generation":9},{"id":"zero_gen","grant_generation":0},{"id":"missing_gen"},{"id":"   ","grant_generation":99},{"id":"text_gen","grant_generation":"120"}]}"#,
+        ),
+        (5_i64, r#"{"schema_version":3,"policies":[]}"#),
+    ] {
+        sqlx::query("INSERT INTO site_settings(revision, document, updated_at) VALUES (?1, ?2, 100)")
+            .bind(rev)
+            .bind(doc)
+            .execute(&mut db)
+            .await
+            .unwrap();
+    }
+    // Pre-existing HWM row with higher value (`pre_high` = 99 > 7) must be preserved,
+    // while lower pre-existing value (`nsfw` = 10 < 50) must be upgraded to 50.
+    sqlx::query(
+        "INSERT INTO policy_grant_generations(policy_id, max_generation, updated_at) VALUES ('pre_high','99',50), ('nsfw','10',50)",
+    )
+    .execute(&mut db)
+    .await
+    .unwrap();
+
+    sqlx::raw_sql(BACKFILL_POLICY_GENERATIONS_MIGRATION)
+        .execute(&mut db)
+        .await
+        .unwrap();
+
+    let rows: Vec<(String, String)> = sqlx::query_as(
+        "SELECT policy_id, max_generation FROM policy_grant_generations ORDER BY policy_id ASC",
+    )
+    .fetch_all(&mut db)
+    .await
+    .unwrap();
+    assert_eq!(
+        rows,
+        vec![
+            ("deleted_slug".into(), "12".into()),
+            ("missing_gen".into(), "1".into()),
+            ("nsfw".into(), "50".into()),
+            ("pre_high".into(), "99".into()),
+            ("text_gen".into(), "120".into()),
+            ("zero_gen".into(), "1".into()),
+        ]
+    );
 }

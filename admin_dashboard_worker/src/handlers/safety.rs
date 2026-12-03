@@ -114,7 +114,12 @@ pub async fn save_safety(
     let Some(next_rev) = req.revision.checked_add(1) else {
         return bad_request("Settings revision overflow");
     };
-    let grant_high_water = match LoadedSettings::load_policy_grant_high_water(&st.env).await {
+    let grant_hwm = match LoadedSettings::load_policy_grant_high_water(
+        &st.env,
+        &loaded.doc.public.policies,
+    )
+    .await
+    {
         Ok(hwm) => hwm,
         Err(e) => {
             worker::console_error!("load policy_grant_generations failed: {e:?}");
@@ -125,7 +130,7 @@ pub async fn save_safety(
         &loaded.doc.public,
         &req,
         next_rev,
-        &grant_high_water,
+        &grant_hwm.effective,
     ) {
         Ok(u) => u,
         Err(msg) => return bad_request(msg),
@@ -192,6 +197,7 @@ pub async fn save_safety(
 
     let hwm_writes = match LoadedSettings::build_policy_grant_high_water_writes(
         &st.env,
+        &grant_hwm.persisted,
         &prepared.grant_high_water,
     ) {
         Ok(writes) => writes,

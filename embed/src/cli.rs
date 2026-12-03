@@ -382,18 +382,18 @@ const FETCH_BATCH_SQL: &str = r#"
         LIMIT $1
     )
     UPDATE images SET
-    status = 'processing'::process_status, attempt = attempt + 1, claimed_at = NOW()
+    status = 'processing'::process_status, attempt = attempt + 1, lease_gen = lease_gen + 1, claimed_at = NOW()
     FROM next_jobs WHERE images.id = next_jobs.id
-    RETURNING images.id, images.name, images.attempt
+    RETURNING images.id, images.name, images.lease_gen
 "#;
 
 const VERIFY_CLAIMED_LEASES_SQL: &str = r#"
     SELECT i.id
     FROM images i
-    JOIN unnest($1::BIGINT[], $2::INT[]) AS claimed(id, attempt)
+    JOIN unnest($1::BIGINT[], $2::BIGINT[]) AS claimed(id, lease_gen)
       ON claimed.id = i.id
     WHERE i.status = 'processing'::process_status
-      AND i.attempt = claimed.attempt
+      AND i.lease_gen = claimed.lease_gen
     ORDER BY i.id
     FOR NO KEY UPDATE OF i
 "#;
@@ -405,21 +405,67 @@ const COMPLETE_IMAGES_SQL: &str = r#"
         status = 'completed'::process_status,
         wd_min_persisted_score = $5,
         wd_vocab_digest = $6
-    FROM unnest($1::BIGINT[], $2::INT[], $3::halfvec[], $4::halfvec[])
-        AS embeddings(id, attempt, dinov3_embedding, clip_embedding)
+    FROM unnest($1::BIGINT[], $2::BIGINT[], $3::halfvec[], $4::halfvec[])
+        AS embeddings(id, lease_gen, dinov3_embedding, clip_embedding)
     WHERE embeddings.id = images.id
       AND images.status = 'processing'::process_status
-      AND images.attempt = embeddings.attempt
+      AND images.lease_gen = embeddings.lease_gen
 "#;
 
 const RESET_FAILED_IMAGES_SQL: &str = r#"
     UPDATE images
     SET status = 'pending'::process_status,
         claimed_at = NULL
-    FROM unnest($1::BIGINT[], $2::INT[]) AS claimed(id, attempt)
+    FROM unnest($1::BIGINT[], $2::BIGINT[]) AS claimed(id, lease_gen)
     WHERE claimed.id = images.id
       AND images.status = 'processing'::process_status
-      AND images.attempt = claimed.attempt
+      AND images.lease_gen = claimed.lease_gen
+"#;
+
+const SELECT_RETAG_BATCH_SQL: &str = r#"
+    SELECT i.id, i.name, i.content_version, i.lease_gen
+    FROM images i
+    WHERE i.status = 'completed'::process_status
+      AND i.id > $1
+      AND (
+          i.wd_min_persisted_score IS NULL
+          OR i.wd_min_persisted_score > $4
+          OR i.wd_vocab_digest IS DISTINCT FROM $5
+          OR (
+              SELECT COUNT(*)
+              FROM wd_tag_images wti
+              JOIN wd_tags wt ON wt.id = wti.wd_tag_id
+              WHERE wti.image_id = i.id
+                AND wt.name = ANY($2)
+          ) < $3
+      )
+    ORDER BY i.id ASC
+    LIMIT $6
+"#;
+
+const VERIFY_RETAG_SNAPSHOTS_SQL: &str = r#"
+    SELECT i.id
+    FROM images i
+    JOIN unnest($1::BIGINT[], $2::TEXT[], $3::BIGINT[])
+        AS expected(id, content_version, lease_gen)
+      ON expected.id = i.id
+    WHERE i.status = 'completed'::process_status
+      AND i.content_version IS NOT DISTINCT FROM expected.content_version
+      AND i.lease_gen = expected.lease_gen
+    ORDER BY i.id
+    FOR NO KEY UPDATE OF i
+"#;
+
+const UPDATE_RETAG_IMAGES_SQL: &str = r#"
+    UPDATE images
+    SET wd_min_persisted_score = $4,
+        wd_vocab_digest = $5
+    FROM unnest($1::BIGINT[], $2::TEXT[], $3::BIGINT[])
+        AS expected(id, content_version, lease_gen)
+    WHERE images.id = expected.id
+      AND images.status = 'completed'::process_status
+      AND images.content_version IS NOT DISTINCT FROM expected.content_version
+      AND images.lease_gen = expected.lease_gen
 "#;
 
 const RETAG_OUTSTANDING_COUNT_SQL: &str = r#"
@@ -444,11 +490,21 @@ const RETAG_READ_MAX_ATTEMPTS: usize = 3;
 const RETAG_READ_RETRY_BASE_DELAY: Duration = Duration::from_millis(200);
 const RETAG_MAX_SAMPLE_FAILED_IDS: usize = 20;
 
-/// Lease token claimed by `fetch_batch` and verified after locking inside `record`.
+/// Monotonic lease token claimed by `fetch_batch` and verified after locking inside `record`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct ClaimedLease {
     id: i64,
-    attempt: i32,
+    lease_gen: i64,
+}
+
+/// Snapshot captured when selecting a completed image for `run_retag_safety` and verified
+/// under row locks before writing backfilled tags so concurrent content replacements are
+/// never overwritten by stale inference results.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct RetagSnapshot {
+    id: i64,
+    content_version: Option<String>,
+    lease_gen: i64,
 }
 
 type InferenceOutput = (Vec<(&'static Tag, f32)>, Vec<f32>, Vec<f32>);
@@ -481,7 +537,7 @@ async fn fetch_batch(
             .collect::<Vec<_>>();
         let span = tracing::info_span!(parent: None, "claim", permits = claim, images = Empty);
 
-        let records: Vec<(i64, String, i32)> = sqlx::query_as(FETCH_BATCH_SQL)
+        let records: Vec<(i64, String, i64)> = sqlx::query_as(FETCH_BATCH_SQL)
             .bind(claim as i64)
             .bind(reclaim_after)
             .fetch_all(&pool)
@@ -496,8 +552,13 @@ async fn fetch_batch(
         let records = records
             .into_iter()
             .zip(trackers)
-            .map(|((id, name, attempt), tracker)| {
-                (ClaimedLease { id, attempt }, name, ticket.split(1), tracker)
+            .map(|((id, name, lease_gen), tracker)| {
+                (
+                    ClaimedLease { id, lease_gen },
+                    name,
+                    ticket.split(1),
+                    tracker,
+                )
             })
             .collect::<Vec<_>>();
         ticket.release();
@@ -755,20 +816,20 @@ fn check_batch_lengths(expected: usize, outputs: &[(&str, usize)]) -> anyhow::Re
 }
 
 /// Deduplicate a coalesced write batch by `image_id`, keeping the entry with the
-/// highest claimed `attempt` regardless of arrival order across async stages.
+/// strictly highest monotonic `lease_gen` regardless of arrival order across async stages.
 fn dedupe_record_batch<T>(
     batch: Vec<(ClaimedLease, Option<T>)>,
-) -> std::collections::BTreeMap<i64, (i32, Option<T>)> {
-    let mut deduped: std::collections::BTreeMap<i64, (i32, Option<T>)> =
+) -> std::collections::BTreeMap<i64, (i64, Option<T>)> {
+    let mut deduped: std::collections::BTreeMap<i64, (i64, Option<T>)> =
         std::collections::BTreeMap::new();
     for (lease, opt_out) in batch {
         match deduped.entry(lease.id) {
             std::collections::btree_map::Entry::Vacant(slot) => {
-                slot.insert((lease.attempt, opt_out));
+                slot.insert((lease.lease_gen, opt_out));
             }
             std::collections::btree_map::Entry::Occupied(mut slot) => {
-                if lease.attempt >= slot.get().0 {
-                    slot.insert((lease.attempt, opt_out));
+                if lease.lease_gen > slot.get().0 {
+                    slot.insert((lease.lease_gen, opt_out));
                 }
             }
         }
@@ -778,7 +839,7 @@ fn dedupe_record_batch<T>(
 
 struct CompletedWritePayload {
     completed_ids: Vec<i64>,
-    completed_attempts: Vec<i32>,
+    completed_lease_gens: Vec<i64>,
     wd_ids: Vec<i64>,
     tag_names: Vec<&'static str>,
     scores: Vec<f32>,
@@ -792,7 +853,7 @@ fn build_valid_completed_write_payload(
     valid_ids: &HashSet<i64>,
 ) -> CompletedWritePayload {
     let mut completed_ids = Vec::new();
-    let mut completed_attempts = Vec::new();
+    let mut completed_lease_gens = Vec::new();
     let mut wd_ids = Vec::new();
     let mut tag_names = Vec::new();
     let mut scores = Vec::new();
@@ -811,14 +872,14 @@ fn build_valid_completed_write_payload(
             scores.push(score);
         }
         completed_ids.push(lease.id);
-        completed_attempts.push(lease.attempt);
+        completed_lease_gens.push(lease.lease_gen);
         clip_embeddings.push(HalfVector::from_f32_slice(&clip_embedding));
         dino_embeddings.push(HalfVector::from_f32_slice(&dino_embedding));
     }
 
     CompletedWritePayload {
         completed_ids,
-        completed_attempts,
+        completed_lease_gens,
         wd_ids,
         tag_names,
         scores,
@@ -831,19 +892,19 @@ fn build_valid_completed_write_payload(
 fn filter_valid_failed_leases(
     candidates: &[ClaimedLease],
     valid_ids: &HashSet<i64>,
-) -> (Vec<i64>, Vec<i32>, usize) {
+) -> (Vec<i64>, Vec<i64>, usize) {
     let mut ids = Vec::new();
-    let mut attempts = Vec::new();
+    let mut lease_gens = Vec::new();
     let mut dropped_stale = 0usize;
     for lease in candidates {
         if valid_ids.contains(&lease.id) {
             ids.push(lease.id);
-            attempts.push(lease.attempt);
+            lease_gens.push(lease.lease_gen);
         } else {
             dropped_stale += 1;
         }
     }
-    (ids, attempts, dropped_stale)
+    (ids, lease_gens, dropped_stale)
 }
 
 #[tracing::instrument(skip_all, err)]
@@ -916,14 +977,14 @@ async fn record(
         let vocab_digest = Arc::clone(&vocab_digest);
         writes.spawn(
             async move {
-                // Deduplicate by image_id (keeping the highest claimed attempt per id) so a
-                // reclaimed duplicate in the same batch cannot trigger Postgres error 21000 on
-                // ON CONFLICT or let an older attempt overwrite a newer one.
+                // Deduplicate by image_id (keeping the strictly highest monotonic lease_gen per id)
+                // so a reclaimed or replaced duplicate in the same batch cannot trigger Postgres
+                // error 21000 on ON CONFLICT or let an older lease overwrite a newer one.
                 let deduped = dedupe_record_batch(res);
                 let mut completed_candidates = Vec::new();
                 let mut failed_candidates = Vec::new();
-                for (id, (attempt, opt_out)) in deduped {
-                    let lease = ClaimedLease { id, attempt };
+                for (id, (lease_gen, opt_out)) in deduped {
+                    let lease = ClaimedLease { id, lease_gen };
                     match opt_out {
                         Some(output) => completed_candidates.push((lease, output)),
                         None => failed_candidates.push(lease),
@@ -1014,11 +1075,11 @@ async fn record(
                         // Embeddings, status='completed', and Policy v3 tag coverage in ONE
                         // single UPDATE so `images` writes only one row version per batch
                         // (avoiding double HNSW writes and double facts_rev triggers), guarded
-                        // by the verified `(status = 'processing', attempt = claimed.attempt)`
+                        // by the verified `(status = 'processing', lease_gen = claimed.lease_gen)`
                         // lease token.
                         sqlx::query(COMPLETE_IMAGES_SQL)
                             .bind(&payload.completed_ids)
-                            .bind(&payload.completed_attempts)
+                            .bind(&payload.completed_lease_gens)
                             .bind(&payload.dino_embeddings)
                             .bind(&payload.clip_embeddings)
                             .bind(min_persisted_score)
@@ -1047,7 +1108,7 @@ async fn record(
                         .await?;
                     let valid_ids =
                         lock_and_verify_claimed_leases(&mut tx, &failed_candidates).await?;
-                    let (valid_failed_ids, valid_failed_attempts, dropped_stale) =
+                    let (valid_failed_ids, valid_failed_lease_gens, dropped_stale) =
                         filter_valid_failed_leases(&failed_candidates, &valid_ids);
                     if dropped_stale > 0 {
                         tracing::warn!(
@@ -1058,7 +1119,7 @@ async fn record(
                     if !valid_failed_ids.is_empty() {
                         sqlx::query(RESET_FAILED_IMAGES_SQL)
                             .bind(&valid_failed_ids)
-                            .bind(&valid_failed_attempts)
+                            .bind(&valid_failed_lease_gens)
                             .execute(&mut *tx)
                             .instrument(tracing::info_span!("reset failed images"))
                             .await?;
@@ -1138,28 +1199,8 @@ async fn lock_parent_posts_and_sibling_videos(
 }
 
 /// Acquire deterministic ascending row locks on parent `posts`, sibling `videos`,
-/// and target `images` before mutating tags or status so concurrent writers cannot
-/// deadlock on Policy v3 `facts_rev` trigger updates (Cycle 3 H9 / Cycle 4 I5).
-async fn lock_images_and_siblings_for_update(
-    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
-    image_ids: &[i64],
-) -> anyhow::Result<()> {
-    lock_parent_posts_and_sibling_videos(tx, image_ids).await?;
-
-    sqlx::query(
-        r#"SELECT id FROM images WHERE id = ANY($1::BIGINT[]) ORDER BY id FOR NO KEY UPDATE"#,
-    )
-    .bind(image_ids)
-    .execute(&mut **tx)
-    .instrument(tracing::info_span!("lock target images"))
-    .await?;
-
-    Ok(())
-}
-
-/// Acquire deterministic ascending row locks on parent `posts`, sibling `videos`,
 /// and still-active claimed `images`, returning the subset of image IDs whose
-/// `(status = 'processing', attempt = claimed_attempt)` lease is still valid.
+/// `(status = 'processing', lease_gen = claimed_lease_gen)` lease is still valid.
 async fn lock_and_verify_claimed_leases(
     tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
     leases: &[ClaimedLease],
@@ -1168,18 +1209,103 @@ async fn lock_and_verify_claimed_leases(
         return Ok(HashSet::new());
     }
     let ids: Vec<i64> = leases.iter().map(|lease| lease.id).collect();
-    let attempts: Vec<i32> = leases.iter().map(|lease| lease.attempt).collect();
+    let lease_gens: Vec<i64> = leases.iter().map(|lease| lease.lease_gen).collect();
 
     lock_parent_posts_and_sibling_videos(tx, &ids).await?;
 
     let valid_ids: Vec<i64> = sqlx::query_scalar(VERIFY_CLAIMED_LEASES_SQL)
         .bind(&ids)
-        .bind(&attempts)
+        .bind(&lease_gens)
         .fetch_all(&mut **tx)
         .instrument(tracing::info_span!("lock and verify claimed images"))
         .await?;
 
     Ok(valid_ids.into_iter().collect())
+}
+
+/// Acquire deterministic ascending row locks on parent `posts`, sibling `videos`,
+/// and still-unchanged `completed` `images` for `run_retag_safety`, returning the
+/// subset of image IDs whose `(status = 'completed', content_version, lease_gen)`
+/// snapshot still matches what was selected before downloading and inference.
+async fn lock_and_verify_retag_snapshots(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    snapshots: &[RetagSnapshot],
+) -> anyhow::Result<HashSet<i64>> {
+    if snapshots.is_empty() {
+        return Ok(HashSet::new());
+    }
+    let ids: Vec<i64> = snapshots.iter().map(|snap| snap.id).collect();
+    let content_versions: Vec<Option<String>> = snapshots
+        .iter()
+        .map(|snap| snap.content_version.clone())
+        .collect();
+    let lease_gens: Vec<i64> = snapshots.iter().map(|snap| snap.lease_gen).collect();
+
+    lock_parent_posts_and_sibling_videos(tx, &ids).await?;
+
+    let valid_ids: Vec<i64> = sqlx::query_scalar(VERIFY_RETAG_SNAPSHOTS_SQL)
+        .bind(&ids)
+        .bind(&content_versions)
+        .bind(&lease_gens)
+        .fetch_all(&mut **tx)
+        .instrument(tracing::info_span!("lock and verify retag snapshots"))
+        .await?;
+
+    Ok(valid_ids.into_iter().collect())
+}
+
+struct RetagWritePayload {
+    valid_ids: Vec<i64>,
+    valid_content_versions: Vec<Option<String>>,
+    valid_lease_gens: Vec<i64>,
+    wd_ids: Vec<i64>,
+    tag_names: Vec<&'static str>,
+    scores: Vec<f32>,
+    dropped_stale: usize,
+}
+
+fn build_valid_retag_write_payload(
+    candidates: Vec<(RetagSnapshot, Vec<(&'static Tag, f32)>)>,
+    valid_ids: &HashSet<i64>,
+) -> RetagWritePayload {
+    let mut kept_ids = Vec::new();
+    let mut kept_versions = Vec::new();
+    let mut kept_lease_gens = Vec::new();
+    let mut wd_ids = Vec::new();
+    let mut tag_names = Vec::new();
+    let mut scores = Vec::new();
+    let mut dropped_stale = 0usize;
+
+    for (snap, img_tags) in candidates {
+        if !valid_ids.contains(&snap.id) {
+            dropped_stale += 1;
+            continue;
+        }
+        for (tag, score) in img_tags {
+            wd_ids.push(snap.id);
+            tag_names.push(tag.name.as_str());
+            scores.push(score);
+        }
+        kept_ids.push(snap.id);
+        kept_versions.push(snap.content_version);
+        kept_lease_gens.push(snap.lease_gen);
+    }
+
+    RetagWritePayload {
+        valid_ids: kept_ids,
+        valid_content_versions: kept_versions,
+        valid_lease_gens: kept_lease_gens,
+        wd_ids,
+        tag_names,
+        scores,
+        dropped_stale,
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RetagCompletion {
+    Completed { outstanding: u64 },
+    Interrupted,
 }
 
 #[derive(Debug, Default, PartialEq, Eq)]
@@ -1210,12 +1336,8 @@ impl RetagFailures {
         self.read_errors + self.decode_errors
     }
 
-    fn finish(self, processed: u64, outstanding: Option<u64>) -> anyhow::Result<()> {
+    fn finish(self, processed: u64, completion: RetagCompletion) -> anyhow::Result<()> {
         let failed = self.total_failed();
-        let outstanding_count = outstanding.unwrap_or(0);
-        if failed == 0 && outstanding_count == 0 {
-            return Ok(());
-        }
         let sample_suffix = if self.sample_ids.is_empty() {
             String::new()
         } else if (self.sample_ids.len() as u64) < failed {
@@ -1227,14 +1349,15 @@ impl RetagFailures {
         } else {
             format!("; failed image IDs: {:?}", self.sample_ids)
         };
-        match outstanding {
-            Some(rem) => bail!(
-                "retag-safety incomplete: processed={processed}, failed={failed} (read_errors={}, decode_errors={}), outstanding={rem}{sample_suffix}",
+        match completion {
+            RetagCompletion::Completed { outstanding: 0 } if failed == 0 => Ok(()),
+            RetagCompletion::Completed { outstanding } => bail!(
+                "retag-safety incomplete: processed={processed}, failed={failed} (read_errors={}, decode_errors={}), outstanding={outstanding}{sample_suffix}",
                 self.read_errors,
                 self.decode_errors
             ),
-            None => bail!(
-                "retag-safety incomplete: processed={processed}, failed={failed} (read_errors={}, decode_errors={}){sample_suffix}",
+            RetagCompletion::Interrupted => bail!(
+                "retag-safety interrupted by cancellation: processed={processed}, failed={failed} (read_errors={}, decode_errors={}){sample_suffix}",
                 self.read_errors,
                 self.decode_errors
             ),
@@ -1279,19 +1402,20 @@ where
 
 async fn load_retag_batch(
     op: &Operator,
-    rows: Vec<(i64, String)>,
+    rows: Vec<(RetagSnapshot, String)>,
     max_read_attempts: usize,
     retry_base_delay: Duration,
     cancel: &CancellationToken,
     failures: &mut RetagFailures,
-) -> anyhow::Result<(Vec<i64>, Vec<Vec<f32>>)> {
-    let mut batch_ids = Vec::with_capacity(rows.len());
+) -> anyhow::Result<(Vec<RetagSnapshot>, Vec<Vec<f32>>)> {
+    let mut batch_snapshots = Vec::with_capacity(rows.len());
     let mut batch_inputs = Vec::with_capacity(rows.len());
 
-    for (id, name) in rows {
+    for (snapshot, name) in rows {
         if cancel.is_cancelled() {
             break;
         }
+        let id = snapshot.id;
         let buf = match retry_transient_read(
             || read_webp(op, &name),
             max_read_attempts,
@@ -1314,7 +1438,7 @@ async fn load_retag_batch(
             .await?
         {
             Ok(hwc) => {
-                batch_ids.push(id);
+                batch_snapshots.push(snapshot);
                 batch_inputs.push(hwc);
             }
             Err(e) => {
@@ -1324,7 +1448,7 @@ async fn load_retag_batch(
         }
     }
 
-    Ok((batch_ids, batch_inputs))
+    Ok((batch_snapshots, batch_inputs))
 }
 
 #[derive(Debug, Clone)]
@@ -1364,44 +1488,38 @@ async fn run_retag_safety(
             break;
         }
 
-        let rows: Vec<(i64, String)> = sqlx::query_as(
-            r#"
-            SELECT i.id, i.name
-            FROM images i
-            WHERE i.status = 'completed'::process_status
-              AND i.id > $1
-              AND (
-                  i.wd_min_persisted_score IS NULL
-                  OR i.wd_min_persisted_score > $4
-                  OR i.wd_vocab_digest IS DISTINCT FROM $5
-                  OR (
-                      SELECT COUNT(*)
-                      FROM wd_tag_images wti
-                      JOIN wd_tags wt ON wt.id = wti.wd_tag_id
-                      WHERE wti.image_id = i.id
-                        AND wt.name = ANY($2)
-                  ) < $3
-              )
-            ORDER BY i.id ASC
-            LIMIT $6
-            "#,
-        )
-        .bind(last_id)
-        .bind(&rating_names)
-        .bind(rating_names.len() as i64)
-        .bind(params.min_persisted_score)
-        .bind(params.vocab_digest.as_str())
-        .bind(params.batch_size as i64)
-        .fetch_all(&pool)
-        .await?;
+        let raw_rows: Vec<(i64, String, Option<String>, i64)> =
+            sqlx::query_as(SELECT_RETAG_BATCH_SQL)
+                .bind(last_id)
+                .bind(&rating_names)
+                .bind(rating_names.len() as i64)
+                .bind(params.min_persisted_score)
+                .bind(params.vocab_digest.as_str())
+                .bind(params.batch_size as i64)
+                .fetch_all(&pool)
+                .await?;
 
-        if rows.is_empty() {
+        if raw_rows.is_empty() {
             break;
         }
 
-        last_id = rows.last().map(|(id, _)| *id).unwrap_or(last_id);
+        let rows: Vec<(RetagSnapshot, String)> = raw_rows
+            .into_iter()
+            .map(|(id, name, content_version, lease_gen)| {
+                (
+                    RetagSnapshot {
+                        id,
+                        content_version,
+                        lease_gen,
+                    },
+                    name,
+                )
+            })
+            .collect();
 
-        let (batch_ids, batch_inputs) = load_retag_batch(
+        last_id = rows.last().map(|(snap, _)| snap.id).unwrap_or(last_id);
+
+        let (batch_snapshots, batch_inputs) = load_retag_batch(
             &op,
             rows,
             RETAG_READ_MAX_ATTEMPTS,
@@ -1411,7 +1529,7 @@ async fn run_retag_safety(
         )
         .await?;
 
-        if batch_ids.is_empty() {
+        if batch_snapshots.is_empty() {
             continue;
         }
 
@@ -1430,30 +1548,34 @@ async fn run_retag_safety(
         .await?;
         wd_tagger_session = session_back;
         let inferred = inferred?;
-        check_batch_lengths(batch_ids.len(), &[("WD-Tagger", inferred.len())])?;
-
-        let mut wd_ids: Vec<i64> = Vec::new();
-        let mut tag_names: Vec<&str> = Vec::new();
-        let mut scores: Vec<f32> = Vec::new();
-
-        for (id, img_tags) in batch_ids.iter().copied().zip(inferred) {
-            for (tag, score) in img_tags {
-                wd_ids.push(id);
-                tag_names.push(tag.name.as_str());
-                scores.push(score);
-            }
-        }
+        check_batch_lengths(batch_snapshots.len(), &[("WD-Tagger", inferred.len())])?;
 
         let mut tx = pool.begin().await?;
-        lock_images_and_siblings_for_update(&mut tx, &batch_ids).await?;
-        // Atomically replace all WD-Tagger scores for every retagged image in this batch
+        let valid_ids = lock_and_verify_retag_snapshots(&mut tx, &batch_snapshots).await?;
+        let payload = build_valid_retag_write_payload(
+            batch_snapshots.into_iter().zip(inferred).collect(),
+            &valid_ids,
+        );
+        if payload.dropped_stale > 0 {
+            tracing::warn!(
+                dropped_stale = payload.dropped_stale,
+                "retag-safety: skipping stale or replaced images"
+            );
+        }
+
+        if payload.valid_ids.is_empty() {
+            tx.rollback().await?;
+            continue;
+        }
+
+        // Atomically replace all WD-Tagger scores for every verified image in this batch
         // so stale high scores that now fall below `min_persisted_score` never remain active!
         sqlx::query("DELETE FROM wd_tag_images WHERE image_id = ANY($1::BIGINT[])")
-            .bind(&batch_ids)
+            .bind(&payload.valid_ids)
             .execute(&mut *tx)
             .await?;
 
-        if !tag_names.is_empty() {
+        if !payload.tag_names.is_empty() {
             sqlx::query(
                 r#"
                 INSERT INTO wd_tags (name)
@@ -1463,7 +1585,7 @@ async fn run_retag_safety(
                 ON CONFLICT DO NOTHING
                 "#,
             )
-            .bind(&tag_names)
+            .bind(&payload.tag_names)
             .execute(&mut *tx)
             .await?;
 
@@ -1477,41 +1599,42 @@ async fn run_retag_safety(
                 SET score = EXCLUDED.score
                 "#,
             )
-            .bind(&wd_ids)
-            .bind(&tag_names)
-            .bind(&scores)
+            .bind(&payload.wd_ids)
+            .bind(&payload.tag_names)
+            .bind(&payload.scores)
             .execute(&mut *tx)
             .await?;
         }
 
-        sqlx::query(
-            r#"
-            UPDATE images
-            SET wd_min_persisted_score = $2,
-                wd_vocab_digest = $3
-            WHERE id = ANY($1::BIGINT[])
-            "#,
-        )
-        .bind(&batch_ids)
-        .bind(params.min_persisted_score)
-        .bind(params.vocab_digest.as_str())
-        .execute(&mut *tx)
-        .await?;
+        sqlx::query(UPDATE_RETAG_IMAGES_SQL)
+            .bind(&payload.valid_ids)
+            .bind(&payload.valid_content_versions)
+            .bind(&payload.valid_lease_gens)
+            .bind(params.min_persisted_score)
+            .bind(params.vocab_digest.as_str())
+            .execute(&mut *tx)
+            .await?;
 
         tx.commit().await?;
 
-        processed += batch_ids.len() as u64;
+        processed += payload.valid_ids.len() as u64;
         tracing::info!(
             processed,
             last_id,
-            batch = batch_ids.len(),
+            batch = payload.valid_ids.len(),
+            dropped_stale = payload.dropped_stale,
             failed = failures.total_failed(),
             "retag-safety batch updated"
         );
     }
 
-    let outstanding = if cancel.is_cancelled() {
-        None
+    let completion = if cancel.is_cancelled() {
+        tracing::warn!(
+            processed,
+            failed = failures.total_failed(),
+            "retag-safety backfill interrupted before completion"
+        );
+        RetagCompletion::Interrupted
     } else {
         let count: i64 = sqlx::query_scalar(RETAG_OUTSTANDING_COUNT_SQL)
             .bind(&rating_names)
@@ -1520,14 +1643,14 @@ async fn run_retag_safety(
             .bind(params.vocab_digest.as_str())
             .fetch_one(&pool)
             .await?;
-        Some(u64::try_from(count).unwrap_or(0))
+        let outstanding = u64::try_from(count).unwrap_or(0);
+        if failures.total_failed() == 0 && outstanding == 0 {
+            tracing::info!(processed, "retag-safety backfill complete");
+        }
+        RetagCompletion::Completed { outstanding }
     };
 
-    if failures.total_failed() == 0 && outstanding.unwrap_or(0) == 0 {
-        tracing::info!(processed, "retag-safety backfill complete");
-    }
-
-    failures.finish(processed, outstanding)
+    failures.finish(processed, completion)
 }
 
 #[cfg(test)]
@@ -1601,18 +1724,18 @@ mod tests {
     }
 
     #[test]
-    fn dedupe_record_batch_keeps_highest_claimed_attempt_regardless_of_order() {
-        // Newer attempt arrives BEFORE stale attempt (reordered by concurrent download/decode):
+    fn dedupe_record_batch_keeps_highest_monotonic_lease_gen_regardless_of_order() {
+        // Newer lease_gen arrives BEFORE stale lease_gen (reordered by concurrent download/decode):
         let batch = vec![
-            (ClaimedLease { id: 10, attempt: 3 }, Some("new")),
-            (ClaimedLease { id: 10, attempt: 2 }, None),
-            (ClaimedLease { id: 20, attempt: 1 }, Some("old")),
-            (ClaimedLease { id: 20, attempt: 2 }, None),
-            (ClaimedLease { id: 30, attempt: 1 }, Some("only")),
+            (ClaimedLease { id: 10, lease_gen: 3 }, Some("new")),
+            (ClaimedLease { id: 10, lease_gen: 1 }, None),
+            (ClaimedLease { id: 20, lease_gen: 1 }, Some("old")),
+            (ClaimedLease { id: 20, lease_gen: 3 }, None),
+            (ClaimedLease { id: 30, lease_gen: 1 }, Some("only")),
         ];
         let deduped = dedupe_record_batch(batch);
         assert_eq!(deduped.get(&10), Some(&(3, Some("new"))));
-        assert_eq!(deduped.get(&20), Some(&(2, None)));
+        assert_eq!(deduped.get(&20), Some(&(3, None)));
         assert_eq!(deduped.get(&30), Some(&(1, Some("only"))));
     }
 
@@ -1622,23 +1745,23 @@ mod tests {
         let tags: &'static [Tag] = wd_tagger::parse_tags_csv(csv.as_bytes()).unwrap().leak();
         let candidates = vec![
             (
-                ClaimedLease { id: 1, attempt: 1 },
+                ClaimedLease { id: 1, lease_gen: 1 },
                 (vec![(&tags[0], 0.9)], vec![1.0; 2], vec![2.0; 2]),
             ),
             (
-                ClaimedLease { id: 2, attempt: 2 },
+                ClaimedLease { id: 2, lease_gen: 3 },
                 (vec![(&tags[1], 0.8)], vec![3.0; 2], vec![4.0; 2]),
             ),
             (
-                ClaimedLease { id: 3, attempt: 1 },
+                ClaimedLease { id: 3, lease_gen: 1 },
                 (vec![(&tags[0], 0.7)], vec![5.0; 2], vec![6.0; 2]),
             ),
         ];
-        // Only image 2 still holds a valid lease; images 1 & 3 were reclaimed or completed.
+        // Only image 2 still holds a valid lease; images 1 & 3 were reclaimed or replaced.
         let valid_ids = HashSet::from([2]);
         let payload = build_valid_completed_write_payload(candidates, &valid_ids);
         assert_eq!(payload.completed_ids, vec![2]);
-        assert_eq!(payload.completed_attempts, vec![2]);
+        assert_eq!(payload.completed_lease_gens, vec![3]);
         assert_eq!(payload.wd_ids, vec![2]);
         assert_eq!(payload.tag_names, vec!["1girl"]);
         assert_eq!(payload.scores, vec![0.8]);
@@ -1647,27 +1770,71 @@ mod tests {
         assert_eq!(payload.dropped_stale, 2);
 
         let failed_candidates = vec![
-            ClaimedLease { id: 10, attempt: 1 },
-            ClaimedLease { id: 11, attempt: 2 },
+            ClaimedLease { id: 10, lease_gen: 1 },
+            ClaimedLease { id: 11, lease_gen: 3 },
         ];
-        let (valid_failed_ids, valid_failed_attempts, dropped) =
+        let (valid_failed_ids, valid_failed_lease_gens, dropped) =
             filter_valid_failed_leases(&failed_candidates, &HashSet::from([11]));
         assert_eq!(valid_failed_ids, vec![11]);
-        assert_eq!(valid_failed_attempts, vec![2]);
+        assert_eq!(valid_failed_lease_gens, vec![3]);
         assert_eq!(dropped, 1);
     }
 
     #[test]
-    fn lease_sql_statements_return_and_verify_attempt_token() {
-        assert!(FETCH_BATCH_SQL.contains("RETURNING images.id, images.name, images.attempt"));
+    fn retag_payload_filters_out_replaced_images_and_sql_fences_version_and_lease_gen() {
+        let csv = "tag_id,name,category,count\n0,general,9,100\n1,explicit,9,100\n";
+        let tags: &'static [Tag] = wd_tagger::parse_tags_csv(csv.as_bytes()).unwrap().leak();
+        let candidates = vec![
+            (
+                RetagSnapshot {
+                    id: 1,
+                    content_version: Some("v1".into()),
+                    lease_gen: 1,
+                },
+                vec![(&tags[0], 0.95)],
+            ),
+            (
+                RetagSnapshot {
+                    id: 2,
+                    content_version: None,
+                    lease_gen: 4,
+                },
+                vec![(&tags[1], 0.88)],
+            ),
+        ];
+        // Image 1 was replaced mid-backfill (only image 2 passed snapshot verification).
+        let payload = build_valid_retag_write_payload(candidates, &HashSet::from([2]));
+        assert_eq!(payload.valid_ids, vec![2]);
+        assert_eq!(payload.valid_content_versions, vec![None]);
+        assert_eq!(payload.valid_lease_gens, vec![4]);
+        assert_eq!(payload.wd_ids, vec![2]);
+        assert_eq!(payload.tag_names, vec!["explicit"]);
+        assert_eq!(payload.scores, vec![0.88]);
+        assert_eq!(payload.dropped_stale, 1);
+
+        assert!(SELECT_RETAG_BATCH_SQL.contains("SELECT i.id, i.name, i.content_version, i.lease_gen"));
+        assert!(VERIFY_RETAG_SNAPSHOTS_SQL.contains("i.status = 'completed'::process_status"));
+        assert!(VERIFY_RETAG_SNAPSHOTS_SQL.contains("i.content_version IS NOT DISTINCT FROM expected.content_version"));
+        assert!(VERIFY_RETAG_SNAPSHOTS_SQL.contains("i.lease_gen = expected.lease_gen"));
+        assert!(VERIFY_RETAG_SNAPSHOTS_SQL.contains("ORDER BY i.id"));
+        assert!(VERIFY_RETAG_SNAPSHOTS_SQL.contains("FOR NO KEY UPDATE OF i"));
+        assert!(UPDATE_RETAG_IMAGES_SQL.contains("images.status = 'completed'::process_status"));
+        assert!(UPDATE_RETAG_IMAGES_SQL.contains("images.content_version IS NOT DISTINCT FROM expected.content_version"));
+        assert!(UPDATE_RETAG_IMAGES_SQL.contains("images.lease_gen = expected.lease_gen"));
+    }
+
+    #[test]
+    fn lease_sql_statements_return_and_verify_monotonic_lease_gen_token() {
+        assert!(FETCH_BATCH_SQL.contains("lease_gen = lease_gen + 1"));
+        assert!(FETCH_BATCH_SQL.contains("RETURNING images.id, images.name, images.lease_gen"));
         assert!(VERIFY_CLAIMED_LEASES_SQL.contains("i.status = 'processing'::process_status"));
-        assert!(VERIFY_CLAIMED_LEASES_SQL.contains("i.attempt = claimed.attempt"));
+        assert!(VERIFY_CLAIMED_LEASES_SQL.contains("i.lease_gen = claimed.lease_gen"));
         assert!(VERIFY_CLAIMED_LEASES_SQL.contains("ORDER BY i.id"));
         assert!(VERIFY_CLAIMED_LEASES_SQL.contains("FOR NO KEY UPDATE"));
         assert!(COMPLETE_IMAGES_SQL.contains("images.status = 'processing'::process_status"));
-        assert!(COMPLETE_IMAGES_SQL.contains("images.attempt = embeddings.attempt"));
+        assert!(COMPLETE_IMAGES_SQL.contains("images.lease_gen = embeddings.lease_gen"));
         assert!(RESET_FAILED_IMAGES_SQL.contains("images.status = 'processing'::process_status"));
-        assert!(RESET_FAILED_IMAGES_SQL.contains("images.attempt = claimed.attempt"));
+        assert!(RESET_FAILED_IMAGES_SQL.contains("images.lease_gen = claimed.lease_gen"));
     }
 
     #[tokio::test]
@@ -1771,12 +1938,33 @@ mod tests {
         std::fs::write(root.path().join("corrupt.webp"), b"not a valid image")?;
 
         let rows = vec![
-            (101, "good".to_string()),
-            (102, "missing".to_string()),
-            (103, "corrupt".to_string()),
+            (
+                RetagSnapshot {
+                    id: 101,
+                    content_version: Some("v1".into()),
+                    lease_gen: 1,
+                },
+                "good".to_string(),
+            ),
+            (
+                RetagSnapshot {
+                    id: 102,
+                    content_version: Some("v1".into()),
+                    lease_gen: 1,
+                },
+                "missing".to_string(),
+            ),
+            (
+                RetagSnapshot {
+                    id: 103,
+                    content_version: None,
+                    lease_gen: 2,
+                },
+                "corrupt".to_string(),
+            ),
         ];
         let mut failures = RetagFailures::default();
-        let (batch_ids, batch_inputs) = load_retag_batch(
+        let (batch_snapshots, batch_inputs) = load_retag_batch(
             &op,
             rows,
             2,
@@ -1786,14 +1974,24 @@ mod tests {
         )
         .await?;
 
-        assert_eq!(batch_ids, vec![101]);
+        assert_eq!(
+            batch_snapshots,
+            vec![RetagSnapshot {
+                id: 101,
+                content_version: Some("v1".into()),
+                lease_gen: 1,
+            }]
+        );
         assert_eq!(batch_inputs.len(), 1);
         assert_eq!(failures.read_errors, 1);
         assert_eq!(failures.decode_errors, 1);
         assert_eq!(failures.total_failed(), 2);
         assert_eq!(failures.sample_ids, vec![102, 103]);
 
-        let err = failures.finish(1, Some(2)).unwrap_err().to_string();
+        let err = failures
+            .finish(1, RetagCompletion::Completed { outstanding: 2 })
+            .unwrap_err()
+            .to_string();
         assert!(err.contains("processed=1"), "{err}");
         assert!(err.contains("failed=2"), "{err}");
         assert!(err.contains("read_errors=1"), "{err}");
@@ -1803,14 +2001,25 @@ mod tests {
 
         // Outstanding rows alone (even with 0 read/decode errors) must also fail
         let rem_err = RetagFailures::default()
-            .finish(5, Some(1))
+            .finish(5, RetagCompletion::Completed { outstanding: 1 })
             .unwrap_err()
             .to_string();
         assert!(rem_err.contains("outstanding=1"), "{rem_err}");
 
         // Clean run with 0 failures and 0 outstanding succeeds
-        assert!(RetagFailures::default().finish(5, Some(0)).is_ok());
-        assert!(RetagFailures::default().finish(5, None).is_ok());
+        assert!(
+            RetagFailures::default()
+                .finish(5, RetagCompletion::Completed { outstanding: 0 })
+                .is_ok()
+        );
+
+        // Cancelled run with 0 errors must still fail as interrupted
+        let cancel_err = RetagFailures::default()
+            .finish(5, RetagCompletion::Interrupted)
+            .unwrap_err()
+            .to_string();
+        assert!(cancel_err.contains("interrupted"), "{cancel_err}");
+        assert!(cancel_err.contains("processed=5"), "{cancel_err}");
         Ok(())
     }
 }
