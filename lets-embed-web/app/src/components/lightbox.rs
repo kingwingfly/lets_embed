@@ -14,11 +14,55 @@ use leptos::{ev, html, prelude::*};
 use leptos_router::{NavigateOptions, hooks::use_navigate};
 use leptos_use_element_size::{UseElementSizeReturn, use_element_size};
 use leptos_use_event_listener::use_event_listener;
-use leptos_use_intersection_observer::use_intersection_observer;
+use leptos_use_intersection_observer::{
+    UseIntersectionObserverOptions, use_intersection_observer_with_options,
+};
 use lets_embed_ui::{ContentMaskCard, DensityPicker, GalleryMask, ReportTargetKind, use_toast_store};
 use search_types::{MediaKind, PostMeta, ProjectedImage, ProjectedVideo};
 
 const PAGE: usize = 20;
+const LIGHTBOX_INTERSECTION_ROOT_MARGIN: &str = "0px 0px 240px 0px";
+#[cfg(any(feature = "hydrate", test))]
+const LIGHTBOX_PRELOAD_MARGIN_PX: f64 = 300.0;
+
+/// Compute the next visible image batch count when the lazy-load sentinel is
+/// inside (or within `preload_margin_px` below) the scroll container's visible
+/// bottom edge and more loaded images remain hidden.
+///
+/// Keeping `LIGHTBOX_PRELOAD_MARGIN_PX` (300 px) strictly larger than
+/// `LIGHTBOX_INTERSECTION_ROOT_MARGIN` (240 px) guarantees hysteresis: once
+/// fill-checking stops, the sentinel sits past the `IntersectionObserver`
+/// trigger zone so subsequent scrolling cleanly re-triggers it.
+#[cfg(any(feature = "hydrate", test))]
+fn next_visible_after_layout(
+    visible: usize,
+    loaded_len: usize,
+    container_width: f64,
+    container_height: f64,
+    container_bottom: f64,
+    sentinel_top: f64,
+    preload_margin_px: f64,
+) -> Option<usize> {
+    if visible >= loaded_len {
+        return None;
+    }
+    if !(container_width.is_finite()
+        && container_height.is_finite()
+        && container_bottom.is_finite()
+        && sentinel_top.is_finite()
+        && preload_margin_px.is_finite())
+    {
+        return None;
+    }
+    if container_width <= 0.0 || container_height <= 0.0 || preload_margin_px < 0.0 {
+        return None;
+    }
+    if sentinel_top <= container_bottom + preload_margin_px {
+        Some(visible.saturating_add(PAGE).min(loaded_len))
+    } else {
+        None
+    }
+}
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 struct LightboxImageKey {
@@ -204,17 +248,6 @@ pub fn Lightbox(post: PostItem, lightbox: RwSignal<Option<PostItem>>) -> impl In
         {
             e.prevent_default();
             lightbox.set(None);
-        }
-    });
-
-    use_intersection_observer([sentinel], move |entries, _| {
-        if !entries[0].is_intersecting() {
-            return;
-        }
-        let cur = visible.get_untracked();
-        let loaded_len = images_sig.with_untracked(Vec::len);
-        if cur < loaded_len {
-            visible.set((cur + PAGE).min(loaded_len));
         }
     });
 
@@ -470,8 +503,11 @@ pub fn Lightbox(post: PostItem, lightbox: RwSignal<Option<PostItem>>) -> impl In
 
     let album_scroll_el = NodeRef::<html::Div>::new();
     let UseElementSizeReturn {
-        width: album_width, ..
+        width: album_width,
+        height: album_height,
     } = use_element_size(album_scroll_el);
+    #[cfg(not(feature = "hydrate"))]
+    let _ = album_height;
     let col_count = Memo::new(move |_| {
         let cur_density = density.get();
         let measured = album_width.get();
@@ -490,6 +526,94 @@ pub fn Lightbox(post: PostItem, lightbox: RwSignal<Option<PostItem>>) -> impl In
         let cols = col_count.get();
         images_sig.with(|imgs| layout_image_masonry(&imgs[..v.min(imgs.len())], cols))
     });
+
+    // Coalesced post-layout check: after each render, resize, density change,
+    // or async album load, advance `visible` by one batch per animation frame
+    // while the sentinel stays inside (or within the preload margin of)
+    // `album_scroll_el`. Without this, an initial batch shorter than the
+    // viewport cannot scroll and `IntersectionObserver` never fires a fresh
+    // transition once the sentinel is already intersecting.
+    #[cfg(feature = "hydrate")]
+    let pending_fill_raf = StoredValue::new_local(None::<AnimationFrameRequestHandle>);
+    #[cfg(feature = "hydrate")]
+    on_cleanup(move || {
+        if let Some(handle) = pending_fill_raf.try_update_value(Option::take).flatten() {
+            handle.cancel();
+        }
+    });
+    #[cfg(feature = "hydrate")]
+    let schedule_fill_check = move || {
+        let already_pending = pending_fill_raf
+            .try_with_value(Option::is_some)
+            .unwrap_or(true);
+        if already_pending {
+            return;
+        }
+        if let Ok(handle) = request_animation_frame_with_handle(move || {
+            let _ = pending_fill_raf.try_update_value(|slot| {
+                *slot = None;
+            });
+            let Some(cur) = visible.try_get_untracked() else {
+                return;
+            };
+            let Some(loaded_len) = images_sig.try_with_untracked(Vec::len) else {
+                return;
+            };
+            if cur >= loaded_len {
+                return;
+            }
+            let (Some(scroll_el), Some(sentinel_el)) = (
+                album_scroll_el.try_get_untracked().flatten(),
+                sentinel.try_get_untracked().flatten(),
+            ) else {
+                return;
+            };
+            let container_rect = scroll_el.get_bounding_client_rect();
+            let sentinel_rect = sentinel_el.get_bounding_client_rect();
+            if let Some(next_visible) = next_visible_after_layout(
+                cur,
+                loaded_len,
+                container_rect.width(),
+                container_rect.height(),
+                container_rect.bottom(),
+                sentinel_rect.top(),
+                LIGHTBOX_PRELOAD_MARGIN_PX,
+            ) {
+                let _ = visible.try_set(next_visible);
+            }
+        }) {
+            let _ = pending_fill_raf.try_update_value(|slot| {
+                *slot = Some(handle);
+            });
+        }
+    };
+
+    #[cfg(feature = "hydrate")]
+    Effect::new(move |_| {
+        let cur = visible.get();
+        let loaded_len = images_sig.with(Vec::len);
+        let _cols = col_count.get();
+        let _w = album_width.get();
+        let _h = album_height.get();
+        let has_scroll = album_scroll_el.get().is_some();
+        let has_sentinel = sentinel.get().is_some();
+        if has_scroll && has_sentinel && cur < loaded_len {
+            schedule_fill_check();
+        }
+    });
+
+    use_intersection_observer_with_options(
+        [sentinel],
+        move |entries, _| {
+            if entries.last().is_some_and(|e| e.is_intersecting()) {
+                #[cfg(feature = "hydrate")]
+                schedule_fill_check();
+            }
+        },
+        UseIntersectionObserverOptions::default()
+            .root(Some(album_scroll_el))
+            .root_margin(LIGHTBOX_INTERSECTION_ROOT_MARGIN),
+    );
 
     view! {
         <div
@@ -595,7 +719,13 @@ pub fn Lightbox(post: PostItem, lightbox: RwSignal<Option<PostItem>>) -> impl In
             >
                 <div
                     node_ref=album_scroll_el
-                    class="web-lightbox-images flex-[2] min-w-0 overflow-y-auto overscroll-contain"
+                    class="web-lightbox-images flex-[2] min-w-0 min-h-0 overflow-y-auto overscroll-contain"
+                    on:scroll=move |_| {
+                        #[cfg(feature = "hydrate")]
+                        if visible.get_untracked() < images_sig.with_untracked(Vec::len) {
+                            schedule_fill_check();
+                        }
+                    }
                 >
                     <div class="flex items-start gap-2 w-full">
                         <For
@@ -791,7 +921,7 @@ pub fn Lightbox(post: PostItem, lightbox: RwSignal<Option<PostItem>>) -> impl In
                 </div>
 
                 {move || has_videos().then(|| view! {
-                    <div class="flex-1 min-w-0 overflow-y-auto overscroll-contain">
+                    <div class="flex-1 min-w-0 min-h-0 overflow-y-auto overscroll-contain">
                         <div class="grid grid-cols-1 gap-2">
                             {render_videos}
                         </div>
@@ -841,4 +971,135 @@ async fn fetch_post_meta(post_id: i64) -> Result<PostMeta, ServerFnError> {
 fn pinned_path() {
     use leptos::server_fn::ServerFn;
     assert_eq!(FetchPostMeta::PATH, "/api/fetch_post_meta");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{LIGHTBOX_PRELOAD_MARGIN_PX, PAGE, next_visible_after_layout};
+
+    #[test]
+    fn reveals_next_batch_when_short_first_batch_cannot_fill_container() {
+        // Container spans y=60..960 (height 900); first batch ends at y=420 so
+        // the sentinel is well above the bottom edge and the pane cannot scroll.
+        assert_eq!(
+            next_visible_after_layout(
+                PAGE,
+                65,
+                1200.0,
+                900.0,
+                960.0,
+                420.0,
+                LIGHTBOX_PRELOAD_MARGIN_PX,
+            ),
+            Some(PAGE * 2)
+        );
+        // Subsequent batch still fits inside the preload margin and clamps to total.
+        assert_eq!(
+            next_visible_after_layout(
+                PAGE * 3,
+                65,
+                1200.0,
+                900.0,
+                960.0,
+                960.0 + LIGHTBOX_PRELOAD_MARGIN_PX,
+                LIGHTBOX_PRELOAD_MARGIN_PX,
+            ),
+            Some(65)
+        );
+    }
+
+    #[test]
+    fn stops_once_sentinel_clears_preload_margin_or_all_images_are_visible() {
+        // First batch already fills past container bottom + preload margin: preserve lazy loading.
+        assert_eq!(
+            next_visible_after_layout(
+                PAGE,
+                100,
+                1200.0,
+                900.0,
+                960.0,
+                960.0 + LIGHTBOX_PRELOAD_MARGIN_PX + 1.0,
+                LIGHTBOX_PRELOAD_MARGIN_PX,
+            ),
+            None
+        );
+        // Already showing all loaded images.
+        assert_eq!(
+            next_visible_after_layout(
+                65,
+                65,
+                1200.0,
+                900.0,
+                960.0,
+                300.0,
+                LIGHTBOX_PRELOAD_MARGIN_PX,
+            ),
+            None
+        );
+        // No loaded images yet (or cover-only before async hydration resolves).
+        assert_eq!(
+            next_visible_after_layout(
+                1,
+                1,
+                1200.0,
+                900.0,
+                960.0,
+                200.0,
+                LIGHTBOX_PRELOAD_MARGIN_PX,
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn ignores_unlaid_out_or_non_finite_geometry() {
+        assert_eq!(
+            next_visible_after_layout(
+                PAGE,
+                80,
+                0.0,
+                900.0,
+                960.0,
+                100.0,
+                LIGHTBOX_PRELOAD_MARGIN_PX,
+            ),
+            None
+        );
+        assert_eq!(
+            next_visible_after_layout(
+                PAGE,
+                80,
+                1200.0,
+                0.0,
+                60.0,
+                60.0,
+                LIGHTBOX_PRELOAD_MARGIN_PX,
+            ),
+            None
+        );
+        assert_eq!(
+            next_visible_after_layout(
+                PAGE,
+                80,
+                1200.0,
+                900.0,
+                f64::NAN,
+                100.0,
+                LIGHTBOX_PRELOAD_MARGIN_PX,
+            ),
+            None
+        );
+        assert_eq!(
+            next_visible_after_layout(
+                PAGE,
+                80,
+                1200.0,
+                900.0,
+                960.0,
+                f64::NEG_INFINITY,
+                LIGHTBOX_PRELOAD_MARGIN_PX,
+            ),
+            None
+        );
+    }
 }
