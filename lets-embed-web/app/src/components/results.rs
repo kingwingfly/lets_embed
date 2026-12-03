@@ -9,9 +9,10 @@ use crate::{
     },
     types::{
         AdvancedUploads, DEFAULT_SEARCH_LIMIT, GalleryDensity as Density, GalleryDensityState,
-        ImageQuery, Mode, PostItem, SafetyUiState, SearchResponse, SearchStatusState,
-        UploadedImageSlot, handle_mask_unlock, image_card_label, image_card_tooltip,
-        image_display_name, mask_to_ui, parse_url_limit, parse_url_min_similarity,
+        ImageQuery, Mode, PostItem, RandomBounds, SafetyUiState, SearchResponse,
+        SearchStatusState, UploadedImageSlot, handle_mask_unlock, image_card_label,
+        image_card_tooltip, image_display_name, mask_to_ui, parse_url_limit,
+        parse_url_min_similarity, parse_url_random_bounds,
     },
     util::{public_origin, set_document_title},
 };
@@ -176,6 +177,8 @@ struct ResultsParams {
     img_nonce: String,
     limit: i64,
     seed: i64,
+    /// Optional pinned random snapshot ID range parsed from URL `total` (+ optional `min`).
+    random_bounds: Option<RandomBounds>,
 }
 
 impl ResultsParams {
@@ -200,6 +203,11 @@ fn parse_results_params_with_default(
     };
     let min_sim_bps = parse_url_min_similarity(get("min_sim").as_deref())
         .map(|v| (v * 1000.0).round().clamp(0.0, 1000.0) as u16);
+    let random_bounds = if mode == Mode::Random {
+        parse_url_random_bounds(get("total").as_deref(), get("min").as_deref())
+    } else {
+        None
+    };
     ResultsParams {
         mode,
         q,
@@ -209,6 +217,135 @@ fn parse_results_params_with_default(
         img_nonce: get("img").unwrap_or_default(),
         limit: parse_url_limit(get("limit").as_deref()),
         seed: get("seed").and_then(|s| s.parse::<i64>().ok()).unwrap_or(0),
+        random_bounds,
+    }
+}
+
+#[cfg(any(feature = "hydrate", test))]
+fn decode_query_component(raw: &str) -> String {
+    let plus_spaces = raw.replace('+', " ");
+    urlencoding::decode(&plus_spaces)
+        .map(std::borrow::Cow::into_owned)
+        .unwrap_or(plus_spaces)
+}
+
+#[cfg(any(feature = "hydrate", test))]
+fn parse_search_query_map(search: &str) -> Vec<(String, String)> {
+    let trimmed = search.trim_start_matches('?');
+    if trimmed.is_empty() {
+        return Vec::new();
+    }
+    trimmed
+        .split('&')
+        .filter(|seg| !seg.is_empty())
+        .map(|seg| {
+            let (k, v) = seg.split_once('=').unwrap_or((seg, ""));
+            (decode_query_component(k), decode_query_component(v))
+        })
+        .collect()
+}
+
+/// True when the live browser `location.search` still matches the `Mode::Random`
+/// request (`q` target and `seed`) whose response just arrived.
+#[cfg(any(feature = "hydrate", test))]
+fn search_matches_random_request(search: &str, expected_q: &str, expected_seed: i64) -> bool {
+    let pairs = parse_search_query_map(search);
+    let live = parse_results_params_with_default(
+        |key| {
+            pairs
+                .iter()
+                .rev()
+                .find(|(k, _)| k == key)
+                .map(|(_, v)| v.clone())
+        },
+        false,
+        None,
+    );
+    live.mode == Mode::Random && live.q.trim() == expected_q.trim() && live.seed == expected_seed
+}
+
+/// Rewrite a `location.search` string to record `total` (and `min` when != 1)
+/// for a `Mode::Random` snapshot while preserving all other query parameters.
+/// Returns `None` when `search` already pins the exact same `RandomBounds` or
+/// `bounds.total()` is not representable.
+#[cfg(any(feature = "hydrate", test))]
+fn rewrite_random_bounds_in_search(search: &str, bounds: RandomBounds) -> Option<String> {
+    let total = bounds.total()?;
+    let trimmed = search.trim_start_matches('?');
+    let raw_pairs: Vec<&str> = if trimmed.is_empty() {
+        Vec::new()
+    } else {
+        trimmed.split('&').filter(|seg| !seg.is_empty()).collect()
+    };
+
+    let mut total_vals: Vec<String> = Vec::new();
+    let mut min_vals: Vec<String> = Vec::new();
+    let mut kept: Vec<&str> = Vec::with_capacity(raw_pairs.len() + 2);
+
+    for seg in &raw_pairs {
+        let (k, v) = seg.split_once('=').unwrap_or((seg, ""));
+        let key = decode_query_component(k);
+        if key == "total" {
+            total_vals.push(decode_query_component(v));
+        } else if key == "min" {
+            min_vals.push(decode_query_component(v));
+        } else {
+            kept.push(*seg);
+        }
+    }
+
+    if total_vals.len() == 1
+        && min_vals.len() <= 1
+        && parse_url_random_bounds(
+            total_vals.first().map(String::as_str),
+            min_vals.first().map(String::as_str),
+        ) == Some(bounds)
+    {
+        return None;
+    }
+
+    let mut out = String::with_capacity(search.len() + 32);
+    out.push('?');
+    for (idx, seg) in kept.iter().enumerate() {
+        if idx > 0 {
+            out.push('&');
+        }
+        out.push_str(seg);
+    }
+    if !kept.is_empty() {
+        out.push('&');
+    }
+    out.push_str(&format!("total={total}"));
+    if bounds.min != RandomBounds::DEFAULT_MIN {
+        out.push_str(&format!("&min={}", bounds.min));
+    }
+    Some(out)
+}
+
+#[cfg(feature = "hydrate")]
+fn sync_random_bounds_url(expected_q: &str, expected_seed: i64, bounds: RandomBounds) {
+    let Some(win) = web_sys::window() else {
+        return;
+    };
+    let loc = win.location();
+    let Ok(pathname) = loc.pathname() else {
+        return;
+    };
+    if pathname != "/" {
+        return;
+    }
+    let search = loc.search().unwrap_or_default();
+    if !search_matches_random_request(&search, expected_q, expected_seed) {
+        return;
+    }
+    let Some(new_search) = rewrite_random_bounds_in_search(&search, bounds) else {
+        return;
+    };
+    let hash = loc.hash().unwrap_or_default();
+    let new_url = format!("{pathname}{new_search}{hash}");
+    if let Ok(hist) = win.history() {
+        let state = hist.state().unwrap_or(wasm_bindgen::JsValue::NULL);
+        let _ = hist.replace_state_with_url(&state, "", Some(&new_url));
     }
 }
 
@@ -254,6 +391,13 @@ struct Column {
     height: u64,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct PinnedRandomState {
+    q: String,
+    seed: i64,
+    bounds: RandomBounds,
+}
+
 #[derive(Clone, Copy)]
 struct GalleryLoadCtx {
     params: Memo<ResultsParams>,
@@ -276,6 +420,7 @@ struct GalleryLoadCtx {
     error: RwSignal<Option<String>>,
     last_failed_replace: RwSignal<bool>,
     req_id: StoredValue<u64>,
+    pinned_random: StoredValue<Option<PinnedRandomState>>,
 }
 
 impl GalleryLoadCtx {
@@ -286,6 +431,22 @@ impl GalleryLoadCtx {
             return Some(slider.get_untracked().clamp(0.0, 1.0));
         }
         p.min_similarity()
+    }
+
+    fn effective_random_bounds(&self, p: &ResultsParams) -> Option<RandomBounds> {
+        if p.mode != Mode::Random {
+            return None;
+        }
+        if let Some(bounds) = p.random_bounds {
+            return Some(bounds);
+        }
+        let target_q = p.q.trim();
+        self.pinned_random.with_value(|pinned| {
+            pinned
+                .as_ref()
+                .filter(|st| st.seed == p.seed && st.q == target_q)
+                .map(|st| st.bounds)
+        })
     }
 }
 
@@ -520,6 +681,7 @@ pub fn Results(
     let img_query = expect_context::<ImageQuery>();
     let adv_uploads = expect_context::<AdvancedUploads>();
     let req_id: StoredValue<u64> = StoredValue::new(0);
+    let pinned_random: StoredValue<Option<PinnedRandomState>> = StoredValue::new(None);
 
     let load_ctx = GalleryLoadCtx {
         params,
@@ -542,6 +704,7 @@ pub fn Results(
         error,
         last_failed_replace,
         req_id,
+        pinned_random,
     };
 
     let initial_is_default_home = !embedded
@@ -554,9 +717,17 @@ pub fn Results(
         });
     let ssr_home = initial_is_default_home.then(|| {
         OnceResource::new(async move {
-            search_query("all".to_string(), String::new(), 0, DEFAULT_SEARCH_LIMIT, 0)
-                .await
-                .ok()
+            search_query(
+                "all".to_string(),
+                String::new(),
+                0,
+                DEFAULT_SEARCH_LIMIT,
+                0,
+                None,
+                None,
+            )
+            .await
+            .ok()
         })
     });
     let ssr_fallback_active = RwSignal::new(initial_is_default_home);
@@ -1950,6 +2121,10 @@ fn scroll_window_to_top_if_needed() {}
 fn load_page(offset_val: i64, replace: bool, ctx: GalleryLoadCtx) {
     let p = ctx.params.get_untracked();
     let min_sim = ctx.effective_min_similarity(&p);
+    if p.mode != Mode::Random {
+        ctx.pinned_random.set_value(None);
+    }
+    let requested_random_bounds = ctx.effective_random_bounds(&p);
 
     let this_id = ctx.req_id.get_value() + 1;
     ctx.req_id.set_value(this_id);
@@ -2054,15 +2229,17 @@ fn load_page(offset_val: i64, replace: bool, ctx: GalleryLoadCtx) {
                     Some(b64) => search_by_image(b64, p.limit, offset_val, min_sim).await,
                 }
             }
-            Mode::Similar => search_similar(p.q, p.limit, offset_val, min_sim).await,
-            Mode::Clip => search_by_desc(p.q, p.limit, offset_val, min_sim).await,
+            Mode::Similar => search_similar(p.q.clone(), p.limit, offset_val, min_sim).await,
+            Mode::Clip => search_by_desc(p.q.clone(), p.limit, offset_val, min_sim).await,
             _ => {
                 search_query(
                     p.mode.as_str().to_string(),
-                    p.q,
+                    p.q.clone(),
                     p.seed,
                     p.limit,
                     offset_val,
+                    requested_random_bounds.and_then(RandomBounds::total),
+                    requested_random_bounds.map(|b| b.min),
                 )
                 .await
             }
@@ -2074,6 +2251,19 @@ fn load_page(offset_val: i64, replace: bool, ctx: GalleryLoadCtx) {
 
         match result {
             Ok(resp) => {
+                if p.mode == Mode::Random
+                    && let Some(bounds) = resp.random_bounds
+                {
+                    let _ = ctx.pinned_random.try_set_value(Some(PinnedRandomState {
+                        q: p.q.trim().to_string(),
+                        seed: p.seed,
+                        bounds,
+                    }));
+                    if !ctx.embedded {
+                        #[cfg(feature = "hydrate")]
+                        sync_random_bounds_url(&p.q, p.seed, bounds);
+                    }
+                }
                 apply_page_response(resp, replace, ctx);
                 if replace && !ctx.embedded {
                     scroll_window_to_top_if_needed();
@@ -2340,6 +2530,7 @@ async fn run_advanced_tier(
                 has_more: count >= limit,
                 posts: items,
                 images: vec![],
+                random_bounds: None,
             })
         }
         AdvancedSearchResult::Images(raw_images) => {
@@ -2352,6 +2543,7 @@ async fn run_advanced_tier(
                 has_more: count >= limit,
                 posts: vec![],
                 images,
+                random_bounds: None,
             })
         }
     }
@@ -2364,6 +2556,8 @@ async fn search_query(
     seed: i64,
     limit: i64,
     offset: i64,
+    random_total: Option<i64>,
+    random_min: Option<i64>,
 ) -> Result<SearchResponse, ServerFnError> {
     use crate::state::{AppState, RequestSafetyContext};
     use std::sync::Arc;
@@ -2383,6 +2577,8 @@ async fn search_query(
     let limit = limit.clamp(1, MAX_SEARCH_LIMIT);
     let offset = offset.max(0);
     let q_trimmed = q.trim();
+    let requested_random_bounds = random_total
+        .and_then(|total| search_types::RandomBounds::from_total_and_min(total, random_min));
 
     if !q_trimmed.is_empty() && matches!(mode, Mode::Similar | Mode::Advanced) {
         return match mode {
@@ -2403,8 +2599,8 @@ async fn search_query(
 
     // Random images mode (browse feed: project each image so locked placeholders appear cleanly).
     if mode == Mode::Random && q_trimmed == "images" {
-        let raw_items = engine
-            .random_images_vec(seed, limit, offset)
+        let (raw_items, resolved_bounds) = engine
+            .random_images_vec_bounded(seed, requested_random_bounds, limit, offset)
             .await
             .map_err(to_server_err)?;
         let has_more = random_browse_has_more(raw_items.len(), offset, limit);
@@ -2416,37 +2612,53 @@ async fn search_query(
             has_more,
             posts: vec![],
             images,
+            random_bounds: resolved_bounds,
         });
     }
 
     // Post-oriented modes: newest (empty query), All (Title OR Author), Author, Title, or Random posts.
     if q_trimmed.is_empty() || matches!(mode, Mode::All | Mode::Author | Mode::Title | Mode::Random)
     {
-        let raw_posts: Vec<search_types::Post> = if mode == Mode::Random {
+        let (raw_posts, resolved_bounds): (
+            Vec<search_types::Post>,
+            Option<search_types::RandomBounds>,
+        ) = if mode == Mode::Random {
             engine
-                .random_posts_vec(seed, limit, offset)
+                .random_posts_vec_bounded(seed, requested_random_bounds, limit, offset)
                 .await
                 .map_err(to_server_err)?
         } else if q_trimmed.is_empty() {
-            engine
-                .newest_posts_vec(limit, offset)
-                .await
-                .map_err(to_server_err)?
+            (
+                engine
+                    .newest_posts_vec(limit, offset)
+                    .await
+                    .map_err(to_server_err)?,
+                None,
+            )
         } else if mode == Mode::All {
-            engine
-                .search_posts_by_title_or_author(q_trimmed, limit, offset)
-                .await
-                .map_err(to_server_err)?
+            (
+                engine
+                    .search_posts_by_title_or_author(q_trimmed, limit, offset)
+                    .await
+                    .map_err(to_server_err)?,
+                None,
+            )
         } else if mode == Mode::Author {
-            engine
-                .search_posts_by_author_vec(q_trimmed, limit, offset)
-                .await
-                .map_err(to_server_err)?
+            (
+                engine
+                    .search_posts_by_author_vec(q_trimmed, limit, offset)
+                    .await
+                    .map_err(to_server_err)?,
+                None,
+            )
         } else {
-            engine
-                .search_posts_by_title_vec(q_trimmed, limit, offset)
-                .await
-                .map_err(to_server_err)?
+            (
+                engine
+                    .search_posts_by_title_vec(q_trimmed, limit, offset)
+                    .await
+                    .map_err(to_server_err)?,
+                None,
+            )
         };
 
         let count = raw_posts.len() as i64;
@@ -2460,6 +2672,7 @@ async fn search_query(
             has_more,
             posts: items,
             images: vec![],
+            random_bounds: resolved_bounds,
         });
     }
 
@@ -2482,6 +2695,7 @@ async fn search_query(
         has_more: count >= limit,
         posts: vec![],
         images,
+        random_bounds: None,
     })
 }
 
@@ -2607,6 +2821,7 @@ async fn search_by_image(
         has_more: count >= limit,
         posts: vec![],
         images,
+        random_bounds: None,
     })
 }
 
@@ -2657,6 +2872,7 @@ async fn search_similar(
         has_more: count >= limit,
         posts: vec![],
         images,
+        random_bounds: None,
     })
 }
 
@@ -2713,6 +2929,7 @@ async fn search_by_desc(
         has_more: count >= limit,
         posts: vec![],
         images,
+        random_bounds: None,
     })
 }
 
@@ -2982,4 +3199,115 @@ fn random_browse_has_more_respects_empty_results_and_offset_cap() {
     assert!(random_browse_has_more(50, MAX_SEARCH_OFFSET - 51, 50));
     assert!(!random_browse_has_more(50, MAX_SEARCH_OFFSET - 50, 50));
     assert!(!random_browse_has_more(1, MAX_SEARCH_OFFSET, 50));
+}
+
+#[test]
+fn parse_results_params_extracts_random_bounds_only_in_random_mode() {
+    let random_std = parse_results_params(|k| match k {
+        "mode" => Some("random".into()),
+        "q" => Some("posts".into()),
+        "seed" => Some("42".into()),
+        "total" => Some("5000".into()),
+        _ => None,
+    });
+    assert_eq!(random_std.mode, Mode::Random);
+    assert_eq!(random_std.seed, 42);
+    assert_eq!(
+        random_std.random_bounds,
+        Some(RandomBounds { min: 1, max: 5000 })
+    );
+
+    let random_shifted = parse_results_params(|k| match k {
+        "mode" => Some("random".into()),
+        "q" => Some("images".into()),
+        "seed" => Some("7".into()),
+        "total" => Some("4001".into()),
+        "min" => Some("1000".into()),
+        _ => None,
+    });
+    assert_eq!(
+        random_shifted.random_bounds,
+        Some(RandomBounds {
+            min: 1000,
+            max: 5000
+        })
+    );
+
+    let non_random = parse_results_params(|k| match k {
+        "mode" => Some("all".into()),
+        "total" => Some("5000".into()),
+        _ => None,
+    });
+    assert_eq!(non_random.random_bounds, None);
+}
+
+#[test]
+fn rewrite_and_match_random_bounds_in_search_url() {
+    let std_bounds = RandomBounds { min: 1, max: 5000 };
+    assert!(search_matches_random_request(
+        "?mode=random&q=posts&seed=123",
+        "posts",
+        123
+    ));
+    assert!(!search_matches_random_request(
+        "?mode=random&q=images&seed=123",
+        "posts",
+        123
+    ));
+    assert!(!search_matches_random_request(
+        "?mode=random&q=posts&seed=999",
+        "posts",
+        123
+    ));
+    assert!(!search_matches_random_request(
+        "?mode=all&q=posts&seed=123",
+        "posts",
+        123
+    ));
+
+    // Appends total when missing while preserving all other query params.
+    assert_eq!(
+        rewrite_random_bounds_in_search("?mode=random&q=posts&seed=123&limit=25", std_bounds),
+        Some("?mode=random&q=posts&seed=123&limit=25&total=5000".to_string())
+    );
+    // No-op when URL already encodes identical bounds.
+    assert_eq!(
+        rewrite_random_bounds_in_search("?mode=random&q=posts&seed=123&total=5000", std_bounds),
+        None
+    );
+    assert_eq!(
+        rewrite_random_bounds_in_search(
+            "?mode=random&q=posts&seed=123&total=5000&min=1",
+            std_bounds
+        ),
+        None
+    );
+    // Replaces malformed or duplicate total params cleanly.
+    assert_eq!(
+        rewrite_random_bounds_in_search("?mode=random&q=posts&seed=123&total=0", std_bounds),
+        Some("?mode=random&q=posts&seed=123&total=5000".to_string())
+    );
+    assert_eq!(
+        rewrite_random_bounds_in_search(
+            "?mode=random&q=posts&seed=123&total=5000&total=5000",
+            std_bounds
+        ),
+        Some("?mode=random&q=posts&seed=123&total=5000".to_string())
+    );
+    // Records `min` only when lower bound differs from default 1.
+    let shifted = RandomBounds {
+        min: 1000,
+        max: 5000,
+    };
+    assert_eq!(
+        rewrite_random_bounds_in_search("?mode=random&q=images&seed=7", shifted),
+        Some("?mode=random&q=images&seed=7&total=4001&min=1000".to_string())
+    );
+    assert_eq!(
+        rewrite_random_bounds_in_search(
+            "?mode=random&q=images&seed=7&total=4001&min=1000",
+            shifted
+        ),
+        None
+    );
 }
