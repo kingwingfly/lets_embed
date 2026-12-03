@@ -38,22 +38,22 @@ struct OpenCountRow {
     n: i64,
 }
 
+pub(crate) const ACCOUNTS_SUMMARY_SQL: &str = "SELECT \
+       COUNT(*) AS total, \
+       COALESCE(SUM(CASE WHEN banned = 0 AND (merged_into IS NULL OR merged_into = '') THEN 1 ELSE 0 END), 0) AS active, \
+       COALESCE(SUM(CASE WHEN banned != 0 THEN 1 ELSE 0 END), 0) AS banned, \
+       COALESCE(SUM(CASE WHEN merged_into IS NOT NULL AND merged_into != '' THEN 1 ELSE 0 END), 0) AS merged, \
+       COALESCE(SUM(CASE WHEN plan = 'basic' AND (plan_period_end IS NULL OR plan_period_end > unixepoch()) THEN 1 ELSE 0 END), 0) AS basic, \
+       COALESCE(SUM(CASE WHEN plan = 'pro' AND (plan_period_end IS NULL OR plan_period_end > unixepoch()) THEN 1 ELSE 0 END), 0) AS pro, \
+       COALESCE(SUM(CASE WHEN account_do_key LIKE '0x%' THEN 1 ELSE 0 END), 0) AS eth, \
+       COALESCE(SUM(CASE WHEN account_do_key NOT LIKE '0x%' AND account_do_key NOT LIKE 'usr:%' THEN 1 ELSE 0 END), 0) AS sol, \
+       COALESCE(SUM(CASE WHEN account_do_key LIKE 'usr:%' THEN 1 ELSE 0 END), 0) AS multi_auth \
+     FROM users_v2";
+
 pub(crate) async fn load_accounts_summary(env: &worker::Env) -> worker::Result<AccountsSummary> {
     let db = env.d1(D1_BINDING)?;
     let row = db
-        .prepare(
-            "SELECT \
-               COUNT(*) AS total, \
-               COALESCE(SUM(CASE WHEN banned = 0 AND (merged_into IS NULL OR merged_into = '') THEN 1 ELSE 0 END), 0) AS active, \
-               COALESCE(SUM(CASE WHEN banned != 0 THEN 1 ELSE 0 END), 0) AS banned, \
-               COALESCE(SUM(CASE WHEN merged_into IS NOT NULL AND merged_into != '' THEN 1 ELSE 0 END), 0) AS merged, \
-               COALESCE(SUM(CASE WHEN plan = 'basic' THEN 1 ELSE 0 END), 0) AS basic, \
-               COALESCE(SUM(CASE WHEN plan = 'pro' THEN 1 ELSE 0 END), 0) AS pro, \
-               COALESCE(SUM(CASE WHEN account_do_key LIKE '0x%' THEN 1 ELSE 0 END), 0) AS eth, \
-               COALESCE(SUM(CASE WHEN account_do_key NOT LIKE '0x%' AND account_do_key NOT LIKE 'usr:%' THEN 1 ELSE 0 END), 0) AS sol, \
-               COALESCE(SUM(CASE WHEN account_do_key LIKE 'usr:%' THEN 1 ELSE 0 END), 0) AS multi_auth \
-             FROM users_v2",
-        )
+        .prepare(ACCOUNTS_SUMMARY_SQL)
         .first::<AccountsSummary>(None)
         .await?;
     Ok(row.unwrap_or_default())

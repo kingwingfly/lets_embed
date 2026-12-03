@@ -57,13 +57,10 @@ pub fn AccessTab(
             .map(str::to_string)
             .collect();
 
-        let current_rev = overview
-            .get_untracked()
-            .map(|o| o.revision)
-            .unwrap_or_else(|| draft.revision.get_untracked());
+        let base_rev = draft.revision.get_untracked();
 
         let req = SaveAccessReq {
-            revision: current_rev,
+            revision: base_rev,
             access: AccessPolicy {
                 login_required: draft.login_required.get_untracked(),
                 free_media_folders: folders,
@@ -90,6 +87,7 @@ pub fn AccessTab(
             {
                 Ok(ActivationResult::Active(resp)) => {
                     draft.revision.set(resp.revision);
+                    draft.conflict_revision.set(None);
                     draft.dirty.set(false);
                     if resp.unchanged {
                         toasts.info(format!("No changes to save (rev #{})", resp.revision), None);
@@ -106,6 +104,7 @@ pub fn AccessTab(
                 }
                 Ok(ActivationResult::PendingActivation(pending)) => {
                     draft.revision.set(pending.revision);
+                    draft.conflict_revision.set(None);
                     draft.dirty.set(false);
                     toasts.warning(
                         format!(
@@ -126,6 +125,19 @@ pub fn AccessTab(
 
     view! {
         <form class="adm-stack" on:submit=save_action>
+            {move || draft.conflict_revision.get().map(|srv_rev| view! {
+                <div class="adm-inline-warn" style="display:flex;align-items:center;justify-content:space-between;gap:12px;">
+                    <span>
+                        {format!(
+                            "Access & Pricing changed on the server to rev #{srv_rev} while you have unsaved edits based on rev #{}. Reload latest before saving to avoid a 409 conflict.",
+                            draft.revision.get()
+                        )}
+                    </span>
+                    <button type="button" class="adm-btn adm-btn--sm" on:click=on_discard>
+                        "Reload latest"
+                    </button>
+                </div>
+            })}
             <section class="adm-card">
                 <div class="adm-card-head">
                     <div>

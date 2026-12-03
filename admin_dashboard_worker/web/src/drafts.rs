@@ -109,6 +109,64 @@ pub const fn preset_badge_label(preset: PlaceholderPreset) -> &'static str {
 }
 
 // ---------------------------------------------------------------------------
+// Optimistic-Concurrency Draft Revision Reconciliation (Host-Testable)
+// ---------------------------------------------------------------------------
+
+/// Reconciles a dirty tab's optimistic-concurrency `base_revision` when a fresh
+/// server snapshot arrives at `server_revision`.
+///
+/// - If the tab's own section changed on the server (`section_changed == true`),
+///   `base_revision` stays pinned so saving triggers HTTP 409 Conflict instead of
+///   silently overwriting another admin's published changes; returns
+///   `(base_revision, Some(server_revision))`.
+/// - If the tab's own section is identical to its base snapshot (`section_changed == false`),
+///   it is safe to fast-forward to `server_revision` (e.g. after saving another tab);
+///   returns `(server_revision, None)`.
+pub fn reconcile_dirty_revision(
+    base_revision: u64,
+    server_revision: u64,
+    section_changed: bool,
+) -> (u64, Option<u64>) {
+    if server_revision == base_revision {
+        (base_revision, None)
+    } else if section_changed {
+        (base_revision, Some(server_revision))
+    } else {
+        (server_revision, None)
+    }
+}
+
+pub fn access_section_fingerprint(ov: &OverviewResp) -> String {
+    serde_json::to_string(&ov.access).unwrap_or_default()
+}
+
+pub fn safety_section_fingerprint(cfg: &SafetyConfigResp) -> String {
+    serde_json::to_string(&(
+        cfg.safety_enabled,
+        cfg.unclassified_mode,
+        cfg.fixed_blur_enabled,
+        &cfg.policies,
+    ))
+    .unwrap_or_default()
+}
+
+pub fn geo_section_fingerprint(cfg: &SafetyConfigResp) -> String {
+    serde_json::to_string(&cfg.geo).unwrap_or_default()
+}
+
+pub fn similarity_section_fingerprint(cfg: &SafetyConfigResp) -> String {
+    serde_json::to_string(&cfg.similarity).unwrap_or_default()
+}
+
+pub fn age_legal_section_fingerprint(cfg: &SafetyConfigResp) -> String {
+    serde_json::to_string(&(cfg.age_policy, cfg.age_gate_trigger, &cfg.legal)).unwrap_or_default()
+}
+
+pub fn providers_section_fingerprint(resp: &ProvidersResp) -> String {
+    serde_json::to_string(&(resp.age_policy, &resp.providers)).unwrap_or_default()
+}
+
+// ---------------------------------------------------------------------------
 // 1. Access & Pricing Draft
 // ---------------------------------------------------------------------------
 
@@ -116,6 +174,8 @@ pub const fn preset_badge_label(preset: PlaceholderPreset) -> &'static str {
 pub struct AccessDraft {
     pub dirty: RwSignal<bool>,
     pub revision: RwSignal<u64>,
+    pub base_snapshot: RwSignal<Option<String>>,
+    pub conflict_revision: RwSignal<Option<u64>>,
     pub login_required: RwSignal<bool>,
     pub free_folders_text: RwSignal<String>,
     pub items_prices: RwSignal<[i64; 5]>,
@@ -135,6 +195,8 @@ impl AccessDraft {
         Self {
             dirty: RwSignal::new(false),
             revision: RwSignal::new(0u64),
+            base_snapshot: RwSignal::new(None),
+            conflict_revision: RwSignal::new(None),
             login_required: RwSignal::new(true),
             free_folders_text: RwSignal::new(String::new()),
             items_prices: RwSignal::new([1i64, 5, 100, 10, 100]),
@@ -153,6 +215,9 @@ impl AccessDraft {
     pub fn hydrate(self, ov: &OverviewResp) {
         let a = &ov.access;
         self.revision.set(ov.revision);
+        self.base_snapshot
+            .set(Some(access_section_fingerprint(ov)));
+        self.conflict_revision.set(None);
         self.login_required.set(a.login_required);
         self.free_folders_text.set(a.free_media_folders.join("\n"));
         let mut pr = [0i64; 5];
@@ -175,6 +240,17 @@ impl AccessDraft {
         self.minimum_topup.set(a.minimum_topup);
         self.eth_deposit.set(a.eth_deposit.clone());
         self.sol_deposit.set(a.sol_deposit.clone());
+    }
+
+    pub fn sync_dirty_from_server(self, ov: &OverviewResp) {
+        let incoming = access_section_fingerprint(ov);
+        let section_changed = self
+            .base_snapshot
+            .with_untracked(|base| base.as_deref() != Some(incoming.as_str()));
+        let (next_rev, conflict_rev) =
+            reconcile_dirty_revision(self.revision.get_untracked(), ov.revision, section_changed);
+        self.revision.set(next_rev);
+        self.conflict_revision.set(conflict_rev);
     }
 }
 
@@ -350,6 +426,8 @@ pub struct SafetyDraft {
     pub dirty: RwSignal<bool>,
     pub hydrated_once: RwSignal<bool>,
     pub revision: RwSignal<u64>,
+    pub base_snapshot: RwSignal<Option<String>>,
+    pub conflict_revision: RwSignal<Option<u64>>,
     pub min_enforce_rev: RwSignal<u64>,
     pub safety_enabled: RwSignal<bool>,
     pub unclassified_mode: RwSignal<UnclassifiedMode>,
@@ -365,6 +443,8 @@ impl SafetyDraft {
             dirty: RwSignal::new(false),
             hydrated_once: RwSignal::new(false),
             revision: RwSignal::new(0u64),
+            base_snapshot: RwSignal::new(None),
+            conflict_revision: RwSignal::new(None),
             min_enforce_rev: RwSignal::new(0u64),
             safety_enabled: RwSignal::new(false),
             unclassified_mode: RwSignal::new(UnclassifiedMode::Placeholder),
@@ -388,6 +468,9 @@ impl SafetyDraft {
         };
 
         self.revision.set(cfg.revision);
+        self.base_snapshot
+            .set(Some(safety_section_fingerprint(cfg)));
+        self.conflict_revision.set(None);
         self.min_enforce_rev.set(cfg.min_enforce_rev);
         self.safety_enabled.set(cfg.safety_enabled);
         self.unclassified_mode.set(cfg.unclassified_mode);
@@ -410,9 +493,18 @@ impl SafetyDraft {
         self.hydrated_once.set(true);
     }
 
-    pub fn sync_revision(self, cfg: &SafetyConfigResp) {
-        self.revision.set(cfg.revision);
-        self.min_enforce_rev.set(cfg.min_enforce_rev);
+    pub fn sync_dirty_from_server(self, cfg: &SafetyConfigResp) {
+        let incoming = safety_section_fingerprint(cfg);
+        let section_changed = self
+            .base_snapshot
+            .with_untracked(|base| base.as_deref() != Some(incoming.as_str()));
+        let (next_rev, conflict_rev) =
+            reconcile_dirty_revision(self.revision.get_untracked(), cfg.revision, section_changed);
+        self.revision.set(next_rev);
+        self.conflict_revision.set(conflict_rev);
+        if !section_changed {
+            self.min_enforce_rev.set(cfg.min_enforce_rev);
+        }
     }
 
     /// Creates a new expanded policy card owned by `AdminApp`'s root reactive owner.
@@ -432,6 +524,8 @@ impl SafetyDraft {
 pub struct SimilarityDraft {
     pub dirty: RwSignal<bool>,
     pub revision: RwSignal<u64>,
+    pub base_snapshot: RwSignal<Option<String>>,
+    pub conflict_revision: RwSignal<Option<u64>>,
     pub dinov3_min: RwSignal<f32>,
     pub siglip2_min: RwSignal<f32>,
 }
@@ -441,6 +535,8 @@ impl SimilarityDraft {
         Self {
             dirty: RwSignal::new(false),
             revision: RwSignal::new(0u64),
+            base_snapshot: RwSignal::new(None),
+            conflict_revision: RwSignal::new(None),
             dinov3_min: RwSignal::new(0.0f32),
             siglip2_min: RwSignal::new(0.0f32),
         }
@@ -448,8 +544,22 @@ impl SimilarityDraft {
 
     pub fn hydrate(self, cfg: &SafetyConfigResp) {
         self.revision.set(cfg.revision);
+        self.base_snapshot
+            .set(Some(similarity_section_fingerprint(cfg)));
+        self.conflict_revision.set(None);
         self.dinov3_min.set(cfg.similarity.dinov3_min);
         self.siglip2_min.set(cfg.similarity.siglip2_min);
+    }
+
+    pub fn sync_dirty_from_server(self, cfg: &SafetyConfigResp) {
+        let incoming = similarity_section_fingerprint(cfg);
+        let section_changed = self
+            .base_snapshot
+            .with_untracked(|base| base.as_deref() != Some(incoming.as_str()));
+        let (next_rev, conflict_rev) =
+            reconcile_dirty_revision(self.revision.get_untracked(), cfg.revision, section_changed);
+        self.revision.set(next_rev);
+        self.conflict_revision.set(conflict_rev);
     }
 }
 
@@ -457,6 +567,8 @@ impl SimilarityDraft {
 pub struct GeoDraft {
     pub dirty: RwSignal<bool>,
     pub revision: RwSignal<u64>,
+    pub base_snapshot: RwSignal<Option<String>>,
+    pub conflict_revision: RwSignal<Option<u64>>,
     pub countries_text: RwSignal<String>,
     pub block_unknown: RwSignal<bool>,
     pub block_tor: RwSignal<bool>,
@@ -467,6 +579,8 @@ impl GeoDraft {
         Self {
             dirty: RwSignal::new(false),
             revision: RwSignal::new(0u64),
+            base_snapshot: RwSignal::new(None),
+            conflict_revision: RwSignal::new(None),
             countries_text: RwSignal::new(String::new()),
             block_unknown: RwSignal::new(false),
             block_tor: RwSignal::new(false),
@@ -475,9 +589,23 @@ impl GeoDraft {
 
     pub fn hydrate(self, cfg: &SafetyConfigResp) {
         self.revision.set(cfg.revision);
+        self.base_snapshot
+            .set(Some(geo_section_fingerprint(cfg)));
+        self.conflict_revision.set(None);
         self.countries_text.set(cfg.geo.blocked_countries.join(", "));
         self.block_unknown.set(cfg.geo.block_unknown);
         self.block_tor.set(cfg.geo.block_tor);
+    }
+
+    pub fn sync_dirty_from_server(self, cfg: &SafetyConfigResp) {
+        let incoming = geo_section_fingerprint(cfg);
+        let section_changed = self
+            .base_snapshot
+            .with_untracked(|base| base.as_deref() != Some(incoming.as_str()));
+        let (next_rev, conflict_rev) =
+            reconcile_dirty_revision(self.revision.get_untracked(), cfg.revision, section_changed);
+        self.revision.set(next_rev);
+        self.conflict_revision.set(conflict_rev);
     }
 }
 
@@ -489,6 +617,8 @@ impl GeoDraft {
 pub struct AgeLegalDraft {
     pub dirty: RwSignal<bool>,
     pub revision: RwSignal<u64>,
+    pub base_snapshot: RwSignal<Option<String>>,
+    pub conflict_revision: RwSignal<Option<u64>>,
     pub age_policy: RwSignal<AgeVerificationPolicy>,
     pub age_gate_trigger: RwSignal<AgeGateTrigger>,
     pub terms_version: RwSignal<u32>,
@@ -508,6 +638,8 @@ impl AgeLegalDraft {
         Self {
             dirty: RwSignal::new(false),
             revision: RwSignal::new(0u64),
+            base_snapshot: RwSignal::new(None),
+            conflict_revision: RwSignal::new(None),
             age_policy: RwSignal::new(AgeVerificationPolicy::Off),
             age_gate_trigger: RwSignal::new(AgeGateTrigger::Off),
             terms_version: RwSignal::new(1u32),
@@ -525,6 +657,9 @@ impl AgeLegalDraft {
 
     pub fn hydrate(self, cfg: &SafetyConfigResp) {
         self.revision.set(cfg.revision);
+        self.base_snapshot
+            .set(Some(age_legal_section_fingerprint(cfg)));
+        self.conflict_revision.set(None);
         self.age_policy.set(cfg.age_policy);
         self.age_gate_trigger.set(cfg.age_gate_trigger);
         self.terms_version.set(cfg.legal.terms_version);
@@ -540,6 +675,17 @@ impl AgeLegalDraft {
             .set(cfg.legal.notice_banner_md.clone());
         self.rta_meta_enabled.set(cfg.legal.rta_meta_enabled);
         self.noindex_restricted.set(cfg.legal.noindex_restricted);
+    }
+
+    pub fn sync_dirty_from_server(self, cfg: &SafetyConfigResp) {
+        let incoming = age_legal_section_fingerprint(cfg);
+        let section_changed = self
+            .base_snapshot
+            .with_untracked(|base| base.as_deref() != Some(incoming.as_str()));
+        let (next_rev, conflict_rev) =
+            reconcile_dirty_revision(self.revision.get_untracked(), cfg.revision, section_changed);
+        self.revision.set(next_rev);
+        self.conflict_revision.set(conflict_rev);
     }
 }
 
@@ -658,6 +804,8 @@ pub struct ProvidersDraft {
     pub loaded: RwSignal<bool>,
     pub server_snapshot: RwSignal<Option<ProvidersResp>>,
     pub revision: RwSignal<u64>,
+    pub base_snapshot: RwSignal<Option<String>>,
+    pub conflict_revision: RwSignal<Option<u64>>,
     pub age_policy: RwSignal<AgeVerificationPolicy>,
     pub current_kid: RwSignal<String>,
     pub has_prev_key: RwSignal<bool>,
@@ -673,6 +821,8 @@ impl ProvidersDraft {
             loaded: RwSignal::new(false),
             server_snapshot: RwSignal::new(None),
             revision: RwSignal::new(0u64),
+            base_snapshot: RwSignal::new(None),
+            conflict_revision: RwSignal::new(None),
             age_policy: RwSignal::new(AgeVerificationPolicy::Off),
             current_kid: RwSignal::new(String::new()),
             has_prev_key: RwSignal::new(false),
@@ -684,6 +834,9 @@ impl ProvidersDraft {
     pub fn hydrate(self, resp: &ProvidersResp) {
         self.server_snapshot.set(Some(resp.clone()));
         self.revision.set(resp.revision);
+        self.base_snapshot
+            .set(Some(providers_section_fingerprint(resp)));
+        self.conflict_revision.set(None);
         self.age_policy.set(resp.age_policy);
         self.current_kid.set(resp.current_kid.clone());
         self.has_prev_key.set(resp.has_prev_key);
@@ -717,33 +870,48 @@ impl ProvidersDraft {
         self.loaded.set(true);
     }
 
-    /// Syncs server-derived metadata (`revision`, `age_policy`, active key info,
-    /// masked secret metadata) without destroying unsaved provider edits.
+    /// Syncs server-derived metadata while preserving optimistic-concurrency
+    /// conflict detection: only fast-forwards `revision` when neither `age_policy`
+    /// nor provider configs/secrets changed on the server; otherwise keeps
+    /// `revision` pinned to the draft's base revision and sets `conflict_revision`.
     pub fn sync_server_metadata(self, resp: &ProvidersResp) {
         self.server_snapshot.set(Some(resp.clone()));
-        self.revision.set(resp.revision);
-        self.age_policy.set(resp.age_policy);
+        let prev_rev = self.revision.get_untracked();
+        let incoming = providers_section_fingerprint(resp);
+        let section_changed = self
+            .base_snapshot
+            .with_untracked(|base| base.as_deref() != Some(incoming.as_str()));
+        let (next_rev, conflict_rev) =
+            reconcile_dirty_revision(prev_rev, resp.revision, section_changed);
+        self.revision.set(next_rev);
+        self.conflict_revision.set(conflict_rev);
         self.current_kid.set(resp.current_kid.clone());
         self.has_prev_key.set(resp.has_prev_key);
         self.public_origin.set(resp.public_origin.clone());
-        self.rows.with_untracked(|rows| {
-            for row in rows {
-                // Keep dirty draft compatible with updated `age_policy` so disabled toggles
-                // can never trap the admin in an unsaveable 400 validation loop (Cycle 2 C-3).
-                if !row.id.is_allowed_under(resp.age_policy) {
-                    row.enabled.set(false);
+        if resp.revision == prev_rev {
+            // Same settings revision (e.g. secret key rotation updated `kid`/`updated_at`
+            // without publishing a new revision): refresh baseline metadata safely.
+            self.base_snapshot.set(Some(incoming));
+        }
+        if !section_changed || resp.revision == prev_rev {
+            self.age_policy.set(resp.age_policy);
+            self.rows.with_untracked(|rows| {
+                for row in rows {
+                    if !row.id.is_allowed_under(resp.age_policy) {
+                        row.enabled.set(false);
+                    }
+                    if resp.age_policy != AgeVerificationPolicy::SelfAttestation {
+                        row.soft_birthday_check.set(false);
+                    }
+                    if let Some(view) = resp.providers.iter().find(|v| v.config.id == row.id) {
+                        row.has_client_secret.set(view.has_client_secret);
+                        row.kid.set(view.kid.clone());
+                        row.updated_at.set(view.updated_at);
+                        row.updated_by.set(view.updated_by.clone());
+                    }
                 }
-                if resp.age_policy != AgeVerificationPolicy::SelfAttestation {
-                    row.soft_birthday_check.set(false);
-                }
-                if let Some(view) = resp.providers.iter().find(|v| v.config.id == row.id) {
-                    row.has_client_secret.set(view.has_client_secret);
-                    row.kid.set(view.kid.clone());
-                    row.updated_at.set(view.updated_at);
-                    row.updated_by.set(view.updated_by.clone());
-                }
-            }
-        });
+            });
+        }
     }
 }
 
@@ -803,4 +971,191 @@ pub fn provide_admin_drafts() -> AdminDraftStore {
 
 pub fn use_admin_drafts() -> AdminDraftStore {
     expect_context::<AdminDraftStore>()
+}
+
+#[cfg(test)]
+mod tests {
+    use site_access::{
+        AuthProviderPublicConfig, GeoPolicy, LegalDocConfig, SimilarityDefaults,
+    };
+
+    use super::*;
+    use crate::api::{
+        AccessPolicy, AccountsSummary, ItemPricing, PaymentsSummary, PlanTerms, SafetyOverview,
+    };
+
+    fn sample_safety(rev: u64, policies: Vec<ContentPolicy>) -> SafetyConfigResp {
+        SafetyConfigResp {
+            schema_version: 3,
+            revision: rev,
+            min_enforce_rev: rev,
+            policy_digest: "d".into(),
+            vocab_digest: "v".into(),
+            activation_status: "active".into(),
+            safety_enabled: true,
+            policies,
+            presets: Vec::new(),
+            unclassified_mode: UnclassifiedMode::Placeholder,
+            fixed_blur_enabled: false,
+            age_policy: AgeVerificationPolicy::Off,
+            age_gate_trigger: AgeGateTrigger::Off,
+            similarity: SimilarityDefaults {
+                dinov3_min: 0.25,
+                siglip2_min: 0.25,
+            },
+            geo: GeoPolicy::default(),
+            legal: LegalDocConfig::default(),
+            legacy_unclassified_note: String::new(),
+            legacy_upgrade_notice: None,
+        }
+    }
+
+    fn sample_overview(rev: u64, login_required: bool) -> OverviewResp {
+        OverviewResp {
+            admin_email: "admin@example.com".into(),
+            schema_version: 3,
+            revision: rev,
+            min_enforce_rev: rev,
+            policy_digest: "d".into(),
+            vocab_digest: "v".into(),
+            activation_status: "active".into(),
+            access: AccessPolicy {
+                login_required,
+                free_media_folders: Vec::new(),
+                items: [ItemPricing {
+                    price: 1,
+                    daily_free: 0,
+                }; 5],
+                plans: [
+                    PlanTerms {
+                        price: 20_000,
+                        views: Some(2_000),
+                        searches: 10,
+                    },
+                    PlanTerms {
+                        price: 50_000,
+                        views: None,
+                        searches: 50,
+                    },
+                ],
+                signup_points: 3_000,
+                points_per_usd: 10_000,
+                minimum_topup: 1_000,
+                eth_deposit: String::new(),
+                sol_deposit: String::new(),
+            },
+            safety: SafetyOverview {
+                safety_enabled: true,
+                policy_count: 0,
+                active_switcher_count: 0,
+                active_blur_count: 0,
+                age_policy: AgeVerificationPolicy::Off,
+                age_gate_trigger: AgeGateTrigger::Off,
+                blocked_country_count: 0,
+                fixed_blur_enabled: false,
+            },
+            accounts_summary: AccountsSummary::default(),
+            payments_summary: PaymentsSummary::default(),
+            open_report_count: 0,
+            legacy_unclassified_note: String::new(),
+            legacy_upgrade_notice: None,
+        }
+    }
+
+    #[test]
+    fn dirty_draft_pins_base_revision_when_same_section_changes_on_refresh() {
+        let rev5 = sample_safety(5, Vec::new());
+        let base_fp = safety_section_fingerprint(&rev5);
+
+        // Another admin publishes a new safety restriction at rev 6.
+        let mut pol = compact_safety_presets().into_iter().next().unwrap();
+        pol.enabled = true;
+        let rev6_safety_changed = sample_safety(6, vec![pol]);
+        let changed = safety_section_fingerprint(&rev6_safety_changed) != base_fp;
+        assert!(changed);
+
+        // Dirty safety draft MUST stay pinned at base rev 5 and surface conflict rev 6
+        // so submitting triggers server-side 409 instead of erasing rev 6's restriction.
+        assert_eq!(reconcile_dirty_revision(5, 6, changed), (5, Some(6)));
+        // Same-revision metadata refreshes (e.g. secret key rotation) do not create a rev conflict.
+        assert_eq!(reconcile_dirty_revision(5, 5, true), (5, None));
+    }
+
+    #[test]
+    fn dirty_draft_fast_forwards_when_only_unrelated_section_changed() {
+        let rev5 = sample_safety(5, Vec::new());
+        let base_safety_fp = safety_section_fingerprint(&rev5);
+        let base_geo_fp = geo_section_fingerprint(&rev5);
+
+        // Another tab saves Geo at rev 6 without changing Safety policies.
+        let mut rev6_geo_only = sample_safety(6, Vec::new());
+        rev6_geo_only.geo.blocked_countries = vec!["KP".into()];
+
+        let safety_changed = safety_section_fingerprint(&rev6_geo_only) != base_safety_fp;
+        let geo_changed = geo_section_fingerprint(&rev6_geo_only) != base_geo_fp;
+        assert!(!safety_changed);
+        assert!(geo_changed);
+
+        assert_eq!(reconcile_dirty_revision(5, 6, safety_changed), (6, None));
+        assert_eq!(reconcile_dirty_revision(5, 6, geo_changed), (5, Some(6)));
+    }
+
+    #[test]
+    fn access_and_providers_fingerprints_detect_concurrent_edits() {
+        let ov1 = sample_overview(1, true);
+        let ov2_same = sample_overview(2, true);
+        let ov2_diff = sample_overview(2, false);
+        assert_eq!(
+            access_section_fingerprint(&ov1),
+            access_section_fingerprint(&ov2_same)
+        );
+        assert_ne!(
+            access_section_fingerprint(&ov1),
+            access_section_fingerprint(&ov2_diff)
+        );
+
+        let pv = ProviderView {
+            config: AuthProviderPublicConfig {
+                id: AuthProviderId::Siwe,
+                enabled: true,
+                display_name: None,
+                issuer: None,
+                public_client_id: None,
+                soft_birthday_check: false,
+            },
+            supports_strict_age_verification: false,
+            allowed_under_age_policy: true,
+            secret_field_name: None,
+            has_client_secret: false,
+            kid: None,
+            updated_at: None,
+            updated_by: None,
+        };
+        let p1 = ProvidersResp {
+            ok: true,
+            unchanged: false,
+            pending_activation: false,
+            activation_status: "active".into(),
+            revision: 3,
+            min_enforce_rev: 3,
+            policy_digest: "d".into(),
+            digest: "d".into(),
+            age_policy: AgeVerificationPolicy::Off,
+            current_kid: "k1".into(),
+            has_prev_key: false,
+            public_origin: "https://example.com".into(),
+            providers: vec![pv.clone()],
+        };
+        let mut p2 = p1.clone();
+        p2.revision = 4;
+        assert_eq!(
+            providers_section_fingerprint(&p1),
+            providers_section_fingerprint(&p2)
+        );
+        p2.providers[0].config.enabled = false;
+        assert_ne!(
+            providers_section_fingerprint(&p1),
+            providers_section_fingerprint(&p2)
+        );
+    }
 }

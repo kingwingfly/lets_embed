@@ -24,6 +24,8 @@ pub struct SessionIssueReq {
     pub sid: String,
     pub auth_method: String,
     pub identity_key: String,
+    #[serde(default)]
+    pub binding_id: String,
     pub assurance_level: AssuranceLevel,
     pub strict_age_ok: bool,
     pub expires_at: u64,
@@ -84,6 +86,8 @@ pub struct SessionInfoResp {
     pub sid: String,
     pub auth_method: String,
     pub identity_key: String,
+    #[serde(default)]
+    pub binding_id: String,
     pub assurance_level: AssuranceLevel,
     pub strict_age_ok: bool,
     pub created_at: u64,
@@ -115,7 +119,7 @@ pub enum DoPrefsUpdateOutcome {
 pub struct TermsAcceptReq {
     pub terms_version: u32,
     pub terms_digest: String,
-    pub accepted_at: u64,
+    pub accepted_at: Option<u64>,
     #[serde(default)]
     pub self_attestation: Option<bool>,
     #[serde(default)]
@@ -187,6 +191,8 @@ pub struct MergePreviewDoResp {
     pub banned: bool,
     pub suspended: bool,
     pub merged_into: Option<String>,
+    #[serde(default)]
+    pub drained_merge_id: Option<String>,
     pub credits: MergeCreditBreakdown,
 }
 

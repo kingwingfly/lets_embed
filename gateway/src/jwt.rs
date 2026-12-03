@@ -124,7 +124,21 @@ impl Audience {
 struct JwtClaim {
     aud: Audience,
     exp: u64,
+    nbf: Option<u64>,
     iss: String,
+}
+
+impl JwtClaim {
+    fn validate_time(&self, now: SystemTime) -> anyhow::Result<()> {
+        let now = now.duration_since(UNIX_EPOCH)?.as_secs();
+        if self.nbf.is_some_and(|nbf| now < nbf) {
+            bail!("not yet valid");
+        }
+        if self.exp <= now {
+            bail!("expired");
+        }
+        Ok(())
+    }
 }
 
 #[tracing::instrument(skip_all, ret)]
@@ -151,24 +165,43 @@ pub fn verify(jwt: impl AsRef<[u8]>, expected_aud: impl AsRef<str>) -> anyhow::R
     let sig = URL_SAFE_NO_PAD.decode(sig_b64)?;
     pub_key.verify_sig(signing_input.as_bytes(), &sig)?;
 
-    let claim = URL_SAFE_NO_PAD.decode(claim_b64)?;
-    let JwtClaim { aud, exp, iss, .. } = serde_json::from_slice(&claim)?;
+    let claim: JwtClaim = serde_json::from_slice(&URL_SAFE_NO_PAD.decode(claim_b64)?)?;
 
-    if !aud.contains(expected_aud.as_ref()) {
+    if !claim.aud.contains(expected_aud.as_ref()) {
         bail!("aud mismatch");
     }
 
-    if iss != format!("https://{team}.cloudflareaccess.com") {
+    if claim.iss != format!("https://{team}.cloudflareaccess.com") {
         bail!("iss mismatch");
     }
 
-    let now = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap()
-        .as_secs();
-    if exp < now {
-        bail!("expired");
+    claim.validate_time(SystemTime::now())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn access_assertion_validity_includes_nbf_and_excludes_exp() {
+        let claim: JwtClaim =
+            serde_json::from_str(r#"{"aud":"app","iss":"team","nbf":10,"exp":12}"#).unwrap();
+        let at = |secs| UNIX_EPOCH + Duration::from_secs(secs);
+        assert!(claim.validate_time(at(9)).is_err());
+        assert!(claim.validate_time(at(10)).is_ok());
+        assert!(claim.validate_time(at(11)).is_ok());
+        assert!(claim.validate_time(at(12)).is_err());
     }
 
-    Ok(())
+    #[test]
+    fn omitted_nbf_is_valid_and_clock_errors_propagate() {
+        let claim: JwtClaim =
+            serde_json::from_str(r#"{"aud":"app","iss":"team","exp":12}"#).unwrap();
+        assert!(claim.validate_time(UNIX_EPOCH).is_ok());
+        assert!(
+            claim
+                .validate_time(UNIX_EPOCH - Duration::from_secs(1))
+                .is_err()
+        );
+    }
 }

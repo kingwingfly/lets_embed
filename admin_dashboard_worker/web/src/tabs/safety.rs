@@ -202,11 +202,13 @@ pub fn SafetyTab(
             .map(EditablePolicyCard::to_policy)
             .collect();
 
+        let base_rev = draft.revision.get_untracked();
+
         // Client-side full Policy v3 validation (catches WD-Tagger typos, Block+click,
         // Age18+Off, invalid country codes, and term/depth limits before round-trip).
         let candidate = PublicSitePolicy {
             schema_version: SITE_POLICY_SCHEMA_VERSION,
-            revision: current.revision.saturating_add(1),
+            revision: base_rev.saturating_add(1),
             min_enforce_rev: current.min_enforce_rev,
             policy_digest: String::new(),
             vocab_digest: WD_VOCAB_DIGEST.to_string(),
@@ -230,7 +232,7 @@ pub fn SafetyTab(
         draft.server_field_errors.set(Vec::new());
 
         let req = SaveSafetyReq {
-            revision: current.revision,
+            revision: base_rev,
             safety_enabled: draft.safety_enabled.get_untracked(),
             policies,
             unclassified_mode: draft.unclassified_mode.get_untracked(),
@@ -248,6 +250,7 @@ pub fn SafetyTab(
                 Ok(ActivationResult::Active(resp)) => {
                     draft.revision.set(resp.revision);
                     draft.min_enforce_rev.set(resp.min_enforce_rev);
+                    draft.conflict_revision.set(None);
                     draft.dirty.set(false);
                     if resp.unchanged {
                         toasts.info(format!("No changes to save (rev #{})", resp.revision), None);
@@ -272,6 +275,7 @@ pub fn SafetyTab(
                 Ok(ActivationResult::PendingActivation(pending)) => {
                     draft.revision.set(pending.revision);
                     draft.min_enforce_rev.set(pending.min_enforce_rev);
+                    draft.conflict_revision.set(None);
                     draft.dirty.set(false);
                     toasts.warning(
                         format!(
@@ -293,6 +297,19 @@ pub fn SafetyTab(
 
     view! {
         <form class="adm-stack" on:submit=on_save>
+            {move || draft.conflict_revision.get().map(|srv_rev| view! {
+                <div class="adm-inline-warn" style="display:flex;align-items:center;justify-content:space-between;gap:12px;">
+                    <span>
+                        {format!(
+                            "Content Safety policies changed on the server to rev #{srv_rev} while you have unsaved edits based on rev #{}. Reload latest before publishing to avoid a 409 conflict.",
+                            draft.revision.get()
+                        )}
+                    </span>
+                    <button type="button" class="adm-btn adm-btn--sm" on:click=on_discard>
+                        "Reload latest"
+                    </button>
+                </div>
+            })}
             // Global Policy v3 Engine Card
             <section class="adm-card">
                 <div class="adm-card-head">

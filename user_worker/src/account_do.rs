@@ -5,7 +5,9 @@
 use std::collections::{HashMap, HashSet};
 
 use serde::de::DeserializeOwned;
-use worker::{Date, DurableObject, Env, Method, Request, Response, Result, State, durable_object};
+use worker::{
+    Date, DurableObject, Env, ListOptions, Method, Request, Response, Result, State, durable_object,
+};
 
 use crate::types::{
     BalanceResp, BanReq, ChargeKind, ChargeReq, ChargeResp, CreditReq, CreditType, HoldReq,
@@ -43,6 +45,41 @@ fn is_recent_view(path: &str, now: u64, maps: [&HashMap<String, u64>; 2]) -> boo
     maps.iter()
         .any(|m| m.get(path).is_some_and(|&first_seen| first_seen > cutoff))
 }
+
+/// Returns every `seen:<day>` KV key strictly older than `min_keep_day`.
+/// Unrelated keys and malformed `seen:*` suffixes are ignored safely.
+pub(crate) fn expired_seen_keys<'a>(
+    keys: impl IntoIterator<Item = &'a str>,
+    min_keep_day: u64,
+) -> Vec<String> {
+    keys.into_iter()
+        .filter_map(|k| {
+            let day = k.strip_prefix("seen:")?.parse::<u64>().ok()?;
+            (day < min_keep_day).then(|| k.to_string())
+        })
+        .collect()
+}
+
+/// Guarded D1 plan expiration mirror cleanup: clears `users_v2.plan` and
+/// `plan_period_end` ONLY if `plan_period_end` is NULL (legacy row) or
+/// `<= expired_end`, so a concurrent renewal with a later `plan_period_end`
+/// is NEVER wiped by a delayed alarm reconciliation.
+pub(crate) const RECONCILE_EXPIRED_PLAN_D1_SQL: &str =
+    "UPDATE users_v2 \
+        SET plan = NULL, plan_period_end = NULL \
+      WHERE (account_do_key = ?1 OR id = ?1) \
+        AND (plan_period_end IS NULL OR plan_period_end <= ?2)";
+
+/// Guarded legacy `users.plan` cleanup paired with `RECONCILE_EXPIRED_PLAN_D1_SQL`.
+pub(crate) const RECONCILE_EXPIRED_LEGACY_USERS_SQL: &str =
+    "UPDATE users \
+        SET plan = NULL \
+      WHERE address = ?1 \
+        AND NOT EXISTS ( \
+            SELECT 1 FROM users_v2 \
+             WHERE (account_do_key = ?1 OR id = ?1) \
+               AND plan IS NOT NULL \
+        )";
 
 /// Whether a new usage window should be opened: none yet, or the current one has
 /// elapsed (`now` reached `win_start + WINDOW_SECS`).
@@ -614,6 +651,32 @@ fn is_closed_or_merged_state(suspended: bool, merged_into: Option<&str>) -> bool
     suspended || merged_into.is_some()
 }
 
+pub(crate) const IDENTITY_REVOKE_SQL: &str =
+    "INSERT INTO identity_revocations(identity_key, generation) VALUES(?1, 1)
+     ON CONFLICT(identity_key) DO UPDATE SET generation = generation + 1";
+
+pub(crate) const SESSION_ISSUE_SQL: &str =
+    "INSERT INTO sessions
+     (sid, auth_method, identity_key, assurance_level, strict_age_ok, created_at, expires_at, binding_id)
+     SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8
+     WHERE COALESCE((SELECT generation FROM identity_revocations WHERE identity_key=?3), 0) = ?9";
+
+// A version identifies one digest. Login hydration carries no self-attestation
+// and can only seed missing terms or advance the stored acceptance.
+const TERMS_ACCEPT_SQL: &str =
+    "INSERT INTO user_safety_state (id, terms_version, terms_digest, terms_accepted_at, self_attested_18)
+     VALUES (1, ?1, ?2, ?3, ?4)
+     ON CONFLICT(id) DO UPDATE SET
+        terms_version = excluded.terms_version,
+        terms_digest = excluded.terms_digest,
+        terms_accepted_at = excluded.terms_accepted_at,
+        self_attested_18 = MAX(self_attested_18, excluded.self_attested_18)
+     WHERE (terms_version IS NULL OR excluded.terms_version >= terms_version)
+       AND (terms_accepted_at IS NULL OR excluded.terms_accepted_at >= terms_accepted_at)
+       AND (terms_version IS NOT excluded.terms_version OR terms_digest IS NULL OR terms_digest = excluded.terms_digest)
+       AND ((terms_version, terms_digest, terms_accepted_at) IS NOT
+            (excluded.terms_version, excluded.terms_digest, excluded.terms_accepted_at) OR excluded.self_attested_18 = 1)";
+
 /// Pure gate ensuring `merge_drain` rejects (`409`) whenever live uncommitted user holds exist.
 fn check_merge_drain_holds_gate(live_hold_count: usize) -> std::result::Result<(), &'static str> {
     if live_hold_count > 0 {
@@ -1036,6 +1099,27 @@ fn refund_window_counters(
 }
 
 const HOLD_TTL_SECS: i64 = 600;
+
+const RESOLVE_HOLD_LEASE_SQL: &str =
+    "SELECT hold_id, 1 AS had_lease FROM hold_leases WHERE lease_id = ?1 AND is_guest = ?2
+     UNION ALL
+     SELECT h.hold_id, 0 AS had_lease FROM charge_holds h
+     WHERE h.hold_id = ?1 AND h.is_guest = ?2 AND (?3 IS NULL OR h.created_at > ?3)
+       AND NOT EXISTS (SELECT 1 FROM hold_leases l WHERE l.hold_id = h.hold_id)
+     LIMIT 1";
+const DELETE_CHARGE_HOLD_SQL: &str =
+    "DELETE FROM charge_holds WHERE hold_id = ?1 AND is_guest = ?2";
+
+const NEXT_HOLD_SWEEP_SQL: &str =
+    "SELECT MIN(created_at) AS min_created FROM (
+        SELECT MAX(h.created_at, COALESCE(
+            (SELECT MAX(l.created_at) FROM hold_leases l WHERE l.hold_id = h.hold_id), h.created_at
+        )) AS created_at FROM charge_holds h
+        UNION ALL
+        SELECT MIN(l.created_at) FROM hold_leases l
+        WHERE NOT EXISTS (SELECT 1 FROM charge_holds h WHERE h.hold_id = l.hold_id)
+     )";
+
 const PREVIEW_BUDGET_WINDOW_SECS: i64 = 300;
 const PREVIEW_BUDGET_MAX_PER_WINDOW: u32 = 240;
 const PREVIEW_ITEM_MAX_HITS_PER_WINDOW: u32 = 4;
@@ -1652,15 +1736,40 @@ impl DurableObject for UserAccount {
     async fn alarm(&self) -> Result<Response> {
         let storage = self.state.storage();
         let now = now_secs();
+        let today = now / 86_400;
         // Reclaim and refund any expired uncommitted charge holds (Cycle 2 D-3 / Cycle 3 H4).
         // Propagate errors so the Workers runtime retries the alarm rather than dropping refunds.
         self.reclaim_expired_holds(now as i64, true).await?;
+        let _ = self
+            .prune_expired_seen_buckets(today.saturating_sub(1))
+            .await;
+        self.prune_expired_free_usage(today);
+
         if storage.get::<String>("plan").await?.is_some() {
             let period_end: u64 = self.get_or("period_end", 0).await?;
             if period_end <= now {
                 // An inactive plan already hides its allowances. Keep the counters in
                 // case the user subscribes again during the same five-hour window.
                 storage.delete("plan").await?;
+                storage.put("pending_plan_expire_end", period_end).await?;
+            }
+        }
+        if let Some(expired_end) = storage.get::<u64>("pending_plan_expire_end").await? {
+            let renewed = storage.get::<String>("plan").await?.is_some()
+                && self.get_or("period_end", 0u64).await? > now;
+            if renewed {
+                storage.delete("pending_plan_expire_end").await?;
+            } else {
+                match self.reconcile_expired_plan_d1(expired_end).await {
+                    Ok(()) => {
+                        storage.delete("pending_plan_expire_end").await?;
+                    }
+                    Err(e) => {
+                        worker::console_error!(
+                            "reconcile_expired_plan_d1 failed (will retry on next alarm): {e:?}"
+                        );
+                    }
+                }
             }
         }
         self.schedule_next_alarm(now).await?;
@@ -1669,6 +1778,104 @@ impl DurableObject for UserAccount {
 }
 
 impl UserAccount {
+    async fn do_account_key(&self) -> Result<Option<String>> {
+        if let Some(name) = self
+            .state
+            .id()
+            .name()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+        {
+            return Ok(Some(name));
+        }
+        Ok(self
+            .state
+            .storage()
+            .get::<String>("address")
+            .await?
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty()))
+    }
+
+    async fn reconcile_expired_plan_d1(&self, expired_end: u64) -> Result<()> {
+        let Some(do_key) = self.do_account_key().await? else {
+            return Ok(());
+        };
+        let db = self.env.d1(crate::D1_BINDING)?;
+        let mut stmts = Vec::with_capacity(2);
+        stmts.push(
+            db.prepare(RECONCILE_EXPIRED_PLAN_D1_SQL)
+                .bind(&[do_key.as_str().into(), (expired_end as f64).into()])?,
+        );
+        if crate::session::is_valid_principal(&do_key) {
+            stmts.push(
+                db.prepare(RECONCILE_EXPIRED_LEGACY_USERS_SQL)
+                    .bind(&[do_key.as_str().into()])?,
+            );
+        }
+        let results = db.batch(stmts).await?;
+        if let Some(failed) = results.into_iter().find(|r| !r.success()) {
+            return Err(worker::Error::RustError(
+                failed
+                    .error()
+                    .unwrap_or_else(|| "D1 plan expiration reconciliation failed".into()),
+            ));
+        }
+        Ok(())
+    }
+
+    /// Sweeps and deletes all `seen:<day>` KV buckets strictly older than `min_keep_day`
+    /// in bounded lexicographic pages so intermittent viewing never leaks storage.
+    async fn prune_expired_seen_buckets(&self, min_keep_day: u64) -> Result<usize> {
+        if min_keep_day == 0 {
+            return Ok(0);
+        }
+        const PAGE_LIMIT: usize = 64;
+        const DELETE_BATCH_MAX: usize = 128;
+
+        let storage = self.state.storage();
+        let mut start_after: Option<String> = None;
+        let mut deleted_total = 0usize;
+
+        loop {
+            let mut opts = ListOptions::new().prefix("seen:").limit(PAGE_LIMIT);
+            if let Some(ref start_key) = start_after {
+                opts = opts.start(start_key);
+            }
+            let page = storage.list_with_options(opts).await?;
+            let page_keys: Vec<String> = js_sys::Array::from(&page.keys())
+                .iter()
+                .filter_map(|v| v.as_string())
+                .collect();
+            let fetched = page_keys.len();
+            if fetched == 0 {
+                break;
+            }
+            let last_key = page_keys.last().cloned();
+            let to_delete = expired_seen_keys(page_keys.iter().map(String::as_str), min_keep_day);
+            for chunk in to_delete.chunks(DELETE_BATCH_MAX) {
+                let batch: Vec<&str> = chunk.iter().map(String::as_str).collect();
+                deleted_total = deleted_total.saturating_add(storage.delete_multiple(batch).await?);
+            }
+            if fetched < PAGE_LIMIT {
+                break;
+            }
+            let Some(last) = last_key else {
+                break;
+            };
+            start_after = Some(format!("{last}\0"));
+        }
+        Ok(deleted_total)
+    }
+
+    /// Deletes expired `free_usage` rows on DO SQLite without creating the table on cold DOs.
+    fn prune_expired_free_usage(&self, current_day: u64) {
+        let db = self.state.storage().sql();
+        let _ = db.exec(
+            "DELETE FROM free_usage WHERE day < ?1",
+            vec![(current_day as i64).into()],
+        );
+    }
     async fn load_policy_cached(&self) -> Result<Policy> {
         let now = now_ms();
         if let Some(policy) = self.settings_cache.get(now) {
@@ -1703,13 +1910,14 @@ impl UserAccount {
         self.write_fields(fields).await?;
         if end <= now {
             storage.delete("plan").await?;
+        } else {
+            storage.delete("pending_plan_expire_end").await?;
         }
         self.schedule_next_alarm(now).await?;
         Ok(())
     }
 
-    /// Schedules the DO alarm for the earliest pending expiry across active
-    /// subscriptions and uncommitted `charge_holds`.
+    /// Schedules the next subscription, charge hold, commit receipt, or plan-mirror expiry.
     async fn schedule_next_alarm(&self, now: u64) -> Result<()> {
         let storage = self.state.storage();
         let mut earliest: Option<u64> = None;
@@ -1721,21 +1929,21 @@ impl UserAccount {
             }
         }
 
+        if storage.get::<u64>("pending_plan_expire_end").await?.is_some() {
+            let retry_at = now.saturating_add(60);
+            earliest = Some(match earliest {
+                Some(cur) => cur.min(retry_at),
+                None => retry_at,
+            });
+        }
+
         if let Ok(db) = self.ensure_holds_table() {
             #[derive(serde::Deserialize)]
             struct MinRow {
                 min_created: Option<i64>,
             }
             if let Ok(rows) = db
-                .exec(
-                    "SELECT MIN(\
-                        MAX(\
-                            h.created_at,\
-                            COALESCE((SELECT MAX(l.created_at) FROM hold_leases l WHERE l.hold_id = h.hold_id), h.created_at)\
-                        )\
-                     ) AS min_created FROM charge_holds h",
-                    None,
-                )
+                .exec(NEXT_HOLD_SWEEP_SQL, None)
                 .and_then(|c| c.to_array::<MinRow>())
                 && let Some(min_created) = rows.first().and_then(|r| r.min_created)
             {
@@ -1919,31 +2127,60 @@ impl UserAccount {
         db: &worker::SqlStorage,
         lease_or_hold_id: &str,
         is_guest: bool,
+        legacy_cutoff: Option<i64>,
     ) -> Result<Option<(String, bool)>> {
         #[derive(serde::Deserialize)]
         struct HoldIdRow {
             hold_id: String,
+            had_lease: i64,
         }
-        let guest_flag: i64 = if is_guest { 1 } else { 0 };
-        let lease_rows: Vec<HoldIdRow> = db
+        let rows: Vec<HoldIdRow> = db
             .exec(
-                "SELECT hold_id FROM hold_leases WHERE lease_id = ?1 AND is_guest = ?2",
-                vec![lease_or_hold_id.into(), guest_flag.into()],
+                RESOLVE_HOLD_LEASE_SQL,
+                vec![
+                    lease_or_hold_id.into(),
+                    i64::from(is_guest).into(),
+                    legacy_cutoff.into(),
+                ],
             )?
             .to_array()?;
-        if let Some(row) = lease_rows.into_iter().next() {
-            return Ok(Some((row.hold_id, true)));
+        Ok(rows
+            .into_iter()
+            .next()
+            .map(|r| (r.hold_id, r.had_lease != 0)))
+    }
+
+    /// Commit removes the refundable parent and keeps its leases as receipts until
+    /// the expiry sweep. A refund removes the leases, so it cannot confirm a retry.
+    fn hold_for_commit(
+        &self,
+        db: &worker::SqlStorage,
+        lease_id: &str,
+        is_guest: bool,
+        now: i64,
+    ) -> Result<Option<String>> {
+        // An expired lease-free parent may already be partway through an alarm refund.
+        let Some((parent, had_lease)) =
+            Self::resolve_lease_hold_id(db, lease_id, is_guest, Some(now - HOLD_TTL_SECS))?
+        else {
+            return Ok(None);
+        };
+        if self.refunding_holds.borrow().contains(&parent) {
+            return Ok(None);
         }
-        // Fallback for any in-flight hold created right before `hold_leases` rollout.
-        let legacy_rows: Vec<HoldIdRow> = db
-            .exec(
-                "SELECT h.hold_id FROM charge_holds h \
-                 WHERE h.hold_id = ?1 AND h.is_guest = ?2 \
-                   AND NOT EXISTS (SELECT 1 FROM hold_leases l WHERE l.hold_id = h.hold_id)",
-                vec![lease_or_hold_id.into(), guest_flag.into()],
-            )?
-            .to_array()?;
-        Ok(legacy_rows.into_iter().next().map(|r| (r.hold_id, false)))
+        if had_lease {
+            db.exec(
+                "UPDATE hold_leases SET created_at = ?2 WHERE hold_id = ?1
+                 AND EXISTS (SELECT 1 FROM charge_holds WHERE hold_id = ?1)",
+                vec![parent.as_str().into(), now.into()],
+            )?;
+        } else {
+            db.exec(
+                "INSERT INTO hold_leases (lease_id, hold_id, is_guest, created_at) VALUES (?1, ?1, ?2, ?3)",
+                vec![parent.as_str().into(), i64::from(is_guest).into(), now.into()],
+            )?;
+        }
+        Ok(Some(parent))
     }
 
     fn peek_charge_hold(
@@ -2276,7 +2513,7 @@ impl UserAccount {
         };
         let guest_flag: i64 = if is_guest { 1 } else { 0 };
         db.exec(
-            "DELETE FROM charge_holds WHERE hold_id = ?1 AND is_guest = ?2",
+            DELETE_CHARGE_HOLD_SQL,
             vec![hold_id.into(), guest_flag.into()],
         )?;
         Ok(Some(hold))
@@ -2522,16 +2759,13 @@ impl UserAccount {
         let db = self.ensure_holds_table()?;
         // Resolve and consume `req.hold_id` BEFORE background expiry reclamation so a
         // valid commit on the TTL boundary can never self-refund the hold being committed (Cycle 4 I2).
-        if let Some((parent_hold_id, _)) = Self::resolve_lease_hold_id(&db, &req.hold_id, true)? {
-            db.exec(
-                "DELETE FROM hold_leases WHERE hold_id = ?1",
-                vec![parent_hold_id.clone().into()],
-            )?;
-            db.exec(
-                "DELETE FROM charge_holds WHERE hold_id = ?1 AND is_guest = 1",
-                vec![parent_hold_id.into()],
-            )?;
-        }
+        let Some(parent_hold_id) = self.hold_for_commit(&db, &req.hold_id, true, now)? else {
+            return Response::error("hold unavailable", 409);
+        };
+        db.exec(
+            DELETE_CHARGE_HOLD_SQL,
+            vec![parent_hold_id.into(), 1.into()],
+        )?;
         let _ = self.reclaim_expired_holds(now, false).await;
         Response::ok("")
     }
@@ -2541,8 +2775,11 @@ impl UserAccount {
         let _ = self.reclaim_expired_holds(now, false).await;
         let db = self.ensure_holds_table()?;
         let Some((parent_hold_id, had_lease)) =
-            Self::resolve_lease_hold_id(&db, &req.hold_id, true)?
+            Self::resolve_lease_hold_id(&db, &req.hold_id, true, None)?
         else {
+            return Response::ok("");
+        };
+        let Some(hold) = Self::peek_charge_hold(&db, &parent_hold_id, true)? else {
             return Response::ok("");
         };
         if had_lease {
@@ -2564,9 +2801,6 @@ impl UserAccount {
                 return Response::ok("");
             }
         }
-        let Some(hold) = Self::peek_charge_hold(&db, &parent_hold_id, true)? else {
-            return Response::ok("");
-        };
         self.refund_and_delete_hold(&db, &parent_hold_id, hold, true)
             .await?;
         Response::ok("")
@@ -3331,7 +3565,7 @@ impl UserAccount {
         let today_key = format!("seen:{day}");
         let today: Option<HashMap<String, u64>> = storage.get(&today_key).await?;
         let yesterday: HashMap<String, u64> = self
-            .get_or(&format!("seen:{}", day - 1), HashMap::new())
+            .get_or(&format!("seen:{}", day.saturating_sub(1)), HashMap::new())
             .await?;
 
         let rule = policy.item(req.kind);
@@ -3495,8 +3729,9 @@ impl UserAccount {
         }
 
         if new_day {
-            // drop the map that fell out of the dedupe horizon (bounded storage)
-            storage.delete(&format!("seen:{}", day - 2)).await?;
+            // Sweep every dedupe bucket older than the 2-day retention cutoff (bounded storage).
+            self.prune_expired_seen_buckets(day.saturating_sub(1))
+                .await?;
         }
         today_map.insert(req.path, now);
         let total_views: i64 = self.get_or("total_views", 0).await? + 1;
@@ -3803,15 +4038,10 @@ impl UserAccount {
         let db = self.ensure_holds_table()?;
         // Resolve and consume `req.hold_id` BEFORE background expiry reclamation so a
         // valid commit on the TTL boundary can never self-refund the hold being committed (Cycle 4 I2).
-        let Some((parent_hold_id, _)) = Self::resolve_lease_hold_id(&db, &req.hold_id, false)?
+        let Some(parent_hold_id) = self.hold_for_commit(&db, &req.hold_id, false, now as i64)?
         else {
-            let _ = self.reclaim_expired_holds(now as i64, false).await;
-            return Response::ok("");
+            return Response::error("hold unavailable", 409);
         };
-        db.exec(
-            "DELETE FROM hold_leases WHERE hold_id = ?1",
-            vec![parent_hold_id.clone().into()],
-        )?;
         let Some(hold) = Self::take_charge_hold(&db, &parent_hold_id, false)? else {
             let _ = self.reclaim_expired_holds(now as i64, false).await;
             return Response::ok("");
@@ -3823,8 +4053,9 @@ impl UserAccount {
         let existing: Option<HashMap<String, u64>> = storage.get(&day_key).await?;
         let new_day = existing.is_none();
         let mut day_map = existing.unwrap_or_default();
-        if new_day && hold_day >= 2 {
-            storage.delete(&format!("seen:{}", hold_day - 2)).await?;
+        if new_day {
+            let min_keep_day = (now / 86_400).saturating_sub(1).min(hold_day);
+            self.prune_expired_seen_buckets(min_keep_day).await?;
         }
         day_map.insert(hold.path, now);
         let total_views: i64 = self.get_or("total_views", 0).await? + 1;
@@ -3864,8 +4095,11 @@ impl UserAccount {
         let _ = self.reclaim_expired_holds(now, false).await;
         let db = self.ensure_holds_table()?;
         let Some((parent_hold_id, had_lease)) =
-            Self::resolve_lease_hold_id(&db, &req.hold_id, false)?
+            Self::resolve_lease_hold_id(&db, &req.hold_id, false, None)?
         else {
+            return Response::ok("");
+        };
+        let Some(hold) = Self::peek_charge_hold(&db, &parent_hold_id, false)? else {
             return Response::ok("");
         };
         if had_lease {
@@ -3887,9 +4121,6 @@ impl UserAccount {
                 return Response::ok("");
             }
         }
-        let Some(hold) = Self::peek_charge_hold(&db, &parent_hold_id, false)? else {
-            return Response::ok("");
-        };
         self.refund_and_delete_hold(&db, &parent_hold_id, hold, false)
             .await?;
         Response::ok("")
@@ -4157,6 +4388,15 @@ impl UserAccount {
         let banned = self.get_or("banned", false).await?;
         let suspended = self.get_or("suspended", false).await?;
         let merged_into: Option<String> = self.state.storage().get("merged_into").await?;
+        let drained_merge_id = if merged_into.is_some() {
+            self.state
+                .storage()
+                .get::<MergeDrainDoResp>("merge_drain")
+                .await?
+                .map(|r| r.merge_id)
+        } else {
+            None
+        };
         let total_views: i64 = self.get_or("total_views", 0).await?;
         let (plan, period_end, credits) = self
             .compute_account_credit_breakdown(policy, req.legacy_paid_deposits, now)
@@ -4170,6 +4410,7 @@ impl UserAccount {
                 banned,
                 suspended,
                 merged_into,
+                drained_merge_id,
                 credits,
             },
             200,
@@ -4195,7 +4436,7 @@ impl UserAccount {
         let storage = self.state.storage();
         if let Some(prev) = storage.get::<MergeDrainDoResp>("merge_drain").await? {
             if prev.merge_id == req.merge_id {
-                return json(&prev, 200);
+                return self.finish_merge_drain(&prev).await;
             }
             return Response::error("account was already merged", 409);
         }
@@ -4236,11 +4477,15 @@ impl UserAccount {
             "merge_drain": resp,
         }))
         .await?;
-        let _ = storage.delete("plan").await;
-        let _ = storage.delete_alarm().await;
-        // Immediately revoke ALL active revocable sessions AND legacy cutover cookies.
-        let _ = self.revoke_all_sessions_internal(&SessionRevokeAllReq::default())?;
-        json(&resp, 200)
+        self.finish_merge_drain(&resp).await
+    }
+
+    async fn finish_merge_drain(&self, receipt: &MergeDrainDoResp) -> Result<Response> {
+        let storage = self.state.storage();
+        storage.delete("plan").await?;
+        storage.delete_alarm().await?;
+        self.revoke_all_sessions_internal(&SessionRevokeAllReq::default())?;
+        json(receipt, 200)
     }
 
     /// Idempotently credit paid + airdrop points + total views from a drained account into the preserved account.
@@ -4362,6 +4607,14 @@ impl UserAccount {
             struct ColInfo {
                 name: String,
             }
+            let session_cols: Vec<ColInfo> = db.exec("PRAGMA table_info(sessions)", None)?.to_array()?;
+            if !session_cols.iter().any(|c| c.name == "binding_id") {
+                db.exec("ALTER TABLE sessions ADD COLUMN binding_id TEXT NOT NULL DEFAULT ''", None)?;
+            }
+            db.exec(
+                "CREATE TABLE IF NOT EXISTS identity_revocations (identity_key TEXT PRIMARY KEY, generation INTEGER NOT NULL)",
+                None,
+            )?;
             let cols: Vec<ColInfo> = db
                 .exec("PRAGMA table_info(user_safety_state)", None)?
                 .to_array()?;
@@ -4507,22 +4760,49 @@ impl UserAccount {
     }
 
     async fn session_issue(&self, req: SessionIssueReq) -> Result<Response> {
-        if self.get_or("banned", false).await? {
-            return Response::error("banned", 403);
-        }
         let now = now_secs();
         let effective_created_at = req.auth_time.map_or(now, |t| t.min(now));
         let db = self.ensure_session_tables(now as i64)?;
+        #[derive(serde::Deserialize)]
+        struct Generation {
+            generation: i64,
+        }
+        let generations: Vec<Generation> = db
+            .exec(
+                "SELECT generation FROM identity_revocations WHERE identity_key=?1",
+                vec![req.identity_key.as_str().into()],
+            )?
+            .to_array()?;
+        let generation = generations.first().map_or(0, |r| r.generation);
+
+        // D1 may yield to an unlink on this DO. Pair the ownership check with a
+        // conditional SQLite insert using the generation from before the await.
+        let do_key = self.get_or("address", String::new()).await?;
+        let bound = self
+            .env
+            .d1(crate::D1_BINDING)?
+            .prepare(crate::identity::LOGIN_BINDING_SQL)
+            .bind(&[
+                do_key.into(),
+                req.identity_key.as_str().into(),
+                req.binding_id.as_str().into(),
+            ])?
+            .first::<i32>(Some("bound"))
+            .await?;
+        if bound.is_none() {
+            return Response::error("sign-in identity changed", 403);
+        }
+        if self.get_or("banned", false).await? || self.is_closed_or_merged().await? {
+            return Response::error("account banned or suspended", 403);
+        }
         let strict_flag: i64 =
             if req.strict_age_ok && req.assurance_level == AssuranceLevel::Verified18 {
                 1
             } else {
                 0
             };
-        db.exec(
-            "INSERT OR REPLACE INTO sessions \
-             (sid, auth_method, identity_key, assurance_level, strict_age_ok, created_at, expires_at, revoked_at) \
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, NULL)",
+        let inserted = db.exec(
+            SESSION_ISSUE_SQL,
             vec![
                 req.sid.clone().into(),
                 req.auth_method.into(),
@@ -4531,8 +4811,13 @@ impl UserAccount {
                 strict_flag.into(),
                 (effective_created_at as i64).into(),
                 (req.expires_at as i64).into(),
+                req.binding_id.into(),
+                generation.into(),
             ],
         )?;
+        if inserted.rows_written() == 0 {
+            return Response::error("sign-in identity revoked", 403);
+        }
         json(
             &SessionIssueResp {
                 sid: req.sid,
@@ -4643,6 +4928,7 @@ impl UserAccount {
         } else {
             // Apply all requested selective revocations atomically in one DO turn (Cycle 2 B-2 / Cycle 3 H3).
             if let Some(ident) = req.identity_key.as_deref() {
+                db.exec(IDENTITY_REVOKE_SQL, vec![ident.into()])?;
                 let c: Vec<CountRow> = db
                     .exec(
                         "SELECT COUNT(*) AS n FROM sessions WHERE identity_key = ?1 AND revoked_at IS NULL AND expires_at > ?2",
@@ -4737,6 +5023,7 @@ impl UserAccount {
             sid: String,
             auth_method: String,
             identity_key: String,
+            binding_id: String,
             assurance_level: String,
             strict_age_ok: i64,
             created_at: i64,
@@ -4745,7 +5032,7 @@ impl UserAccount {
         }
         let rows: Vec<SRow> = db
             .exec(
-                "SELECT sid, auth_method, identity_key, assurance_level, strict_age_ok, \
+                "SELECT sid, auth_method, identity_key, binding_id, assurance_level, strict_age_ok, \
                  created_at, expires_at, revoked_at FROM sessions WHERE sid = ?1",
                 vec![req.sid.into()],
             )?
@@ -4759,6 +5046,7 @@ impl UserAccount {
                 sid: row.sid,
                 auth_method: row.auth_method,
                 identity_key: row.identity_key,
+                binding_id: row.binding_id,
                 assurance_level: assurance_from_str(&row.assurance_level),
                 strict_age_ok: row.strict_age_ok != 0,
                 created_at: row.created_at.max(0) as u64,
@@ -4817,28 +5105,20 @@ impl UserAccount {
     fn terms_accept(&self, req: TermsAcceptReq) -> Result<Response> {
         let now = now_secs() as i64;
         let db = self.ensure_session_tables(now)?;
-        let self_attest_flag: i64 = if req.self_attestation == Some(true) {
-            1
-        } else {
-            0
+        let Ok(accepted_at) = req.accepted_at.map(i64::try_from).transpose() else {
+            return Response::error("invalid terms acceptance time", 400);
         };
-        db.exec(
-            "INSERT INTO user_safety_state \
-             (id, terms_version, terms_digest, terms_accepted_at, self_attested_18) \
-             VALUES (1, ?1, ?2, ?3, ?4) \
-             ON CONFLICT(id) DO UPDATE SET \
-                terms_version = excluded.terms_version, \
-                terms_digest = excluded.terms_digest, \
-                terms_accepted_at = excluded.terms_accepted_at, \
-                self_attested_18 = MAX(user_safety_state.self_attested_18, excluded.self_attested_18)",
+        let updated = db.exec(
+            TERMS_ACCEPT_SQL,
             vec![
                 i64::from(req.terms_version).into(),
                 req.terms_digest.into(),
-                (req.accepted_at as i64).into(),
-                self_attest_flag.into(),
+                accepted_at.into(),
+                i64::from(req.self_attestation == Some(true)).into(),
             ],
         )?;
-        if req.self_attestation == Some(true)
+        if updated.rows_written() > 0
+            && req.self_attestation == Some(true)
             && let Some(sid) = req.sid.as_deref()
         {
             // Self-attestation upgrades `none` -> `self_attestation` ONLY (NEVER `verified_18`!).
@@ -5780,6 +6060,118 @@ mod tests {
             refund_window_counters("description", 100, None, NOW as i64, 50, 3),
             None
         );
+    }
+
+    #[tokio::test]
+    async fn commit_retries_recognize_participant_leases_and_exclude_refunded_holds() {
+        use sqlx::{Connection, SqliteConnection};
+        let mut db = SqliteConnection::connect(":memory:").await.unwrap();
+        sqlx::raw_sql(
+            "CREATE TABLE charge_holds (hold_id TEXT PRIMARY KEY, is_guest INTEGER, created_at INTEGER);
+             CREATE TABLE hold_leases (lease_id TEXT PRIMARY KEY, hold_id TEXT, is_guest INTEGER, created_at INTEGER);
+             INSERT INTO charge_holds VALUES ('paid',0,950), ('guest',1,950), ('refunding',1,400), ('legacy',0,900);
+             INSERT INTO hold_leases VALUES ('paid','paid',0,950), ('sibling','paid',0,960), ('guest','guest',1,950);",
+        )
+        .execute(&mut db)
+        .await
+        .unwrap();
+        for (parent, guest) in [("paid", false), ("guest", true)] {
+            let delete = || sqlx::query(DELETE_CHARGE_HOLD_SQL).bind(parent).bind(guest);
+            assert_eq!(delete().execute(&mut db).await.unwrap().rows_affected(), 1);
+            assert_eq!(delete().execute(&mut db).await.unwrap().rows_affected(), 0);
+        }
+        let resolve = |lease: &'static str, guest: bool| {
+            sqlx::query_scalar::<_, String>(RESOLVE_HOLD_LEASE_SQL)
+                .bind(lease)
+                .bind(guest)
+                .bind(1000 - HOLD_TTL_SECS)
+        };
+        for (lease, guest, expected) in [
+            ("paid", false, Some("paid")),
+            ("sibling", false, Some("paid")),
+            ("guest", true, Some("guest")),
+            ("guest", false, None),
+            ("legacy", false, Some("legacy")),
+            ("refunding", true, None),
+            ("missing", false, None),
+        ] {
+            let parent = resolve(lease, guest).fetch_optional(&mut db).await.unwrap();
+            assert_eq!(parent.as_deref(), expected, "{lease}");
+        }
+        sqlx::query("DELETE FROM charge_holds")
+            .execute(&mut db)
+            .await
+            .unwrap();
+        let oldest_receipt: Option<i64> = sqlx::query_scalar(NEXT_HOLD_SWEEP_SQL)
+            .fetch_one(&mut db)
+            .await
+            .unwrap();
+        assert_eq!(oldest_receipt, Some(950));
+    }
+
+    #[tokio::test]
+    async fn stale_login_hydration_preserves_the_newer_terms_acceptance() {
+        use sqlx::{Connection, SqliteConnection};
+        let mut db = SqliteConnection::connect(":memory:").await.unwrap();
+        sqlx::query(
+            "CREATE TABLE user_safety_state (id INTEGER PRIMARY KEY, terms_version INTEGER,
+             terms_digest TEXT, terms_accepted_at INTEGER, self_attested_18 INTEGER DEFAULT 0)",
+        )
+        .execute(&mut db)
+        .await
+        .unwrap();
+        let accept = |version: i64, digest: &'static str, at: Option<i64>, attest: bool| {
+            sqlx::query(TERMS_ACCEPT_SQL)
+                .bind(version)
+                .bind(digest)
+                .bind(at)
+                .bind(attest)
+        };
+        // Cold-start hydration of legacy terms, followed by explicit acceptance in another session.
+        accept(1, "first", None, false)
+            .execute(&mut db)
+            .await
+            .unwrap();
+        accept(2, "current", Some(200), true)
+            .execute(&mut db)
+            .await
+            .unwrap();
+        for (version, digest, at) in [
+            (1, "first", Some(300)),   // older version, later arrival
+            (2, "other", Some(300)),   // conflicting digest at the same version
+            (2, "current", Some(199)), // earlier acceptance of the same document
+            (2, "current", Some(200)), // replay
+            (3, "third", Some(199)),   // newer version with regressive time
+            (3, "third", None),        // no evidence of when it was accepted
+        ] {
+            assert_eq!(
+                accept(version, digest, at, false)
+                    .execute(&mut db)
+                    .await
+                    .unwrap()
+                    .rows_affected(),
+                0
+            );
+        }
+        let state = sqlx::query_as::<_, (i64, String, i64, bool)>(
+            "SELECT terms_version, terms_digest, terms_accepted_at, self_attested_18 FROM user_safety_state",
+        )
+        .fetch_one(&mut db)
+        .await
+        .unwrap();
+        assert_eq!(state, (2, "current".into(), 200, true));
+
+        // A newer snapshot of the same document, or a new version accepted in the same second, advances.
+        for (version, digest) in [(2, "current"), (3, "third")] {
+            assert_eq!(
+                accept(version, digest, Some(201), false)
+                    .execute(&mut db)
+                    .await
+                    .unwrap()
+                    .rows_affected(),
+                1
+            );
+        }
     }
 
     #[test]
@@ -6918,5 +7310,134 @@ mod tests {
             CHARGE_HOLDS_BACKFILL_SPLIT_TRACKED_SQL
                 .contains("WHERE split_tracked = 0 AND (free_cost > 0 OR airdrop_cost > 0)")
         );
+    }
+
+    #[test]
+    fn expired_seen_keys_sweeps_intermittent_gaps_and_ignores_unrelated_keys() {
+        let keys = [
+            "balance",
+            "plan",
+            "seen:not-a-day",
+            "seen:10",
+            "seen:13",
+            "seen:16",
+            "seen:18",
+            "seen:19",
+            "seen:20",
+        ];
+        // Active on day 20 -> retain day 19 and 20 (`min_keep_day = 19`), delete 10, 13, 16, 18.
+        let mut stale = expired_seen_keys(keys, 19);
+        stale.sort();
+        assert_eq!(stale, vec!["seen:10", "seen:13", "seen:16", "seen:18"]);
+
+        // Intermittent 3-day gap: visits on day 10 -> day 13 (`min_keep_day = 12`) deletes seen:10.
+        assert_eq!(expired_seen_keys(["seen:10", "seen:13"], 12), vec!["seen:10"]);
+
+        // Boundary day 0 never deletes anything.
+        assert!(expired_seen_keys(["seen:0", "seen:1"], 0).is_empty());
+    }
+
+    #[tokio::test]
+    async fn plan_expiration_reconciliation_clears_expired_and_preserves_renewals() {
+        use sqlx::Row as _;
+
+        let mut db = crate::test_db::migrated_d1().await;
+        let legacy_addr = "0x1111111111111111111111111111111111111111";
+        let renewed_addr = "0x2222222222222222222222222222222222222222";
+
+        // Seed legacy `users` rows alongside `users_v2` rows.
+        for (addr, plan) in [(legacy_addr, "pro"), (renewed_addr, "pro")] {
+            sqlx::query(
+                "INSERT INTO users (address, created_at, last_login, plan, banned) VALUES (?1, 100, 100, ?2, 0)",
+            )
+            .bind(addr)
+            .bind(plan)
+            .execute(&mut db)
+            .await
+            .unwrap();
+        }
+        for (id, do_key, plan, period_end) in [
+            (legacy_addr, legacy_addr, Some("pro"), Some(1_000_i64)),
+            (renewed_addr, renewed_addr, Some("pro"), Some(9_999_999_999_i64)),
+            ("u-legacy-null", "usr:u-legacy-null", Some("basic"), None),
+            ("u-active-basic", "usr:u-active-basic", Some("basic"), Some(9_999_999_999_i64)),
+        ] {
+            sqlx::query(
+                "INSERT INTO users_v2 (id, account_do_key, created_at, last_login, content_prefs_json, plan, plan_period_end, banned) \
+                 VALUES (?1, ?2, 100, 100, '{}', ?3, ?4, 0)",
+            )
+            .bind(id)
+            .bind(do_key)
+            .bind(plan)
+            .bind(period_end)
+            .execute(&mut db)
+            .await
+            .unwrap();
+        }
+
+        // Time-aware paid counts immediately exclude expired `legacy_addr` BEFORE reconciliation.
+        let row = sqlx::query(
+            "SELECT \
+               COALESCE(SUM(CASE WHEN plan = 'pro' AND (plan_period_end IS NULL OR plan_period_end > unixepoch()) THEN 1 ELSE 0 END), 0) AS pro, \
+               COALESCE(SUM(CASE WHEN plan = 'basic' AND (plan_period_end IS NULL OR plan_period_end > unixepoch()) THEN 1 ELSE 0 END), 0) AS basic \
+             FROM users_v2",
+        )
+        .fetch_one(&mut db)
+        .await
+        .unwrap();
+        assert_eq!(row.get::<i64, _>("pro"), 1);
+        assert_eq!(row.get::<i64, _>("basic"), 2);
+
+        // Reconcile expiration for `expired_end = 1000` across expired, renewed, and legacy-NULL accounts.
+        for key in [legacy_addr, renewed_addr, "usr:u-legacy-null"] {
+            sqlx::query(RECONCILE_EXPIRED_PLAN_D1_SQL)
+                .bind(key)
+                .bind(1_000_i64)
+                .execute(&mut db)
+                .await
+                .unwrap();
+            sqlx::query(RECONCILE_EXPIRED_LEGACY_USERS_SQL)
+                .bind(key)
+                .execute(&mut db)
+                .await
+                .unwrap();
+        }
+
+        // Expired account cleared in BOTH users_v2 and legacy users.
+        let r_exp = sqlx::query("SELECT plan, plan_period_end FROM users_v2 WHERE id = ?1")
+            .bind(legacy_addr)
+            .fetch_one(&mut db)
+            .await
+            .unwrap();
+        assert_eq!(r_exp.get::<Option<String>, _>("plan"), None);
+        assert_eq!(r_exp.get::<Option<i64>, _>("plan_period_end"), None);
+        let r_exp_leg = sqlx::query("SELECT plan FROM users WHERE address = ?1")
+            .bind(legacy_addr)
+            .fetch_one(&mut db)
+            .await
+            .unwrap();
+        assert_eq!(r_exp_leg.get::<Option<String>, _>("plan"), None);
+
+        // Renewed account (`plan_period_end > 1000`) MUST NEVER be cleared!
+        let r_ren = sqlx::query("SELECT plan, plan_period_end FROM users_v2 WHERE id = ?1")
+            .bind(renewed_addr)
+            .fetch_one(&mut db)
+            .await
+            .unwrap();
+        assert_eq!(r_ren.get::<Option<String>, _>("plan").as_deref(), Some("pro"));
+        assert_eq!(r_ren.get::<Option<i64>, _>("plan_period_end"), Some(9_999_999_999));
+        let r_ren_leg = sqlx::query("SELECT plan FROM users WHERE address = ?1")
+            .bind(renewed_addr)
+            .fetch_one(&mut db)
+            .await
+            .unwrap();
+        assert_eq!(r_ren_leg.get::<Option<String>, _>("plan").as_deref(), Some("pro"));
+
+        // Legacy NULL-expiry account cleared cleanly on alarm expiration.
+        let r_leg = sqlx::query("SELECT plan FROM users_v2 WHERE id = 'u-legacy-null'")
+            .fetch_one(&mut db)
+            .await
+            .unwrap();
+        assert_eq!(r_leg.get::<Option<String>, _>("plan"), None);
     }
 }

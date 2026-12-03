@@ -316,13 +316,8 @@ pub fn infer_tag_with_safety<'a>(
         "input" => Tensor::from_array(([batch_size, IMAGE_HEIGHT, IMAGE_WIDTH, IMAGE_CHANNEL], pixel_values))?,
     ])?;
 
-    let (shape, predictions) = output["output"].try_extract_tensor::<f32>()?;
-
-    debug_assert_eq!(shape[0], batch_size as i64);
-    debug_assert_eq!(shape[1], OUT_DIM as i64);
-
-    let tags = predictions
-        .chunks(OUT_DIM)
+    let tags = model_output::rows::<OUT_DIM>("WD-Tagger", output.get("output"), batch_size)?
+        .iter()
         .map(|prediction| {
             select_tags(
                 prediction,
@@ -364,13 +359,8 @@ pub fn infer_tag_with_coverage<'a>(
         "input" => Tensor::from_array(([batch_size, IMAGE_HEIGHT, IMAGE_WIDTH, IMAGE_CHANNEL], pixel_values))?,
     ])?;
 
-    let (shape, predictions) = output["output"].try_extract_tensor::<f32>()?;
-
-    debug_assert_eq!(shape[0], batch_size as i64);
-    debug_assert_eq!(shape[1], OUT_DIM as i64);
-
-    let tags = predictions
-        .chunks(OUT_DIM)
+    let tags = model_output::rows::<OUT_DIM>("WD-Tagger", output.get("output"), batch_size)?
+        .iter()
         .map(|prediction| {
             select_tags_with_floor(prediction, min_persisted_score, tags, always_keep_tags)
         })

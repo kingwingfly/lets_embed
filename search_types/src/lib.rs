@@ -69,6 +69,20 @@ pub struct ImageDetails {
     pub tags: Vec<Tag>,
 }
 
+/// Details authorized for one caller. Only clear images can carry tags or an OG image.
+#[derive(Debug, Clone, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct ProjectedImageDetails {
+    pub image: ProjectedImage,
+    pub post: Option<Post>,
+    pub authors: Vec<Author>,
+    pub tags: Vec<Tag>,
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub og_image_allowed: bool,
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub noindex: bool,
+}
+
 #[derive(Debug, Clone, Default, PartialEq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct PostMeta {

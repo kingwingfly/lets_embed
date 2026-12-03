@@ -62,13 +62,9 @@ where
         "pixel_values" => Tensor::from_array(([batch_size, IMAGE_CHANNEL, IMAGE_HEIGHT, IMAGE_WIDTH], pixel_values))?,
     ])?;
 
-    let (shape, predictions) = output["pooler_output"].try_extract_tensor::<f32>()?;
-
-    debug_assert_eq!(shape[0], batch_size as i64);
-    debug_assert_eq!(shape[1], EMBED_DIM as i64);
-
-    Ok(predictions
-        .chunks(EMBED_DIM)
+    let rows = model_output::rows::<EMBED_DIM>("DINOv3", output.get("pooler_output"), batch_size)?;
+    Ok(rows
+        .iter()
         .map(|chunk| {
             let mut chunk = chunk.to_vec();
             l2_normalize_inplace_simd(&mut chunk);

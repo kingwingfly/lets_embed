@@ -1,6 +1,10 @@
 use borrow_key::BorrowKey;
 use serde::{Deserialize, Serialize};
-use sqlx::{Acquire, Database, Postgres, postgres::PgQueryResult, prelude::*};
+use sqlx::{
+    Acquire, Database, Postgres,
+    postgres::{PgQueryResult, PgRow},
+    prelude::*,
+};
 
 #[derive(Debug, Clone, Serialize, Deserialize, Type)]
 #[sqlx(type_name = "translation")]
@@ -39,6 +43,9 @@ pub struct Image {
     pub name: String,
     pub width: i32,
     pub height: i32,
+    /// Version of the published WebP. Older metadata files omit this field.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub content_version: Option<String>,
 }
 
 #[derive(Debug, Default, Clone, sqlx::Type, BorrowKey, Serialize, Deserialize)]
@@ -51,18 +58,7 @@ pub struct Meta {
     pub images: Vec<Image>,
 }
 
-pub async fn upsert_metas<'a, A>(metas: &[Meta], conn: A) -> sqlx::Result<PgQueryResult>
-where
-    A: Acquire<'a, Database = Postgres>,
-{
-    if metas.is_empty() {
-        return Ok(PgQueryResult::default());
-    }
-
-    let mut tx = conn.begin().await?;
-
-    sqlx::query!(
-        r#"
+const UPSERT_META_OBJECTS: &str = r#"
             WITH input AS (
                 SELECT * FROM unnest($1::meta[]) WITH ORDINALITY
                 AS _(title, authors, tags, images, meta_ord)
@@ -75,18 +71,27 @@ where
                 ON CONFLICT (title) DO NOTHING
             ),
             ins_images AS (
-                INSERT INTO images (name, width, height)
-                SELECT DISTINCT ON (img.name) img.name, img.width, img.height
+                INSERT INTO images (name, width, height, content_version)
+                SELECT DISTINCT ON (img.name) img.name, img.width, img.height, NULLIF(btrim(img.content_version), '')
                 FROM input i
                 CROSS JOIN LATERAL unnest(i.images::image[]) WITH ORDINALITY
-                    AS img(name, width, height, img_ord)
+                    AS img(name, width, height, content_version, img_ord)
                 WHERE trim(img.name) != ''
                 ORDER BY img.name, i.meta_ord DESC, img.img_ord DESC
                 ON CONFLICT (name) DO UPDATE
                 SET width = EXCLUDED.width,
-                    height = EXCLUDED.height
-                WHERE images.width IS DISTINCT FROM EXCLUDED.width
+                    height = EXCLUDED.height,
+                    content_version = EXCLUDED.content_version,
+                    status = 'pending', attempt = 0, claimed_at = NULL,
+                    wd_min_persisted_score = NULL, wd_vocab_digest = NULL,
+                    dinov3_embedding = NULL, clip_embedding = NULL,
+                    facts_rev = images.facts_rev + 1
+                -- A legacy import without a version cannot confirm the screened bytes.
+                WHERE EXCLUDED.content_version IS NULL
+                   OR images.content_version IS DISTINCT FROM EXCLUDED.content_version
+                   OR images.width IS DISTINCT FROM EXCLUDED.width
                    OR images.height IS DISTINCT FROM EXCLUDED.height
+                RETURNING id
             ),
             ins_authors AS (
                 INSERT INTO authors (name)
@@ -96,19 +101,43 @@ where
                 WHERE trim(name) != ''
                 ORDER BY name
                 ON CONFLICT (name) DO NOTHING
+            ),
+            ins_tags AS (
+                INSERT INTO tags (name)
+                SELECT DISTINCT name
+                FROM input i
+                CROSS JOIN LATERAL unnest(i.tags::VARCHAR[]) AS _(name)
+                WHERE trim(name) != ''
+                ORDER BY name
+                ON CONFLICT (name) DO NOTHING
             )
-            INSERT INTO tags (name)
-            SELECT DISTINCT name
-            FROM input i
-            CROSS JOIN LATERAL unnest(i.tags::VARCHAR[]) AS _(name)
-            WHERE trim(name) != ''
-            ORDER BY name
-            ON CONFLICT (name) DO NOTHING
-        "#,
-        metas as _
-    )
-    .execute(&mut *tx)
-    .await?;
+            SELECT id FROM ins_images
+        "#;
+
+const CLEAR_IMAGE_TAGS: &str = "DELETE FROM wd_tag_images WHERE image_id = ANY($1)";
+
+pub async fn upsert_metas<'a, A>(metas: &[Meta], conn: A) -> sqlx::Result<PgQueryResult>
+where
+    A: Acquire<'a, Database = Postgres>,
+{
+    if metas.is_empty() {
+        return Ok(PgQueryResult::default());
+    }
+
+    let mut tx = conn.begin().await?;
+
+    let touched_images: Vec<i64> = sqlx::query(UPSERT_META_OBJECTS)
+        .bind(metas)
+        .try_map(|row: PgRow| row.try_get("id"))
+        .fetch_all(&mut *tx)
+        .await?;
+
+    if !touched_images.is_empty() {
+        sqlx::query(CLEAR_IMAGE_TAGS)
+            .bind(&touched_images)
+            .execute(&mut *tx)
+            .await?;
+    }
 
     let res = sqlx::query!(
         r#"
@@ -156,3 +185,6 @@ where
     tx.commit().await?;
     Ok(res)
 }
+
+#[cfg(test)]
+mod tests;

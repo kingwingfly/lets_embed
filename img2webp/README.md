@@ -36,7 +36,9 @@ Useful flags:
 - `--prefix <PREFIX>`: walk only a specific R2/FS directory prefix (`/` appended for directory scoping; empty prefix rejected).
 - `--full-scan`: walk the entire R2 bucket (`"/"`) recursively (e.g. one-time backfill). Resumed scans without `--delete-origin` skip downloading/re-encoding objects whose destination `source-etag` already matches.
 
-A prefix or full scan continues after an individual conversion fails. On failure it exits nonzero and prints the total and up to three object keys with their causes to stderr, even with tracing disabled. Set `RUST_LOG=img2webp=error` to log every failed key during the scan. With `-d`, successfully converted originals may already have been deleted when the summary appears.
+Published WebPs are write-once. Upload a replacement with a new filename stem, such as `photo-v2.png`, to give it its own WebP and database image record. An existing WebP must carry matching source ownership metadata for conversion retries and missing-source recovery. Local filesystem sources support conversion to R2 with the originals retained. `--delete-origin` requires ETag-conditional reads and deletes.
+
+A prefix or full scan continues after an individual conversion fails. On failure it exits nonzero and prints the total and up to three object keys with their causes to stderr, even with tracing disabled. Set `RUST_LOG=img2webp=error` to log every failed key during the scan. With `-d`, the CLI checkpoints and flushes the complete metadata to stdout before deleting any originals. An item, listing, or output failure leaves the originals available. An interrupted cleanup leaves the checkpoint for the next scan of the same prefix. Set `IMG2WEBP_SCAN_JOURNAL` to a persistent file specific to the source, destination, and prefix to retain it across job restarts. The default is a scope-specific file in the temporary directory.
 
 Spaces at either end of an object key, including nonbreaking spaces, are part of its name. Preserve any leading spaces when passing an album name to `--prefix`.
 

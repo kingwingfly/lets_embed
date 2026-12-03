@@ -610,6 +610,104 @@ fn conservative_min_enforce_rev_and_grant_generation_bumps() {
     assert_eq!(compute_next_min_enforce_rev(&base, &toggled_blur, 5), (5, true));
 }
 
+#[test]
+fn server_side_grant_generation_blocks_recreate_consent_reactivation_and_overflow() {
+    use std::collections::HashMap;
+    use crate::settings::{
+        fold_policy_generations_from_document_json, prepare_safety_update_with_history,
+    };
+
+    // Seed high-water mark from a historical site_settings revision where slug "r18"
+    // had already reached grant_generation 50 (e.g. from pre-fix client value or many edits).
+    let mut hwm: HashMap<String, u64> = HashMap::new();
+    fold_policy_generations_from_document_json(
+        r#"{"schema_version":3,"policies":[{"id":"R18","grant_generation":50}]}"#,
+        &mut hwm,
+    );
+    assert_eq!(hwm.get("r18"), Some(&50));
+
+    // Current revision 6 has "r18" deleted.
+    let mut rev6_deleted = PublicSitePolicy {
+        schema_version: SITE_POLICY_SCHEMA_VERSION,
+        revision: 6,
+        min_enforce_rev: 6,
+        safety_enabled: true,
+        policies: Vec::new(),
+        ..PublicSitePolicy::fresh_bootstrap()
+    };
+    rev6_deleted.refresh_policy_digest();
+
+    // Admin recreates "r18" at revision 7 using a saved definition claiming grant_generation=50
+    // (or 9999) for DIFFERENT content. Server MUST ignore client value and allocate 51 (> 50).
+    let recreate_req = SaveSafetyReq {
+        revision: 6,
+        safety_enabled: true,
+        policies: vec![ContentPolicy {
+            id: "r18".into(),
+            grant_generation: 50,
+            enabled: true,
+            priority: 10,
+            name: "Recreated Different Content".into(),
+            preset: PlaceholderPreset::R18,
+            match_expr: "tag:blood >= 0.45".into(),
+            except_expr: None,
+            default_tag_min: 0.45,
+            action: PolicyAction::Block,
+            bypass: PolicyBypass {
+                include_switcher: true,
+                ..PolicyBypass::default()
+            },
+        }],
+        unclassified_mode: rev6_deleted.unclassified_mode,
+        fixed_blur_enabled: rev6_deleted.fixed_blur_enabled,
+        age_policy: rev6_deleted.age_policy,
+        age_gate_trigger: rev6_deleted.age_gate_trigger,
+        similarity: rev6_deleted.similarity,
+        geo: rev6_deleted.geo.clone(),
+        legal: rev6_deleted.legal.clone(),
+        confirm_policy_v3_migration: true,
+    };
+    let recreated =
+        prepare_safety_update_with_history(&rev6_deleted, &recreate_req, 7, &hwm).expect("recreate");
+    assert_eq!(recreated.next_policy.policies[0].grant_generation, 51);
+    assert_eq!(recreated.grant_high_water.get("r18"), Some(&51));
+
+    // A client sending a tampered grant_generation=999999 on a no-op save is ignored and keeps 51.
+    let mut spoofed_noop = recreate_req.clone();
+    spoofed_noop.revision = 7;
+    spoofed_noop.policies[0].grant_generation = 999_999;
+    let noop = prepare_safety_update_with_history(
+        &recreated.next_policy,
+        &spoofed_noop,
+        8,
+        &recreated.grant_high_water,
+    )
+    .expect("spoofed noop");
+    assert_eq!(noop.next_policy.policies[0].grant_generation, 51);
+    assert!(is_public_policy_unchanged(
+        &recreated.next_policy,
+        &noop.next_policy
+    ));
+
+    // Exhausted generation (u64::MAX) fails closed instead of saturating.
+    let mut maxed_hwm = recreated.grant_high_water.clone();
+    maxed_hwm.insert("r18".into(), u64::MAX);
+    let err = prepare_safety_update_with_history(&rev6_deleted, &recreate_req, 9, &maxed_hwm)
+        .expect_err("overflow on recreate must fail closed");
+    assert!(err.contains("overflow"));
+}
+
+#[test]
+fn accounts_summary_sql_excludes_expired_subscriptions() {
+    let sql = crate::handlers::overview::ACCOUNTS_SUMMARY_SQL;
+    assert!(sql.contains(
+        "plan = 'basic' AND (plan_period_end IS NULL OR plan_period_end > unixepoch())"
+    ));
+    assert!(sql.contains(
+        "plan = 'pro' AND (plan_period_end IS NULL OR plan_period_end > unixepoch())"
+    ));
+}
+
 // ---------------------------------------------------------------------------
 // 4. Two-Phase SitePolicyDO ACK Verification
 // ---------------------------------------------------------------------------

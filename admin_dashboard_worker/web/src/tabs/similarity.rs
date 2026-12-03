@@ -45,7 +45,7 @@ pub fn SimilarityTab(
         saving.set(true);
 
         let req = SaveSafetyReq {
-            revision: current.revision,
+            revision: draft.revision.get_untracked(),
             safety_enabled: current.safety_enabled,
             policies: current.policies,
             unclassified_mode: current.unclassified_mode,
@@ -65,6 +65,7 @@ pub fn SimilarityTab(
             match post_json_activatable::<_, SaveSafetyResp>("/admin/api/safety", &req).await {
                 Ok(ActivationResult::Active(resp)) => {
                     draft.revision.set(resp.revision);
+                    draft.conflict_revision.set(None);
                     draft.dirty.set(false);
                     if resp.unchanged {
                         toasts.info(format!("No changes to save (rev #{})", resp.revision), None);
@@ -78,6 +79,7 @@ pub fn SimilarityTab(
                 }
                 Ok(ActivationResult::PendingActivation(pending)) => {
                     draft.revision.set(pending.revision);
+                    draft.conflict_revision.set(None);
                     draft.dirty.set(false);
                     toasts.warning(
                         format!(
@@ -98,6 +100,19 @@ pub fn SimilarityTab(
 
     view! {
         <form class="adm-stack" on:submit=on_save>
+            {move || draft.conflict_revision.get().map(|srv_rev| view! {
+                <div class="adm-inline-warn" style="display:flex;align-items:center;justify-content:space-between;gap:12px;">
+                    <span>
+                        {format!(
+                            "Similarity defaults changed on the server to rev #{srv_rev} while you have unsaved edits based on rev #{}. Reload latest before saving to avoid a 409 conflict.",
+                            draft.revision.get()
+                        )}
+                    </span>
+                    <button type="button" class="adm-btn adm-btn--sm" on:click=on_discard>
+                        "Reload latest"
+                    </button>
+                </div>
+            })}
             <section class="adm-card">
                 <div class="adm-card-head">
                     <div>

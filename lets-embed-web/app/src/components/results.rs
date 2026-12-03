@@ -40,10 +40,15 @@ use search_types::{
 const COLUMN_GAP: u32 = 12;
 const MOBILE_COLUMN_GAP: u32 = 8;
 const INTERSECTION_ROOT_MARGIN: &str = "600px 0px";
-#[cfg(feature = "ssr")]
+#[cfg(any(feature = "ssr", test))]
 const MAX_SEARCH_OFFSET: i64 = 10_000;
 #[cfg(feature = "ssr")]
 const MAX_UPLOAD_DECODED_BYTES: usize = 512 * 1024;
+
+#[cfg(any(feature = "ssr", test))]
+fn random_browse_has_more(item_count: usize, offset: i64, limit: i64) -> bool {
+    item_count > 0 && offset.saturating_add(limit) < MAX_SEARCH_OFFSET
+}
 
 #[cfg(feature = "hydrate")]
 fn read_window_width() -> f64 {
@@ -2402,7 +2407,7 @@ async fn search_query(
             .random_images_vec(seed, limit, offset)
             .await
             .map_err(to_server_err)?;
-        let has_more = !raw_items.is_empty();
+        let has_more = random_browse_has_more(raw_items.len(), offset, limit);
         let images = engine
             .project_images(&raw_items, &ctx.policy, &ctx.caller, &ctx.signer)
             .await
@@ -2447,7 +2452,7 @@ async fn search_query(
         let count = raw_posts.len() as i64;
         let items = hydrate_posts(&engine, &ctx, raw_posts).await?;
         let has_more = if mode == Mode::Random {
-            count > 0
+            random_browse_has_more(count.max(0) as usize, offset, limit)
         } else {
             count >= limit
         };
@@ -2968,4 +2973,13 @@ fn querying_status_label_describes_active_search_mode() {
         _ => None,
     });
     assert_eq!(querying_status_label(&adv_tag), "Searching\u{2026}");
+}
+
+#[test]
+fn random_browse_has_more_respects_empty_results_and_offset_cap() {
+    assert!(!random_browse_has_more(0, 0, 50));
+    assert!(random_browse_has_more(1, 0, 50));
+    assert!(random_browse_has_more(50, MAX_SEARCH_OFFSET - 51, 50));
+    assert!(!random_browse_has_more(50, MAX_SEARCH_OFFSET - 50, 50));
+    assert!(!random_browse_has_more(1, MAX_SEARCH_OFFSET, 50));
 }

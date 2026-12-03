@@ -23,7 +23,7 @@ use tower_cookies::Cookies;
 use worker::{Method, Request, RequestInit, wasm_bindgen::JsValue};
 
 use crate::{
-    AppState, auth, config, do_client,
+    AppState, auth, do_client,
     identity::{self, VerifiedExternalIdentity},
     policy_do,
     qr::{self, QrMatrix},
@@ -121,6 +121,8 @@ struct StoredPrincipalEnvelope {
     user_id: String,
     auth_method: String,
     identity_key: String,
+    #[serde(default)]
+    binding_id: String,
     display_address: String,
     /// Originating live `v2` session ID for cross-device transfers (checked at claim time, F8).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -157,6 +159,7 @@ fn decode_envelope(raw: &str) -> Option<StoredPrincipalEnvelope> {
             user_id: raw.to_string(),
             auth_method: provider.as_str().to_string(),
             identity_key: format!("{}|{}|{}", provider.as_str(), issuer, raw),
+            binding_id: String::new(),
             display_address: auth::display_address(raw),
             source_sid: None,
             auth_time: None,
@@ -583,24 +586,11 @@ pub async fn approve_eth(
     if msg.statement.as_deref() != Some(expected_stmt.as_str()) {
         return auth::api_error(StatusCode::UNAUTHORIZED, "approval statement mismatch");
     }
+    if let Err(err) = msg.validate_time(worker::Date::now().as_millis()) {
+        return auth::api_error(StatusCode::UNAUTHORIZED, err);
+    }
     if !ct_eq(msg.nonce.as_bytes(), info.approve_nonce.as_bytes()) {
         return auth::api_error(StatusCode::UNAUTHORIZED, "unknown or expired nonce");
-    }
-
-    let now = session::now_secs();
-    let Some(iat) = siwe::parse_rfc3339_epoch(&msg.issued_at) else {
-        return auth::api_error(StatusCode::UNAUTHORIZED, "invalid issued-at timestamp");
-    };
-    if now.abs_diff(iat) > config::SIWE_MAX_AGE_SECS {
-        return auth::api_error(StatusCode::UNAUTHORIZED, "message issued-at out of range");
-    }
-    if let Some(exp_str) = &msg.expiration_time {
-        let Some(exp) = siwe::parse_rfc3339_epoch(exp_str) else {
-            return auth::api_error(StatusCode::UNAUTHORIZED, "invalid expiration timestamp");
-        };
-        if exp <= now {
-            return auth::api_error(StatusCode::UNAUTHORIZED, "message expired");
-        }
     }
 
     let addr = match siwe::recover_address(&req.message, &req.signature) {
@@ -625,7 +615,7 @@ pub async fn approve_eth(
         assurance_verified_at: None,
         assurance_expires_at: None,
     };
-    let account = match identity::resolve_or_create_login_account(&st, &policy, &ident).await {
+    let (account, binding_id) = match identity::resolve_or_create_login_account(&st, &policy, &ident).await {
         Ok(a) => a,
         Err(r) => return r,
     };
@@ -634,6 +624,7 @@ pub async fn approve_eth(
         user_id: account.user_id,
         auth_method: AuthProviderId::Siwe.as_str().to_string(),
         identity_key: ident.identity_key(),
+        binding_id,
         display_address: auth::display_address(&addr),
         source_sid: None,
         auth_time: None,
@@ -724,7 +715,7 @@ pub async fn approve_sol(
         assurance_verified_at: None,
         assurance_expires_at: None,
     };
-    let account = match identity::resolve_or_create_login_account(&st, &policy, &ident).await {
+    let (account, binding_id) = match identity::resolve_or_create_login_account(&st, &policy, &ident).await {
         Ok(a) => a,
         Err(r) => return r,
     };
@@ -733,6 +724,7 @@ pub async fn approve_sol(
         user_id: account.user_id,
         auth_method: AuthProviderId::Siws.as_str().to_string(),
         identity_key: ident.identity_key(),
+        binding_id,
         display_address: req.solana_address.clone(),
         source_sid: None,
         auth_time: None,
@@ -827,7 +819,7 @@ pub async fn poll(
             Err(r) => return r,
         };
         let still_linked = identities.iter().any(|i| {
-            i.purpose == "login"
+            i.purpose == "login" && i.binding_id == env.binding_id
                 && format!("{}|{}|{}", i.provider_id, i.issuer, i.subject) == env.identity_key
         });
         if !still_linked {
@@ -861,6 +853,7 @@ pub async fn poll(
             &account,
             &env.auth_method,
             &env.identity_key,
+            &env.binding_id,
             AssuranceLevel::None,
             false,
         )
@@ -951,6 +944,7 @@ pub async fn transfer_create(
         user_id: active.user_id.clone(),
         auth_method,
         identity_key,
+        binding_id: info.binding_id,
         display_address: auth::display_address(&active.user_id),
         source_sid: Some(source_sid.to_string()),
         auth_time: Some(orig_auth_time),
@@ -1093,7 +1087,7 @@ pub async fn transfer_claim(
         Err(r) => return r,
     };
     let Some(mi) = identities.iter().find(|i| {
-        i.purpose == "login"
+        i.purpose == "login" && i.binding_id == env.binding_id
             && format!("{}|{}|{}", i.provider_id, i.issuer, i.subject) == env.identity_key
     }) else {
         return auth::api_error(
@@ -1126,6 +1120,7 @@ pub async fn transfer_claim(
         &account,
         &env.auth_method,
         &env.identity_key,
+        &env.binding_id,
         assurance_level,
         strict_age_ok,
         Some(preserved_auth_time),
@@ -1172,6 +1167,116 @@ pub async fn transfer_revoke(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn unlink_fences_inflight_login_and_handoff_even_after_same_account_relink() {
+        use crate::account_do::{IDENTITY_REVOKE_SQL, SESSION_ISSUE_SQL};
+        use crate::identity::LOGIN_BINDING_SQL;
+        use sqlx::{Connection, SqliteConnection};
+        let mut d1 = crate::test_db::migrated_d1().await;
+        sqlx::raw_sql("INSERT INTO users_v2(id,account_do_key,created_at,last_login) VALUES('u','usr:u',0,0);
+                       INSERT INTO user_identities(provider_id,issuer,subject,user_id,created_at) VALUES('siwe','eth','wallet','u',0)")
+            .execute(&mut d1).await.unwrap();
+        let binding = || {
+            sqlx::query_scalar::<_, String>(
+                "SELECT binding_id FROM user_identities WHERE subject='wallet'",
+            )
+        };
+        let bound = |id: String| {
+            sqlx::query_scalar::<_, i64>(LOGIN_BINDING_SQL)
+                .bind("usr:u")
+                .bind("siwe|eth|wallet")
+                .bind(id)
+        };
+        let original = binding().fetch_one(&mut d1).await.unwrap();
+        assert!(
+            bound(original.clone())
+                .fetch_optional(&mut d1)
+                .await
+                .unwrap()
+                .is_some()
+        );
+        let handoff = encode_envelope(&StoredPrincipalEnvelope {
+            user_id: "u".into(),
+            auth_method: "siwe".into(),
+            identity_key: "siwe|eth|wallet".into(),
+            binding_id: original.clone(),
+            display_address: "wallet".into(),
+            source_sid: None,
+            auth_time: None,
+        });
+        let mut account = SqliteConnection::connect(":memory:").await.unwrap();
+        sqlx::raw_sql("CREATE TABLE identity_revocations(identity_key TEXT PRIMARY KEY,generation INTEGER NOT NULL);
+                       CREATE TABLE sessions(sid TEXT PRIMARY KEY,auth_method,identity_key,assurance_level,strict_age_ok,created_at,expires_at,binding_id)")
+            .execute(&mut account).await.unwrap();
+        let insert = |sid: &'static str, id: String, generation| {
+            sqlx::query(SESSION_ISSUE_SQL)
+                .bind(sid)
+                .bind("siwe")
+                .bind("siwe|eth|wallet")
+                .bind("none")
+                .bind(0)
+                .bind(100)
+                .bind(200)
+                .bind(id)
+                .bind(generation)
+        };
+        // Both issuers already read the same D1 binding while DO revocation generation was zero.
+        let approval = decode_envelope(&handoff).unwrap();
+        assert_eq!(approval.binding_id, original);
+        sqlx::query("DELETE FROM user_identities WHERE subject='wallet'")
+            .execute(&mut d1)
+            .await
+            .unwrap();
+        sqlx::query(IDENTITY_REVOKE_SQL)
+            .bind(&approval.identity_key)
+            .execute(&mut account)
+            .await
+            .unwrap();
+        assert!(binding().fetch_optional(&mut d1).await.unwrap().is_none());
+        assert_eq!(
+            insert("login", original.clone(), 0)
+                .execute(&mut account)
+                .await
+                .unwrap()
+                .rows_affected(),
+            0
+        );
+        assert_eq!(
+            insert("handoff", approval.binding_id.clone(), 0)
+                .execute(&mut account)
+                .await
+                .unwrap()
+                .rows_affected(),
+            0
+        );
+        sqlx::query("INSERT INTO user_identities(provider_id,issuer,subject,user_id,created_at) VALUES('siwe','eth','wallet','u',0)")
+            .execute(&mut d1).await.unwrap();
+        let fresh = binding().fetch_one(&mut d1).await.unwrap();
+        assert_ne!(fresh, approval.binding_id);
+        assert!(
+            bound(approval.binding_id)
+                .fetch_optional(&mut d1)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            bound(fresh.clone())
+                .fetch_optional(&mut d1)
+                .await
+                .unwrap()
+                .is_some()
+        );
+        assert_eq!(
+            insert("fresh", fresh, 1)
+                .execute(&mut account)
+                .await
+                .unwrap()
+                .rows_affected(),
+            1
+        );
+    }
 
     #[test]
     fn short_code_alphabet_has_32_unique_unambiguous_chars() {

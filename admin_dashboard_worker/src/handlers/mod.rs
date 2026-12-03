@@ -9,6 +9,8 @@ use axum::{
     http::{HeaderMap, StatusCode},
     response::{IntoResponse, Response},
 };
+use serde::de::DeserializeOwned;
+use worker::{D1Database, wasm_bindgen::JsValue};
 
 use crate::{
     AppState,
@@ -18,6 +20,20 @@ use crate::{
         verify_csrf_headers,
     },
 };
+
+async fn query_rows<T: DeserializeOwned>(
+    db: &D1Database,
+    sql: &str,
+    bindings: &[JsValue],
+) -> worker::Result<Vec<T>> {
+    let result = db.prepare(sql).bind(bindings)?.all().await?;
+    // D1Result::results() alone treats a missing results array as an empty one.
+    if !result.success() {
+        let message = result.error().unwrap_or_else(|| "D1 query failed".into());
+        return Err(worker::Error::RustError(message));
+    }
+    result.results()
+}
 
 /// Enforces `gallery_admin == true` + verified `AdminIdentity` on read handlers.
 pub fn guard_read<'a>(st: &AppState, admin: &'a AdminIdentity) -> Result<&'a str, Response> {

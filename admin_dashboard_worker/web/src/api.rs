@@ -567,7 +567,7 @@ pub struct SaveSafetyResp {
     pub legal: LegalDocConfig,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ProviderView {
     pub config: AuthProviderPublicConfig,
     pub supports_strict_age_verification: bool,

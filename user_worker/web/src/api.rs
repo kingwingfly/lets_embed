@@ -579,10 +579,27 @@ pub struct LikeRow {
     pub created_at: i64,
 }
 
+fn deserialize_opt_cursor<'de, D>(de: D) -> Result<Option<String>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum RawCursor {
+        Str(String),
+        Int(i64),
+    }
+    Ok(Option::<RawCursor>::deserialize(de)?.map(|c| match c {
+        RawCursor::Str(s) => s,
+        RawCursor::Int(n) => n.to_string(),
+    }))
+}
+
 #[derive(Clone, Debug, Deserialize)]
 pub struct LikesResp {
     pub items: Vec<LikeRow>,
-    pub next_cursor: Option<i64>,
+    #[serde(default, deserialize_with = "deserialize_opt_cursor")]
+    pub next_cursor: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
@@ -1407,6 +1424,20 @@ mod tests {
         .expect("HiddenListResp parses string cursor");
         assert_eq!(hidden.next_cursor.as_deref(), Some("1700000000:post:42"));
         assert_eq!(hidden.total, 12);
+
+        let likes_comp: LikesResp = serde_json::from_str(
+            r#"{"items":[],"next_cursor":"1700000000:image:9007199254740993"}"#,
+        )
+        .expect("LikesResp parses composite string cursor");
+        assert_eq!(
+            likes_comp.next_cursor.as_deref(),
+            Some("1700000000:image:9007199254740993")
+        );
+        let likes_legacy: LikesResp = serde_json::from_str(
+            r#"{"items":[],"next_cursor":1700000000}"#,
+        )
+        .expect("LikesResp parses legacy integer cursor");
+        assert_eq!(likes_legacy.next_cursor.as_deref(), Some("1700000000"));
 
         let preview: MergeTransferPreview = serde_json::from_str(
             r#"{"paid_balance_moved":1000,"airdrop_balance_moved":500,"plan_refund_moved":200,"plan_refund_airdrop_moved":50,"total_credits_added":1750,"free_credits_forfeited":100,"resulting_balance":2750}"#,

@@ -31,9 +31,9 @@ pub(super) async fn read(op: &Operator, key: &str, if_match: Option<&str>) -> Re
     stream.read_all().await
 }
 
-pub(super) async fn delete(op: &Operator, key: &str, if_match: Option<&str>) -> Result<()> {
+pub(super) async fn delete(op: &Operator, key: &str, etag: &str) -> Result<()> {
     let options = DeleteOptions {
-        if_match: if_match.map(str::to_owned),
+        if_match: Some(etag.to_owned()),
         ..Default::default()
     };
     let args = OpDelete::from_options(&op.info().capability(), options)?;

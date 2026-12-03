@@ -338,6 +338,7 @@ pub fn ProvidersTab(
             match post_json_activatable::<_, SaveProvidersResp>("/admin/api/providers", &req).await
             {
                 Ok(ActivationResult::Active(resp)) => {
+                    draft.conflict_revision.set(None);
                     draft.dirty.set(false);
                     if resp.unchanged {
                         draft.revision.set(resp.revision);
@@ -356,6 +357,7 @@ pub fn ProvidersTab(
                 }
                 Ok(ActivationResult::PendingActivation(pending)) => {
                     draft.revision.set(pending.revision);
+                    draft.conflict_revision.set(None);
                     draft.dirty.set(false);
                     toasts.warning(
                         format!(
@@ -408,6 +410,19 @@ pub fn ProvidersTab(
 
     view! {
         <form class="adm-stack" on:submit=on_save>
+            {move || draft.conflict_revision.get().map(|srv_rev| view! {
+                <div class="adm-inline-warn" style="display:flex;align-items:center;justify-content:space-between;gap:12px;">
+                    <span>
+                        {format!(
+                            "Auth Providers or Age Policy changed on the server to rev #{srv_rev} while you have unsaved edits based on rev #{}. Reload latest before saving to avoid a 409 conflict.",
+                            draft.revision.get()
+                        )}
+                    </span>
+                    <button type="button" class="adm-btn adm-btn--sm" on:click=on_discard>
+                        "Reload latest"
+                    </button>
+                </div>
+            })}
             <section class="adm-card">
                 <div class="adm-card-head">
                     <div>

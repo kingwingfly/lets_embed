@@ -21,15 +21,16 @@ use axum::{
 };
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD as B64};
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use site_access::{AgeVerificationPolicy, AssuranceLevel, AuthProviderId, PublicSitePolicy};
 use tower_cookies::Cookies;
-use wasm_bindgen::JsValue;
 
 use crate::{
-    AppState, auth,
-    challenge_do::{self, MergeTicketIssueReq},
-    config,
-    do_client::{self, MergeCreditBreakdown, MergeDrainDoReq, MergeReceiveDoReq},
+    AppState, auth, challenge_do,
+    do_client::{
+        self, MergeCreditBreakdown, MergeDrainDoReq, MergeDrainDoResp, MergeReceiveDoReq,
+        MergeReceiveDoResp,
+    },
     identity::{self, ActiveSession, IdentityView, ResolvedAccount, VerifiedExternalIdentity},
     policy_do, session, siwe, solana_link,
 };
@@ -54,146 +55,57 @@ const MERGE_LIKES_REASSIGN_SQL: &str = "UPDATE likes SET address = ?1 WHERE addr
 const MERGE_IDENTITIES_MOVE_SQL: &str =
     "UPDATE user_identities SET user_id = ?1 WHERE user_id = ?2";
 const MERGE_PAYMENTS_REASSIGN_SQL: &str =
-    "UPDATE payments SET address = ?1 WHERE address = ?2 OR address = ?3";
-const MERGE_PRESERVED_BACKFILL_SQL: &str =
-    "UPDATE users_v2 SET \
-        display_name = COALESCE(display_name, ?1), \
-        email = COALESCE(email, ?2), \
-        last_login = ?3 \
-     WHERE id = ?4";
-const MERGE_ABANDONED_CLEAR_PLAN_SQL: &str = "UPDATE users_v2 SET plan = NULL WHERE id = ?1";
+    "UPDATE payments SET address = ?1 WHERE (address = ?2 OR address = ?3) AND status != 'pending'";
+const MERGE_PRESERVED_BACKFILL_SQL: &str = "UPDATE users_v2 SET \
+        display_name = COALESCE(display_name, (SELECT display_name FROM users_v2 WHERE id = ?1)), \
+        email = COALESCE(email, (SELECT email FROM users_v2 WHERE id = ?1)), \
+        last_login = unixepoch() WHERE id = ?2";
+const MERGE_ABANDONED_CLEAR_PLAN_SQL: &str =
+    "UPDATE users_v2 SET plan = NULL, plan_period_end = NULL, merged_into = ?2 WHERE id = ?1";
 const MERGE_LEGACY_USERS_CLEAR_SQL: &str =
     "UPDATE users SET plan = NULL, solana_address = NULL WHERE address = ?1";
 
-/// Pure, host-testable ordered SQL statement plan for Phase-3 D1 merge batch.
-/// Ensures paired copy+delete statements (likes & hidden items) are always emitted atomically
-/// together and omits `user_hidden_items` statements only when migration 0007 is not present.
-#[cfg(test)]
-fn plan_phase3_merge_sql(
-    fav_mode: DbFavoritesMode,
-    include_hidden_table: bool,
-    clear_legacy_users_row: bool,
-) -> Vec<&'static str> {
-    let mut sqls = Vec::new();
-    match fav_mode {
+// Shared by the D1 batch and the SQLite regression tests.
+fn phase3_transfers<'a>(
+    mode: DbFavoritesMode,
+    include_hidden: bool,
+    preserved: &'a str,
+    abandoned: &'a str,
+    abandoned_do_key: &'a str,
+) -> Vec<(&'static str, Vec<&'a str>)> {
+    let mut statements = Vec::new();
+    match mode {
         DbFavoritesMode::Both => {
-            sqls.push(MERGE_LIKES_UNION_SQL);
-            sqls.push(MERGE_LIKES_DELETE_SQL);
+            statements.push((MERGE_LIKES_UNION_SQL, vec![preserved, abandoned]));
+            statements.push((MERGE_LIKES_DELETE_SQL, vec![abandoned]));
         }
         DbFavoritesMode::KeepPreserved => {
-            sqls.push(MERGE_LIKES_DELETE_SQL);
+            statements.push((MERGE_LIKES_DELETE_SQL, vec![abandoned]));
         }
         DbFavoritesMode::KeepAbandoned => {
-            sqls.push(MERGE_LIKES_DELETE_SQL);
-            sqls.push(MERGE_LIKES_REASSIGN_SQL);
+            statements.push((MERGE_LIKES_DELETE_SQL, vec![preserved]));
+            statements.push((MERGE_LIKES_REASSIGN_SQL, vec![preserved, abandoned]));
         }
     }
-    if include_hidden_table {
-        sqls.push(MERGE_HIDDEN_UNION_SQL);
-        sqls.push(MERGE_HIDDEN_DELETE_ABANDONED_SQL);
+    if include_hidden {
+        statements.push((MERGE_HIDDEN_UNION_SQL, vec![preserved, abandoned]));
+        statements.push((MERGE_HIDDEN_DELETE_ABANDONED_SQL, vec![abandoned]));
     }
-    sqls.push(MERGE_IDENTITIES_MOVE_SQL);
-    sqls.push(MERGE_PAYMENTS_REASSIGN_SQL);
-    sqls.push(MERGE_PRESERVED_BACKFILL_SQL);
-    sqls.push(MERGE_ABANDONED_CLEAR_PLAN_SQL);
-    if clear_legacy_users_row {
-        sqls.push(MERGE_LEGACY_USERS_CLEAR_SQL);
+    statements.push((
+        "DELETE FROM merge_tickets WHERE initiator_user_id IN (?1,?2) OR other_user_id IN (?1,?2)",
+        vec![preserved, abandoned],
+    ));
+    statements.push((MERGE_IDENTITIES_MOVE_SQL, vec![preserved, abandoned]));
+    statements.push((
+        MERGE_PAYMENTS_REASSIGN_SQL,
+        vec![preserved, abandoned, abandoned_do_key],
+    ));
+    statements.push((MERGE_PRESERVED_BACKFILL_SQL, vec![abandoned, preserved]));
+    statements.push((MERGE_ABANDONED_CLEAR_PLAN_SQL, vec![abandoned, preserved]));
+    if session::is_valid_principal(abandoned_do_key) {
+        statements.push((MERGE_LEGACY_USERS_CLEAR_SQL, vec![abandoned_do_key]));
     }
-    sqls
-}
-
-/// Build and validate ALL Phase-3 D1 statements BEFORE Phase-1 DO drain so any bind failure
-/// aborts cleanly before any irreversible Durable Object state change occurs.
-fn build_phase3_merge_statements(
-    db: &worker::D1Database,
-    preserved: &ResolvedAccount,
-    abandoned: &ResolvedAccount,
-    fav_mode: DbFavoritesMode,
-    include_hidden_table: bool,
-    now: u64,
-) -> worker::Result<Vec<worker::D1PreparedStatement>> {
-    let mut stmts = Vec::with_capacity(10);
-    match fav_mode {
-        DbFavoritesMode::Both => {
-            stmts.push(
-                db.prepare(MERGE_LIKES_UNION_SQL)
-                    .bind(&[preserved.user_id.as_str().into(), abandoned.user_id.as_str().into()])?,
-            );
-            stmts.push(
-                db.prepare(MERGE_LIKES_DELETE_SQL)
-                    .bind(&[abandoned.user_id.as_str().into()])?,
-            );
-        }
-        DbFavoritesMode::KeepPreserved => {
-            stmts.push(
-                db.prepare(MERGE_LIKES_DELETE_SQL)
-                    .bind(&[abandoned.user_id.as_str().into()])?,
-            );
-        }
-        DbFavoritesMode::KeepAbandoned => {
-            stmts.push(
-                db.prepare(MERGE_LIKES_DELETE_SQL)
-                    .bind(&[preserved.user_id.as_str().into()])?,
-            );
-            stmts.push(
-                db.prepare(MERGE_LIKES_REASSIGN_SQL)
-                    .bind(&[preserved.user_id.as_str().into(), abandoned.user_id.as_str().into()])?,
-            );
-        }
-    }
-
-    if include_hidden_table {
-        stmts.push(
-            db.prepare(MERGE_HIDDEN_UNION_SQL)
-                .bind(&[preserved.user_id.as_str().into(), abandoned.user_id.as_str().into()])?,
-        );
-        stmts.push(
-            db.prepare(MERGE_HIDDEN_DELETE_ABANDONED_SQL)
-                .bind(&[abandoned.user_id.as_str().into()])?,
-        );
-    }
-
-    // Move all identities (login + payment) from abandoned account to preserved account.
-    stmts.push(
-        db.prepare(MERGE_IDENTITIES_MOVE_SQL)
-            .bind(&[preserved.user_id.as_str().into(), abandoned.user_id.as_str().into()])?,
-    );
-
-    // Re-attribute payment receipts to preserved account.
-    stmts.push(
-        db.prepare(MERGE_PAYMENTS_REASSIGN_SQL).bind(&[
-            preserved.user_id.as_str().into(),
-            abandoned.user_id.as_str().into(),
-            abandoned.account_do_key.as_str().into(),
-        ])?,
-    );
-
-    // Backfill display_name / email on preserved account if blank; clear abandoned plan mirror.
-    let abandoned_name_js: JsValue = abandoned
-        .display_name
-        .as_deref()
-        .map_or(JsValue::NULL, Into::into);
-    let abandoned_email_js: JsValue = abandoned
-        .email
-        .as_deref()
-        .map_or(JsValue::NULL, Into::into);
-    stmts.push(db.prepare(MERGE_PRESERVED_BACKFILL_SQL).bind(&[
-        abandoned_name_js,
-        abandoned_email_js,
-        (now as f64).into(),
-        preserved.user_id.as_str().into(),
-    ])?);
-    stmts.push(
-        db.prepare(MERGE_ABANDONED_CLEAR_PLAN_SQL)
-            .bind(&[abandoned.user_id.as_str().into()])?,
-    );
-    if session::is_valid_principal(&abandoned.account_do_key) {
-        stmts.push(
-            db.prepare(MERGE_LEGACY_USERS_CLEAR_SQL)
-                .bind(&[abandoned.account_do_key.as_str().into()])?,
-        );
-    }
-    Ok(stmts)
+    statements
 }
 
 /// Pure reference model of the Phase-3 `user_hidden_items` merge union
@@ -246,7 +158,8 @@ pub enum FavoritesChoice {
 }
 
 /// Canonical D1 favorites mode relative to `(preserved, abandoned)`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum DbFavoritesMode {
     Both,
     KeepPreserved,
@@ -428,18 +341,19 @@ pub struct ConfirmMergeResp {
 // Shared Lookup / Ticket / Preview Helpers
 // ---------------------------------------------------------------------------
 
-/// Look up the current owner `(user_id, purpose)` of an exact `(provider_id, issuer, subject)`
+/// Look up the current owner `(user_id, purpose, binding_id)` of an exact `(provider_id, issuer, subject)`
 /// in `user_identities`.
 pub async fn find_identity_owner(
     st: &AppState,
     provider_id: &str,
     issuer: &str,
     subject: &str,
-) -> Result<Option<(String, String)>, Response> {
+) -> Result<Option<(String, String, String)>, Response> {
     #[derive(Deserialize)]
     struct Row {
         user_id: String,
         purpose: String,
+        binding_id: String,
     }
     let db = st
         .env
@@ -447,7 +361,7 @@ pub async fn find_identity_owner(
         .map_err(|_| auth::internal_error())?;
     let row = db
         .prepare(
-            "SELECT user_id, purpose FROM user_identities \
+            "SELECT user_id, purpose, binding_id FROM user_identities \
              WHERE provider_id = ?1 AND issuer = ?2 AND subject = ?3",
         )
         .bind(&[provider_id.into(), issuer.into(), subject.into()])
@@ -458,7 +372,7 @@ pub async fn find_identity_owner(
             worker::console_error!("find_identity_owner failed: {e:?}");
             auth::internal_error()
         })?;
-    Ok(row.map(|r| (r.user_id, r.purpose)))
+    Ok(row.map(|r| (r.user_id, r.purpose, r.binding_id)))
 }
 
 async fn query_account_d1_stats(
@@ -649,45 +563,120 @@ fn generate_merge_ticket() -> Result<String, Response> {
     Ok(format!("mrg_{}", B64.encode(bytes)))
 }
 
-/// Issue a short-lived single-use merge ticket in `AuthChallengeDO` after caller proves
-/// ownership of a second account (`other_user_id`) via SIWE, SIWS, or OAuth/OIDC.
+// Keep the browser secret out of the audit ledger and admin API.
+fn merge_id_for_ticket(ticket: &str) -> String {
+    format!("mrg_{}", hex::encode(Sha256::digest(ticket.as_bytes())))
+}
+
+#[derive(Deserialize)]
+struct MergeTicket {
+    other_user_id: String,
+    provider_id: String,
+    issuer: String,
+    subject: String,
+    binding_id: String,
+    assurance: String,
+    strict_age_ok: i64,
+    expires_at: u64,
+}
+
+impl MergeTicket {
+    fn verified_assurance(
+        &self,
+        policy: &PublicSitePolicy,
+    ) -> Result<(AssuranceLevel, bool), &'static str> {
+        let provider = identity::provider_from_str(&self.provider_id)
+            .ok_or("Unsupported sign-in provider.")?;
+        let assurance = identity::assurance_from_str(&self.assurance);
+        let strict = self.strict_age_ok != 0;
+        identity::check_login_provider_eligibility(policy, provider, Some(assurance))?;
+        if policy.age_policy == AgeVerificationPolicy::StrictProviderVerified18 && !strict {
+            return Err("Verified age assurance expired.");
+        }
+        Ok((assurance, strict))
+    }
+}
+
+const ISSUE_TICKET_SQL: &str =
+    "INSERT INTO merge_tickets(merge_id, initiator_user_id, other_user_id, provider_id, issuer,
+        subject, binding_id, assurance, strict_age_ok, expires_at)
+     SELECT ?1, ?2, user_id, provider_id, issuer, subject, binding_id, ?8, ?9, ?10
+     FROM user_identities WHERE user_id=?3 AND provider_id=?4 AND issuer=?5 AND subject=?6
+       AND binding_id=?7 AND purpose='login'
+       AND NOT EXISTS (SELECT 1 FROM account_merges WHERE status='started' AND legacy_paid_deposits IS NOT NULL
+                       AND (preserved_user_id IN (?2,?3) OR abandoned_user_id IN (?2,?3)))";
+
+async fn load_ticket(
+    db: &worker::D1Database,
+    merge_id: &str,
+    initiator: &str,
+) -> Result<MergeTicket, Response> {
+    db.prepare("SELECT * FROM merge_tickets WHERE merge_id=?1 AND initiator_user_id=?2 AND expires_at > unixepoch()")
+        .bind(&[merge_id.into(), initiator.into()])
+        .map_err(merge_db_error)?
+        .first(None).await.map_err(merge_db_error)?
+        .ok_or_else(|| auth::api_error(StatusCode::UNAUTHORIZED, "Merge ticket expired or sign-in method changed. Verify the other account again."))
+}
+
+fn merge_db_error(e: worker::Error) -> Response {
+    worker::console_error!("merge database error: {e:?}");
+    auth::api_error(
+        StatusCode::SERVICE_UNAVAILABLE,
+        "Merge service unavailable. Please retry.",
+    )
+}
+
 pub async fn issue_ticket_for_verified_identity(
     st: &AppState,
     active: &ActiveSession,
     other_user_id: &str,
     ident: &VerifiedExternalIdentity,
+    binding_id: &str,
 ) -> Result<(String, u64), Response> {
     if other_user_id == active.user_id {
-        return Err(auth::api_error(
-            StatusCode::CONFLICT,
-            "This sign-in method is already linked to your current account.",
-        ));
+        return Err(auth::api_error(StatusCode::CONFLICT, "This sign-in method is already linked to your current account."));
     }
-    // Validate both accounts are eligible (active, not banned/suspended/already merged).
-    let _ = load_account_preview(st, &active.user_id).await?;
-    let _ = load_account_preview(st, other_user_id).await?;
-
+    load_account_preview(st, &active.user_id).await?;
+    load_account_preview(st, other_user_id).await?;
     let ticket = generate_merge_ticket()?;
     let now = session::now_secs();
-    let expires_at = now.saturating_add(MERGE_TICKET_TTL_SECS);
-    challenge_do::issue_merge_ticket(
-        &st.env,
-        &MergeTicketIssueReq {
-            ticket: ticket.clone(),
-            initiator_user_id: active.user_id.clone(),
-            other_user_id: other_user_id.to_string(),
-            verified_provider: ident.provider_id.as_str().to_string(),
-            verified_identity_key: ident.identity_key(),
-            verified_assurance: identity::assurance_to_str(ident.assurance_level).to_string(),
-            verified_strict_age_ok: ident.is_strict_age_verified(now),
-            ttl_secs: MERGE_TICKET_TTL_SECS,
-        },
-    )
-    .await
-    .map_err(|e| {
-        worker::console_error!("issue_merge_ticket DO failed: {e:?}");
-        auth::internal_error()
-    })?;
+    let expires_at = now
+        .saturating_add(MERGE_TICKET_TTL_SECS)
+        .min(ident.assurance_expires_at.unwrap_or(u64::MAX));
+    let db = st.env.d1(crate::D1_BINDING).map_err(merge_db_error)?;
+    let issue = db
+        .prepare(ISSUE_TICKET_SQL)
+        .bind(&[
+            merge_id_for_ticket(&ticket).into(),
+            active.user_id.as_str().into(),
+            other_user_id.into(),
+            ident.provider_id.as_str().into(),
+            ident.issuer.as_str().into(),
+            ident.subject.as_str().into(),
+            binding_id.into(),
+            identity::assurance_to_str(ident.assurance_level).into(),
+            i32::from(ident.is_strict_age_verified(now)).into(),
+            (expires_at as f64).into(),
+        ])
+        .map_err(merge_db_error)?;
+    let results = db
+        .batch(vec![
+            db.prepare("DELETE FROM merge_tickets WHERE expires_at <= unixepoch()"),
+            issue,
+        ])
+        .await
+        .map_err(merge_db_error)?;
+    if results[1]
+        .meta()
+        .map_err(merge_db_error)?
+        .and_then(|m| m.changes)
+        != Some(1)
+    {
+        return Err(auth::api_error(
+            StatusCode::CONFLICT,
+            "Verified sign-in method changed.",
+        ));
+    }
     Ok((ticket, expires_at))
 }
 
@@ -754,32 +743,13 @@ pub async fn start_wallet(
                     "SIWE statement must exactly match the account link/merge challenge",
                 );
             }
-            let now = session::now_secs();
-            let Some(iat) = siwe::parse_rfc3339_epoch(&msg.issued_at) else {
-                return auth::api_error(StatusCode::UNAUTHORIZED, "invalid issued-at timestamp");
-            };
-            if now.abs_diff(iat) > config::SIWE_MAX_AGE_SECS {
-                return auth::api_error(StatusCode::UNAUTHORIZED, "message issued-at out of range");
-            }
-            if let Some(exp_str) = &msg.expiration_time {
-                let Some(exp) = siwe::parse_rfc3339_epoch(exp_str) else {
-                    return auth::api_error(
-                        StatusCode::UNAUTHORIZED,
-                        "invalid expiration timestamp",
-                    );
-                };
-                if exp <= now {
-                    return auth::api_error(StatusCode::UNAUTHORIZED, "message expired");
-                }
-            }
-            match challenge_do::consume_nonce(&st.env, &msg.nonce, auth::NONCE_PURPOSE_MERGE_ACCOUNT)
-                .await
+            let now_ms = worker::Date::now().as_millis();
+            if let Err(r) = auth::consume_siwe_nonce(&msg, now_ms, async |nonce| {
+                challenge_do::consume_nonce(&st.env, nonce, auth::NONCE_PURPOSE_MERGE_ACCOUNT).await
+            })
+            .await
             {
-                Ok(true) => {}
-                Ok(false) => {
-                    return auth::api_error(StatusCode::UNAUTHORIZED, "unknown or expired nonce");
-                }
-                Err(_) => return auth::internal_error(),
+                return r;
             }
             let addr = match siwe::recover_address(raw_msg, &req.signature) {
                 Ok(a) => a,
@@ -868,19 +838,18 @@ pub async fn start_wallet(
     match owner {
         None => {
             // Unclaimed wallet -> link directly as a `login` identity on the current account.
-            if let Err(r) = identity::link_identity_atomic(
+            let binding_id = match identity::link_identity_atomic(
                 &st,
                 &active.user_id,
                 &ident,
                 "login",
                 active.sid.as_deref(),
-            )
-            .await
-            {
-                return r;
-            }
+            ).await {
+                Ok(binding) => binding,
+                Err(r) => return r,
+            };
             if let Err(r) =
-                identity::rotate_session_on_identity_link(&st, &cookies, &active, &ident).await
+                identity::rotate_session_on_identity_link(&st, &cookies, &active, &ident, binding_id).await
             {
                 return r;
             }
@@ -893,17 +862,18 @@ pub async fn start_wallet(
             )
                 .into_response()
         }
-        Some((owner_id, purpose)) if owner_id == active.user_id => {
+        Some((owner_id, purpose, old_binding)) if owner_id == active.user_id => {
             if purpose == "payment" {
                 // Upgrade own payment-only wallet to a full `login` identity!
                 let db = match st.env.d1(crate::D1_BINDING) {
                     Ok(db) => db,
                     Err(_) => return auth::internal_error(),
                 };
+                let binding_id = uuid::Uuid::new_v4().to_string();
                 let stmt = match db
                     .prepare(
-                        "UPDATE user_identities SET purpose = 'login', label = ?1 \
-                         WHERE user_id = ?2 AND provider_id = ?3 AND issuer = ?4 AND subject = ?5",
+                        "UPDATE user_identities SET purpose = 'login', label = ?1, binding_id = ?6 \
+                         WHERE user_id = ?2 AND provider_id = ?3 AND issuer = ?4 AND subject = ?5 AND purpose = 'payment' AND binding_id = ?7 RETURNING binding_id",
                     )
                     .bind(&[
                         ident.label.as_deref().unwrap_or("Wallet").into(),
@@ -911,16 +881,18 @@ pub async fn start_wallet(
                         ident.provider_id.as_str().into(),
                         ident.issuer.as_str().into(),
                         ident.subject.as_str().into(),
+                        binding_id.as_str().into(), old_binding.as_str().into(),
                     ]) {
                     Ok(s) => s,
                     Err(_) => return auth::internal_error(),
                 };
-                if let Err(e) = stmt.run().await {
-                    worker::console_error!("wallet upgrade to login failed: {e:?}");
-                    return auth::internal_error();
+                match stmt.first::<String>(Some("binding_id")).await {
+                    Ok(Some(_)) => {}
+                    Ok(None) => return auth::api_error(StatusCode::CONFLICT, "Wallet binding changed."),
+                    Err(e) => return merge_db_error(e),
                 }
                 if let Err(r) =
-                    identity::rotate_session_on_identity_link(&st, &cookies, &active, &ident).await
+                    identity::rotate_session_on_identity_link(&st, &cookies, &active, &ident, binding_id).await
                 {
                     return r;
                 }
@@ -938,14 +910,14 @@ pub async fn start_wallet(
                 "This wallet is already linked as a sign-in method on your current account.",
             )
         }
-        Some((_, purpose)) if purpose != "login" => auth::api_error(
+        Some((_, purpose, _)) if purpose != "login" => auth::api_error(
             StatusCode::CONFLICT,
             "This wallet is linked as a payment-only wallet on another account. Unlink it there first.",
         ),
-        Some((other_user_id, _)) => {
+        Some((other_user_id, _, binding_id)) => {
             // Owned by another existing account -> issue single-use merge ticket & return preview!
             let (ticket, expires_at) =
-                match issue_ticket_for_verified_identity(&st, &active, &other_user_id, &ident).await
+                match issue_ticket_for_verified_identity(&st, &active, &other_user_id, &ident, &binding_id).await
                 {
                     Ok(t) => t,
                     Err(r) => return r,
@@ -996,24 +968,19 @@ pub async fn preview(
     if ticket_str.is_empty() {
         return auth::api_error(StatusCode::BAD_REQUEST, "missing merge_ticket");
     }
-    let rec = match challenge_do::peek_merge_ticket(&st.env, ticket_str, &active.user_id).await {
-        Ok(Some(r)) => r,
-        Ok(None) => {
-            return auth::api_error(
-                StatusCode::UNAUTHORIZED,
-                "Merge session expired or invalid. Please verify the other account again.",
-            );
-        }
-        Err(e) => {
-            worker::console_error!("peek_merge_ticket failed: {e:?}");
-            return auth::internal_error();
-        }
+    let db = match st.env.d1(crate::D1_BINDING) {
+        Ok(db) => db,
+        Err(e) => return merge_db_error(e),
+    };
+    let rec = match load_ticket(&db, &merge_id_for_ticket(ticket_str), &active.user_id).await {
+        Ok(ticket) => ticket,
+        Err(r) => return r,
     };
     match build_merge_preview(
         &st,
         &active.user_id,
         &rec.other_user_id,
-        &rec.ticket,
+        ticket_str,
         rec.expires_at,
     )
     .await
@@ -1027,6 +994,272 @@ pub async fn preview(
 // POST /user/api/account/merge/confirm
 // ---------------------------------------------------------------------------
 
+#[derive(Deserialize)]
+struct MergeOperation {
+    merge_id: String,
+    initiator_user_id: Option<String>,
+    preserved_user_id: String,
+    abandoned_user_id: String,
+    preserved_do_key: String,
+    abandoned_do_key: String,
+    favorites_mode: DbFavoritesMode,
+    legacy_paid_deposits: i64,
+    result_json: Option<String>,
+}
+
+// This statement is the authorization commit. D1 consumes the ticket via a trigger only if the
+// insert succeeds. Competing merges, unlinks, and payment reservations serialize at this point.
+const START_MERGE_SQL: &str =
+    "INSERT INTO account_merges(merge_id, initiator_user_id, preserved_user_id, abandoned_user_id,
+        preserved_do_key, abandoned_do_key, favorites_mode, legacy_paid_deposits, status, created_at)
+     SELECT t.merge_id, t.initiator_user_id, p.id, a.id, p.account_do_key, a.account_do_key, ?5,
+        (SELECT COALESCE(SUM(points),0) FROM payments WHERE address IN (a.id,a.account_do_key) AND status='credited'),
+        'started', unixepoch()
+     FROM merge_tickets t JOIN users_v2 p ON p.id=?3 JOIN users_v2 a ON a.id=?4
+     JOIN user_identities i ON i.provider_id=t.provider_id AND i.issuer=t.issuer AND i.subject=t.subject
+     WHERE t.merge_id=?1 AND t.initiator_user_id=?2 AND t.expires_at>unixepoch()
+       AND i.user_id=t.other_user_id AND i.purpose='login' AND i.binding_id=t.binding_id
+       AND p.id != a.id AND t.initiator_user_id IN (p.id,a.id) AND t.other_user_id IN (p.id,a.id)
+       AND p.merged_into IS NULL AND a.merged_into IS NULL AND p.banned=0 AND a.banned=0
+       AND EXISTS (SELECT 1 FROM user_identities c WHERE c.user_id=?2 AND c.purpose='login'
+           AND c.provider_id || '|' || c.issuer || '|' || c.subject = ?6 AND c.binding_id=?7)
+       AND NOT EXISTS (SELECT 1 FROM account_merges WHERE status='started' AND legacy_paid_deposits IS NOT NULL AND
+           (preserved_user_id IN (p.id,a.id) OR abandoned_user_id IN (p.id,a.id)))
+       AND NOT EXISTS (SELECT 1 FROM payments WHERE status='pending' AND address IN (a.id,a.account_do_key))
+     RETURNING *";
+
+const COMPLETE_MERGE_SQL: &str =
+    "UPDATE account_merges SET status='completed', paid_credits_moved=?2, plan_refund_moved=?3,
+       free_credits_forfeited=?4, completed_at=unixepoch(),
+       identities_moved=(SELECT COUNT(*) FROM user_identities WHERE user_id=abandoned_user_id)
+     WHERE merge_id=?1";
+
+const SAVE_MERGE_RESULT_SQL: &str = "UPDATE account_merges SET result_json=json_set(?2,
+       '$.favorites_count',(SELECT COUNT(*) FROM likes WHERE address=preserved_user_id),
+       '$.identities_count',(SELECT COUNT(*) FROM user_identities WHERE user_id=preserved_user_id))
+     WHERE merge_id=?1";
+
+async fn load_operation(
+    db: &worker::D1Database,
+    id: &str,
+) -> Result<Option<MergeOperation>, Response> {
+    db.prepare(
+        "SELECT * FROM account_merges WHERE merge_id=?1 AND legacy_paid_deposits IS NOT NULL",
+    )
+    .bind(&[id.into()])
+    .map_err(merge_db_error)?
+    .first(None)
+    .await
+    .map_err(merge_db_error)
+}
+
+fn decode_result(raw: &str) -> Result<ConfirmMergeResp, Response> {
+    serde_json::from_str(raw).map_err(|_| auth::internal_error())
+}
+
+/// Each retry sends the original operation ID and accounting inputs to both DOs.
+async fn transfer_credits(
+    op: &MergeOperation,
+    drain: impl AsyncFnOnce(&str, MergeDrainDoReq) -> Result<MergeDrainDoResp, Response>,
+    receive: impl AsyncFnOnce(&str, MergeReceiveDoReq) -> Result<MergeReceiveDoResp, Response>,
+) -> Result<ConfirmMergeResp, Response> {
+    let drained = drain(
+        &op.abandoned_do_key,
+        MergeDrainDoReq {
+            merge_id: op.merge_id.clone(),
+            preserved_do_key: op.preserved_do_key.clone(),
+            legacy_paid_deposits: op.legacy_paid_deposits,
+        },
+    )
+    .await?;
+    let credits = drained.credits;
+    let received = receive(
+        &op.preserved_do_key,
+        MergeReceiveDoReq {
+            merge_id: op.merge_id.clone(),
+            paid_points: credits
+                .paid_balance_transfer
+                .saturating_add(credits.plan_refund_paid),
+            airdrop_points: credits
+                .airdrop_balance_transfer
+                .saturating_add(credits.plan_refund_airdrop),
+            reassigned_d1_paid_deposits: op.legacy_paid_deposits,
+            total_views: drained.total_views_transferred,
+        },
+    )
+    .await?;
+    Ok(ConfirmMergeResp {
+        merge_id: op.merge_id.clone(),
+        preserved_user_id: op.preserved_user_id.clone(),
+        abandoned_user_id: op.abandoned_user_id.clone(),
+        paid_balance_moved: credits.paid_balance_transfer,
+        airdrop_balance_moved: credits.airdrop_balance_transfer,
+        plan_refund_moved: credits.plan_refund_paid,
+        plan_refund_airdrop_moved: credits.plan_refund_airdrop,
+        total_credits_added: credits.total_transferable,
+        free_credits_forfeited: credits.total_free_forfeited,
+        new_balance: received.balance,
+        favorites_count: 0,
+        identities_count: 0,
+    })
+}
+
+/// Replay both DO receipts using the committed inputs. Phase 3 writes the result, tombstone,
+/// and all transferred D1 data in the same batch; a duplicate completion rolls back in full.
+async fn resume_merge(
+    st: &AppState,
+    db: &worker::D1Database,
+    op: &MergeOperation,
+) -> Result<ConfirmMergeResp, Response> {
+    if let Some(raw) = &op.result_json {
+        return decode_result(raw);
+    }
+    let has_hidden_table = db
+        .prepare("SELECT name FROM sqlite_master WHERE type='table' AND name='user_hidden_items'")
+        .first::<String>(Some("name"))
+        .await
+        .map_err(merge_db_error)?
+        .is_some();
+    let mut stmts = Vec::new();
+    for (sql, args) in phase3_transfers(
+        op.favorites_mode,
+        has_hidden_table,
+        &op.preserved_user_id,
+        &op.abandoned_user_id,
+        &op.abandoned_do_key,
+    ) {
+        let args = args.into_iter().map(Into::into).collect::<Vec<_>>();
+        stmts.push(db.prepare(sql).bind(&args).map_err(merge_db_error)?);
+    }
+
+    let result = transfer_credits(
+        op,
+        async |key, req| {
+            do_client::do_merge_drain(&st.env, key, &req)
+                .await
+                .map_err(|e| {
+                    worker::console_error!("merge drain failed for {}: {e:?}", op.merge_id);
+                    auth::api_error(
+                        StatusCode::CONFLICT,
+                        "Could not drain the account. Retry after active requests finish.",
+                    )
+                })
+        },
+        async |key, req| {
+            do_client::do_merge_receive(&st.env, key, &req)
+                .await
+                .map_err(|e| {
+                    worker::console_error!("merge receive failed for {}: {e:?}", op.merge_id);
+                    auth::api_error(
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        "Merge transfer pending. Please retry.",
+                    )
+                })
+        },
+    )
+    .await?;
+
+    // Mark completed first within the batch to release its identity locks and fence other
+    // Phase-3 attempts (especially keep_abandoned's destructive replacement of favorites).
+    stmts.insert(
+        0,
+        db.prepare(COMPLETE_MERGE_SQL)
+            .bind(&[
+                op.merge_id.as_str().into(),
+                (result.paid_balance_moved as f64).into(),
+                (result.plan_refund_moved as f64).into(),
+                (result.free_credits_forfeited as f64).into(),
+            ])
+            .map_err(merge_db_error)?,
+    );
+    stmts.push(
+        db.prepare(SAVE_MERGE_RESULT_SQL)
+            .bind(&[
+                op.merge_id.as_str().into(),
+                serde_json::to_string(&result)
+                    .map_err(|_| auth::internal_error())?
+                    .into(),
+            ])
+            .map_err(merge_db_error)?,
+    );
+    let commit = db.batch(stmts).await;
+    // Also resolves a duplicate completion or an ACK lost after D1 committed.
+    if let Some(raw) = load_operation(db, &op.merge_id)
+        .await?
+        .and_then(|m| m.result_json)
+    {
+        return decode_result(&raw);
+    }
+    commit.map_err(merge_db_error)?;
+    Err(auth::internal_error())
+}
+
+// A legacy 'started' audit could have been written before a failed drain. Only an exact
+// receipt on the frozen source authorizes recovery. Remaining source identities establish
+// that the old atomic D1 transfer (including replacement of favorites) has not already run.
+const RECOVER_LEGACY_MERGE_SQL: &str =
+    "UPDATE account_merges AS m SET legacy_paid_deposits=(
+       SELECT COALESCE(SUM(points),0) FROM payments WHERE status='credited'
+         AND address IN (m.abandoned_user_id,m.abandoned_do_key))
+     WHERE m.merge_id=?1 AND m.abandoned_do_key=?2 AND m.preserved_do_key=?3
+       AND m.abandoned_user_id=?4 AND m.status='started' AND m.legacy_paid_deposits IS NULL
+       AND EXISTS (SELECT 1 FROM users_v2 WHERE id=m.abandoned_user_id AND merged_into IS NULL)
+       AND EXISTS (SELECT 1 FROM users_v2 WHERE id=m.preserved_user_id AND merged_into IS NULL AND banned=0)
+       AND EXISTS (SELECT 1 FROM user_identities WHERE user_id=m.abandoned_user_id AND purpose='login')
+       AND NOT EXISTS (SELECT 1 FROM payments WHERE status='pending' AND address IN (m.abandoned_user_id,m.abandoned_do_key))
+       AND NOT EXISTS (SELECT 1 FROM account_merges o WHERE o.status='started' AND o.legacy_paid_deposits IS NOT NULL
+           AND (o.abandoned_user_id IN (m.preserved_user_id,m.abandoned_user_id)
+             OR o.preserved_user_id IN (m.preserved_user_id,m.abandoned_user_id)))";
+
+/// A verified sign-in can finish a committed operation after the ticket or source session expires.
+pub(crate) async fn resume_for_login(st: &AppState, user_id: &str) -> Result<bool, Response> {
+    #[derive(Deserialize)]
+    struct Candidate {
+        merge_id: String,
+        abandoned_do_key: String,
+        legacy_paid_deposits: Option<i64>,
+    }
+    let db = st.env.d1(crate::D1_BINDING).map_err(merge_db_error)?;
+    let candidate = db.prepare(
+        "SELECT merge_id,abandoned_do_key,legacy_paid_deposits FROM account_merges WHERE status='started'
+         AND (abandoned_user_id=?1 OR (legacy_paid_deposits IS NOT NULL AND preserved_user_id=?1))
+         ORDER BY legacy_paid_deposits IS NOT NULL DESC LIMIT 1",
+    ).bind(&[user_id.into()]).map_err(merge_db_error)?.first::<Candidate>(None).await.map_err(merge_db_error)?;
+    let Some(candidate) = candidate else {
+        return Ok(false);
+    };
+    let id = if candidate.legacy_paid_deposits.is_some() {
+        candidate.merge_id
+    } else {
+        let source = do_client::do_merge_preview(&st.env, &candidate.abandoned_do_key, 0)
+            .await
+            .map_err(merge_db_error)?;
+        let (Some(id), Some(destination)) = (source.drained_merge_id, source.merged_into) else {
+            return Ok(false);
+        };
+        db.prepare(RECOVER_LEGACY_MERGE_SQL)
+            .bind(&[
+                id.as_str().into(),
+                candidate.abandoned_do_key.as_str().into(),
+                destination.into(),
+                user_id.into(),
+            ])
+            .map_err(merge_db_error)?
+            .run()
+            .await
+            .map_err(merge_db_error)?;
+        id
+    };
+    let op = load_operation(&db, &id).await?.ok_or_else(|| {
+        auth::api_error(
+            StatusCode::CONFLICT,
+            "This interrupted merge needs reconciliation before sign-in.",
+        )
+    })?;
+    resume_merge(st, &db, &op).await?;
+    Ok(op.abandoned_user_id == user_id)
+}
+
 #[worker::send]
 pub async fn confirm(
     State(st): State<AppState>,
@@ -1034,335 +1267,139 @@ pub async fn confirm(
     cookies: Cookies,
     Json(req): Json<ConfirmMergeReq>,
 ) -> Response {
-    if let Err(r) = auth::require_same_origin(&st, &headers) {
-        return r;
-    }
-    let active = match identity::require_active_session(&st, &cookies).await {
-        Ok(a) => a,
-        Err(r) => return r,
-    };
-    if let Err(r) = identity::require_recent_auth(&st, &active).await {
-        return r;
-    }
-
-    let policy = match policy_do::load_site_policy(&st.env).await {
-        Ok(e) => e.policy,
-        Err(_) => return auth::internal_error(),
-    };
-
-    // Inspect caller's live session BEFORE consuming ticket so we preserve `auth_time`
-    // and enforce session assurance caps accurately.
-    let cur_info = if let Some(sid) = active.sid.as_deref() {
-        match do_client::do_session_info(&st.env, &active.do_key, sid).await {
-            Ok(Some(ci)) if ci.active => Some(ci),
-            Ok(_) => {
-                cookies.add(session::clear_session_cookie());
-                return auth::api_error(StatusCode::UNAUTHORIZED, "session revoked or expired");
-            }
-            Err(e) => {
-                worker::console_error!("merge confirm session-info failed: {e:?}");
-                return auth::api_error(
-                    StatusCode::SERVICE_UNAVAILABLE,
-                    "account service unavailable; please retry",
-                );
-            }
+    match confirm_inner(&st, &headers, &cookies, req).await {
+        Ok(result) => {
+            ([(header::CACHE_CONTROL, "private, no-store")], Json(result)).into_response()
         }
-    } else {
-        None
-    };
+        Err(r) => r,
+    }
+}
 
+async fn confirm_inner(
+    st: &AppState,
+    headers: &HeaderMap,
+    cookies: &Cookies,
+    req: ConfirmMergeReq,
+) -> Result<ConfirmMergeResp, Response> {
+    auth::require_same_origin(st, headers)?;
     let ticket_str = req.merge_ticket.trim();
     if ticket_str.is_empty() {
-        return auth::api_error(StatusCode::BAD_REQUEST, "missing merge_ticket");
+        return Err(auth::api_error(StatusCode::BAD_REQUEST, "missing merge_ticket"));
     }
-
-    // Atomically consume the single-use merge ticket (prevents concurrent/duplicate merges!).
-    let ticket = match challenge_do::consume_merge_ticket(&st.env, ticket_str, &active.user_id).await
-    {
-        Ok(Some(r)) => r,
-        Ok(None) => {
-            return auth::api_error(
-                StatusCode::UNAUTHORIZED,
-                "Merge session expired or already used. Please verify the other account again.",
-            );
-        }
-        Err(e) => {
-            worker::console_error!("consume_merge_ticket failed: {e:?}");
-            return auth::internal_error();
-        }
-    };
-
-    if ticket.other_user_id == active.user_id {
-        return auth::api_error(
-            StatusCode::CONFLICT,
-            "Cannot merge an account with itself.",
-        );
-    }
-
-    let (cur_acct, _, _) = match load_account_preview(&st, &active.user_id).await {
-        Ok(v) => v,
-        Err(r) => return r,
-    };
-    let (other_acct, _, _) = match load_account_preview(&st, &ticket.other_user_id).await {
-        Ok(v) => v,
-        Err(r) => return r,
-    };
-
-    let (preserved, abandoned) = match req.preserve {
-        PreserveTarget::Current => (cur_acct, other_acct),
-        PreserveTarget::Other => (other_acct, cur_acct),
-    };
+    let caller = session::verify_cookie_session(cookies, &st.session_v2_secret, None)
+        .ok_or_else(|| auth::api_error(StatusCode::UNAUTHORIZED, "sign in to confirm the merge"))?;
+    let id = merge_id_for_ticket(ticket_str);
     let fav_mode = resolve_favorites_mode(req.preserve, req.favorites);
-
-    let (_, _, abandoned_paid_deposits) =
-        match query_account_d1_stats(&st, &abandoned.user_id, &abandoned.account_do_key).await {
-            Ok(v) => v,
-            Err(r) => return r,
-        };
-    let abandoned_identities = match identity::list_user_identities(&st, &abandoned.user_id).await {
-        Ok(v) => v,
-        Err(r) => return r,
-    };
-
-    let merge_id = format!("mrg_{}", uuid::Uuid::new_v4().simple());
-    let now = session::now_secs();
-    let db = match st.env.d1(crate::D1_BINDING) {
-        Ok(db) => db,
-        Err(_) => return auth::internal_error(),
-    };
-
-    // Pre-flight BEFORE Phase-1 DO drain:
-    // 1. Verify `user_hidden_items` (migration 0007) availability cleanly so rolling deploys
-    //    cannot fail Phase 3 after an irreversible DO drain.
-    // 2. Construct & bind ALL Phase-3 D1 statements upfront with strict `?` error propagation.
-    #[derive(Deserialize)]
-    struct TableCheckRow {
-        #[allow(dead_code)]
-        name: String,
+    let db = st.env.d1(crate::D1_BINDING).map_err(merge_db_error)?;
+    if let Some(op) = load_operation(&db, &id).await? {
+        // A signed cookie on the now-frozen source may finish only this authorized operation.
+        // This path never mints a session, even for a replay after the response was lost.
+        if Some(caller.user_id()) != op.initiator_user_id.as_deref()
+            && caller.user_id() != op.preserved_user_id
+        {
+            return Err(auth::api_error(
+                StatusCode::FORBIDDEN,
+                "merge belongs to another account",
+            ));
+        }
+        if (req.preserve == PreserveTarget::Current)
+            != (Some(op.preserved_user_id.as_str()) == op.initiator_user_id.as_deref())
+            || fav_mode != op.favorites_mode
+        {
+            return Err(auth::api_error(
+                StatusCode::CONFLICT,
+                "Merge choices have already been confirmed.",
+            ));
+        }
+        return resume_merge(st, &db, &op).await;
     }
-    let has_hidden_table = match db
-        .prepare(
-            "SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'user_hidden_items' LIMIT 1",
-        )
-        .first::<TableCheckRow>(None)
-        .await
-    {
-        Ok(opt) => opt.is_some(),
-        Err(e) => {
-            worker::console_error!("merge preflight hidden-table check failed: {e:?}");
-            return auth::internal_error();
-        }
-    };
-    let phase3_stmts = match build_phase3_merge_statements(
-        &db,
-        &preserved,
-        &abandoned,
-        fav_mode,
-        has_hidden_table,
-        now,
-    ) {
-        Ok(s) => s,
-        Err(e) => {
-            worker::console_error!("merge preflight Phase-3 statement build failed: {e:?}");
-            return auth::internal_error();
-        }
-    };
 
-    // Best-effort audit insert before draining (safe even during rolling deploy before 0006).
-    let audit_started = if let Ok(stmt) = db
-        .prepare(
-            "INSERT INTO account_merges \
-             (merge_id, preserved_user_id, abandoned_user_id, preserved_do_key, abandoned_do_key, \
-              favorites_mode, status, created_at) \
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'started', ?7)",
-        )
+    let active = identity::require_revocable_v2_session(st, cookies).await?;
+    let sid = active.sid.as_deref().ok_or_else(auth::internal_error)?;
+    let cur_info = do_client::do_session_info(&st.env, &active.do_key, sid)
+        .await
+        .map_err(merge_db_error)?
+        .filter(|s| s.active && identity::is_recent_auth(s.created_at, session::now_secs()))
+        .ok_or_else(|| {
+            auth::api_error(StatusCode::FORBIDDEN, "Sign in again to confirm the merge.")
+        })?;
+    let ticket = load_ticket(&db, &id, &active.user_id).await?;
+    let (current, _, _) = load_account_preview(st, &active.user_id).await?;
+    let (other, _, _) = load_account_preview(st, &ticket.other_user_id).await?;
+    let (preserved, abandoned) = match req.preserve {
+        PreserveTarget::Current => (current, other),
+        PreserveTarget::Other => (other, current),
+    };
+    let policy = policy_do::load_site_policy(&st.env)
+        .await
+        .map_err(merge_db_error)?
+        .policy;
+    let (assurance, strict) = ticket
+        .verified_assurance(&policy)
+        .map_err(|msg| auth::api_error(StatusCode::FORBIDDEN, msg))?;
+
+    let op = db
+        .prepare(START_MERGE_SQL)
         .bind(&[
-            merge_id.as_str().into(),
+            id.as_str().into(),
+            active.user_id.as_str().into(),
             preserved.user_id.as_str().into(),
             abandoned.user_id.as_str().into(),
-            preserved.account_do_key.as_str().into(),
-            abandoned.account_do_key.as_str().into(),
             fav_mode.as_str().into(),
-            (now as f64).into(),
+            cur_info.identity_key.as_str().into(),
+            cur_info.binding_id.as_str().into(),
         ])
-    {
-        stmt.run().await.is_ok()
-    } else {
-        false
-    };
-
-    // Phase 1: Atomically freeze & drain the abandoned DO (reclaims expired holds, rejects live
-    // holds with 409, computes exact paid + airdrop balances & prorated plan refunds, zeroes
-    // balance/plan, suspends, revokes sessions).
-    let drained = match do_client::do_merge_drain(
-        &st.env,
-        &abandoned.account_do_key,
-        &MergeDrainDoReq {
-            merge_id: merge_id.clone(),
-            preserved_do_key: preserved.account_do_key.clone(),
-            legacy_paid_deposits: abandoned_paid_deposits,
-        },
-    )
-    .await
-    {
-        Ok(d) => d,
-        Err(e) => {
-            worker::console_error!("merge_drain failed for {}: {e:?}", abandoned.account_do_key);
-            return auth::api_error(
+        .map_err(merge_db_error)?
+        .first::<MergeOperation>(None)
+        .await
+        .map_err(merge_db_error)?
+        .ok_or_else(|| {
+            auth::api_error(
                 StatusCode::CONFLICT,
-                "Could not finalize draining the abandoned account (it may have active in-flight requests, or may already be merged or suspended).",
-            );
-        }
-    };
-
-    // Phase 2: Idempotently credit transferable paid + airdrop points + total views into the preserved DO.
-    // Paid plan refunds stay paid; airdrop plan refunds return strictly to `airdrop_balance`.
-    let paid_and_plan_points = drained
-        .credits
-        .paid_balance_transfer
-        .saturating_add(drained.credits.plan_refund_paid);
-    let airdrop_and_plan_points = drained
-        .credits
-        .airdrop_balance_transfer
-        .saturating_add(drained.credits.plan_refund_airdrop);
-    let received = match do_client::do_merge_receive(
-        &st.env,
-        &preserved.account_do_key,
-        &MergeReceiveDoReq {
-            merge_id: merge_id.clone(),
-            paid_points: paid_and_plan_points,
-            airdrop_points: airdrop_and_plan_points,
-            reassigned_d1_paid_deposits: abandoned_paid_deposits,
-            total_views: drained.total_views_transferred,
-        },
-    )
-    .await
-    {
-        Ok(r) => r,
-        Err(e) => {
-            worker::console_error!(
-                "merge_receive failed for {} (merge_id={merge_id}): {e:?}",
-                preserved.account_do_key
-            );
-            return auth::api_error(
-                StatusCode::BAD_GATEWAY,
-                "Failed to credit merged balance to preserved account; contact support with merge ID.",
-            );
-        }
-    };
-
-    // Phase 3: Execute the pre-validated atomic D1 batch (favorites, hidden items, identities,
-    // payment history, display_name/email backfill, and plan mirror cleanup).
-    if let Err(e) = db.batch(phase3_stmts).await {
-        worker::console_error!("merge D1 batch failed (merge_id={merge_id}): {e:?}");
-        return auth::internal_error();
-    }
-
-    // Best-effort tombstone column & audit ledger completion (requires migration 0006).
-    if let Ok(stmt) = db
-        .prepare("UPDATE users_v2 SET merged_into = ?1 WHERE id = ?2")
-        .bind(&[preserved.user_id.as_str().into(), abandoned.user_id.as_str().into()])
-    {
-        let _ = stmt.run().await;
-    }
-    if audit_started
-        && let Ok(stmt) = db
-            .prepare(
-                "UPDATE account_merges SET \
-                    paid_credits_moved = ?1, \
-                    plan_refund_moved = ?2, \
-                    free_credits_forfeited = ?3, \
-                    identities_moved = ?4, \
-                    status = 'completed', \
-                    completed_at = ?5 \
-                 WHERE merge_id = ?6",
+                "Merge could not start. Settle any pending payments on the account being closed and verify both accounts are still eligible.",
             )
-            .bind(&[
-                (drained.credits.paid_balance_transfer as f64).into(),
-                (drained.credits.plan_refund_paid as f64).into(),
-                (drained.credits.total_free_forfeited as f64).into(),
-                (abandoned_identities.len() as f64).into(),
-                (now as f64).into(),
-                merge_id.as_str().into(),
-            ])
-    {
-        let _ = stmt.run().await;
-    }
+        })?;
 
-    // Phase 4: Rotate or switch caller session onto `preserved` without ever promoting assurance.
-    let (cur_assurance, cur_strict, preserved_auth_time) = match cur_info.as_ref() {
-        Some(ci) => (ci.assurance_level, ci.strict_age_ok, Some(ci.created_at)),
-        None => (active.ctx.assurance_level, active.ctx.strict_age_ok, None),
-    };
-    let other_assurance = identity::assurance_from_str(&ticket.verified_assurance);
+    let result = resume_merge(st, &db, &op).await?;
     let (final_assurance, final_strict) = resolve_merge_session_assurance(
         &policy,
-        cur_assurance,
-        cur_strict,
-        other_assurance,
-        ticket.verified_strict_age_ok,
+        cur_info.assurance_level,
+        cur_info.strict_age_ok,
+        assurance,
+        strict,
     );
-
-    if preserved.user_id == active.user_id
-        && let Some(sid) = active.sid.as_deref()
-    {
-        let _ = do_client::do_session_revoke(&st.env, &active.do_key, sid).await;
-    }
-    let (auth_method, identity_key) = if preserved.user_id == active.user_id {
-        if let Some(ci) = cur_info {
-            (ci.auth_method, ci.identity_key)
-        } else {
-            (ticket.verified_provider.clone(), ticket.verified_identity_key.clone())
-        }
+    let keep_current = req.preserve == PreserveTarget::Current;
+    let (method, identity_key, binding_id) = if keep_current {
+        (
+            cur_info.auth_method,
+            cur_info.identity_key,
+            cur_info.binding_id,
+        )
     } else {
-        (ticket.verified_provider.clone(), ticket.verified_identity_key.clone())
+        let key = format!(
+            "{}|{}|{}",
+            ticket.provider_id, ticket.issuer, ticket.subject
+        );
+        (ticket.provider_id, key, ticket.binding_id)
     };
-
-    if let Err(r) = identity::issue_v2_session_with_auth_time(
-        &st,
-        &cookies,
+    identity::issue_v2_session_with_auth_time(
+        st,
+        cookies,
         &preserved,
-        &auth_method,
+        &method,
         &identity_key,
+        &binding_id,
         final_assurance,
         final_strict,
-        preserved_auth_time,
+        Some(cur_info.created_at),
     )
-    .await
-    {
-        cookies.add(session::clear_session_cookie());
-        return r;
+    .await?;
+    if keep_current {
+        do_client::do_session_revoke(&st.env, &active.do_key, sid)
+            .await
+            .map_err(merge_db_error)?;
     }
-
-    let (favorites_count, _, _) = query_account_d1_stats(
-        &st,
-        &preserved.user_id,
-        &preserved.account_do_key,
-    )
-    .await
-    .unwrap_or((0, 0, 0));
-    let final_identities = identity::list_user_identities(&st, &preserved.user_id)
-        .await
-        .unwrap_or_default();
-
-    (
-        [(header::CACHE_CONTROL, "private, no-store")],
-        Json(ConfirmMergeResp {
-            merge_id,
-            preserved_user_id: preserved.user_id,
-            abandoned_user_id: abandoned.user_id,
-            paid_balance_moved: drained.credits.paid_balance_transfer,
-            airdrop_balance_moved: drained.credits.airdrop_balance_transfer,
-            plan_refund_moved: drained.credits.plan_refund_paid,
-            plan_refund_airdrop_moved: drained.credits.plan_refund_airdrop,
-            total_credits_added: drained.credits.total_transferable,
-            free_credits_forfeited: drained.credits.total_free_forfeited,
-            new_balance: received.balance,
-            favorites_count,
-            identities_count: final_identities.len(),
-        }),
-    )
-        .into_response()
+    Ok(result)
 }
 
 #[cfg(test)]
@@ -1483,7 +1520,16 @@ mod tests {
     #[test]
     fn phase3_merge_plan_pairs_hidden_union_and_delete_and_handles_rolling_deploy() {
         // When migration 0007 is present, union MUST immediately precede delete (never delete alone).
-        let with_hidden = plan_phase3_merge_sql(DbFavoritesMode::Both, true, true);
+        let with_hidden = phase3_transfers(
+            DbFavoritesMode::Both,
+            true,
+            "p",
+            "a",
+            "0x0000000000000000000000000000000000000001",
+        )
+        .into_iter()
+        .map(|(sql, _)| sql)
+        .collect::<Vec<_>>();
         let union_idx = with_hidden
             .iter()
             .position(|&s| s == MERGE_HIDDEN_UNION_SQL)
@@ -1498,7 +1544,11 @@ mod tests {
         assert!(with_hidden.contains(&MERGE_LEGACY_USERS_CLEAR_SQL));
 
         // When migration 0007 is absent (pre-flight check returned false), NEITHER hidden SQL runs.
-        let without_hidden = plan_phase3_merge_sql(DbFavoritesMode::KeepPreserved, false, false);
+        let without_hidden =
+            phase3_transfers(DbFavoritesMode::KeepPreserved, false, "p", "a", "usr:a")
+                .into_iter()
+                .map(|(sql, _)| sql)
+                .collect::<Vec<_>>();
         assert!(!without_hidden.contains(&MERGE_HIDDEN_UNION_SQL));
         assert!(!without_hidden.contains(&MERGE_HIDDEN_DELETE_ABANDONED_SQL));
         assert!(!without_hidden.contains(&MERGE_LEGACY_USERS_CLEAR_SQL));
@@ -1544,3 +1594,6 @@ mod tests {
         assert_eq!(legacy_confirm.plan_refund_airdrop_moved, 0);
     }
 }
+
+#[cfg(test)]
+mod recovery_tests;

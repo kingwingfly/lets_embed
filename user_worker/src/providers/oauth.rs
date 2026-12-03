@@ -464,7 +464,7 @@ pub async fn callback(
                 "Recent authentication required — sign in again before linking",
             );
         }
-        if let Err(err_resp) = identity::link_identity_atomic(
+        let binding_id = match identity::link_identity_atomic(
             &st,
             &active.user_id,
             &ident,
@@ -473,74 +473,78 @@ pub async fn callback(
         )
         .await
         {
-            match err_resp.status() {
-                StatusCode::UNAUTHORIZED => {
-                    return redirect_with_error(
-                        "/user/login",
-                        "Session revoked while completing prior unlink — please sign in again",
-                    );
+            Ok(binding) => binding,
+            Err(err_resp) => {
+                match err_resp.status() {
+                    StatusCode::UNAUTHORIZED => {
+                        return redirect_with_error(
+                            "/user/login",
+                            "Session revoked while completing prior unlink — please sign in again",
+                        );
+                    }
+                    StatusCode::SERVICE_UNAVAILABLE => {
+                        return redirect_with_error(
+                            "/user/account",
+                            "Completing prior sign-out for this identity — please try linking again",
+                        );
+                    }
+                    StatusCode::CONFLICT => {}
+                    _ => {
+                        return redirect_with_error(
+                            "/user/account",
+                            "Could not link identity right now — please try again",
+                        );
+                    }
                 }
-                StatusCode::SERVICE_UNAVAILABLE => {
-                    return redirect_with_error(
-                        "/user/account",
-                        "Completing prior sign-out for this identity — please try linking again",
-                    );
-                }
-                StatusCode::CONFLICT => {}
-                _ => {
-                    return redirect_with_error(
-                        "/user/account",
-                        "Could not link identity right now — please try again",
-                    );
-                }
-            }
-            // If this verified OAuth/OIDC identity already belongs to a DIFFERENT active account
-            // as a login identity, seamlessly initiate the dual-proof Account Fusion flow!
-            if let Ok(Some((other_user_id, purpose))) = crate::merge::find_identity_owner(
-                &st,
-                ident.provider_id.as_str(),
-                &ident.issuer,
-                &ident.subject,
-            )
-            .await
-            {
-                if other_user_id == active.user_id {
-                    return redirect_with_error(
-                        "/user/account",
-                        "That sign-in method is already linked to your current account",
-                    );
-                }
-                if purpose == "login"
-                    && let Ok((ticket, _)) = crate::merge::issue_ticket_for_verified_identity(
-                        &st,
-                        &active,
-                        &other_user_id,
-                        &ident,
-                    )
-                    .await
+                // If this verified OAuth/OIDC identity already belongs to a DIFFERENT active account
+                // as a login identity, seamlessly initiate the dual-proof Account Fusion flow!
+                if let Ok(Some((other_user_id, purpose, binding_id))) = crate::merge::find_identity_owner(
+                    &st,
+                    ident.provider_id.as_str(),
+                    &ident.issuer,
+                    &ident.subject,
+                )
+                .await
                 {
-                    let loc = format!(
-                        "/user/account?merge_ticket={}#linked-identities",
-                        urlencoding::encode(&ticket)
-                    );
-                    return (
-                        StatusCode::FOUND,
-                        [
-                            (header::LOCATION, loc),
-                            (header::CACHE_CONTROL, "private, no-store".to_string()),
-                        ],
-                    )
-                        .into_response();
+                    if other_user_id == active.user_id {
+                        return redirect_with_error(
+                            "/user/account",
+                            "That sign-in method is already linked to your current account",
+                        );
+                    }
+                    if purpose == "login"
+                        && let Ok((ticket, _)) = crate::merge::issue_ticket_for_verified_identity(
+                            &st,
+                            &active,
+                            &other_user_id,
+                            &ident,
+                            &binding_id,
+                        )
+                        .await
+                    {
+                        let loc = format!(
+                            "/user/account?merge_ticket={}#linked-identities",
+                            urlencoding::encode(&ticket)
+                        );
+                        return (
+                            StatusCode::FOUND,
+                            [
+                                (header::LOCATION, loc),
+                                (header::CACHE_CONTROL, "private, no-store".to_string()),
+                            ],
+                        )
+                            .into_response();
+                    }
                 }
+                return redirect_with_error(
+                    "/user/account",
+                    "That identity is already linked to an account that cannot be merged",
+                );
             }
-            return redirect_with_error(
-                "/user/account",
-                "That identity is already linked to an account that cannot be merged",
-            );
-        }
+        };
 
         // Always revoke old `active.sid` and rotate session on `purpose == "login"` link (H8).
-        if identity::rotate_session_on_identity_link(&st, &cookies, &active, &ident)
+        if identity::rotate_session_on_identity_link(&st, &cookies, &active, &ident, binding_id)
             .await
             .is_err()
         {
@@ -556,7 +560,7 @@ pub async fn callback(
             .into_response();
     }
 
-    let account = match identity::resolve_or_create_login_account(&st, &policy, &ident).await {
+    let (account, binding_id) = match identity::resolve_or_create_login_account(&st, &policy, &ident).await {
         Ok(a) => a,
         Err(_) => return redirect_with_error("/user/login", "Account is suspended or unavailable"),
     };
@@ -568,6 +572,7 @@ pub async fn callback(
         &account,
         provider.as_str(),
         &ident.identity_key(),
+        &binding_id,
         ident.assurance_level,
         strict_ok,
     )

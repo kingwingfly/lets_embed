@@ -137,13 +137,34 @@ pub async fn nonce(State(st): State<AppState>, Query(q): Query<NonceQuery>) -> R
         .into_response()
 }
 
+/// Check the signed time window before consuming the purpose-scoped challenge.
+pub(crate) async fn consume_siwe_nonce(
+    msg: &siwe::SiweMessage,
+    now_ms: u64,
+    consume: impl AsyncFnOnce(&str) -> worker::Result<bool>,
+) -> Result<(), Response> {
+    msg.validate_time(now_ms)
+        .map_err(|err| api_error(StatusCode::UNAUTHORIZED, err))?;
+    match consume(&msg.nonce).await {
+        Ok(true) => Ok(()),
+        Ok(false) => Err(api_error(
+            StatusCode::UNAUTHORIZED,
+            "unknown or expired nonce",
+        )),
+        Err(e) => {
+            worker::console_error!("siwe nonce consume failed: {e:?}");
+            Err(internal_error())
+        }
+    }
+}
+
 /// Verify an EIP-4361 SIWE direct-login payload, atomically consume its single-use
 /// nonce from `AuthChallengeDO`, enforce `AgeVerificationPolicy`, resolve/create
 /// the `users_v2` account, and return `(ResolvedAccount, VerifiedExternalIdentity)`.
 pub(crate) async fn verify_siwe_and_ensure_user(
     st: &AppState,
     req: &VerifyReq,
-) -> Result<(identity::ResolvedAccount, VerifiedExternalIdentity), Response> {
+) -> Result<(identity::ResolvedAccount, VerifiedExternalIdentity, String), Response> {
     let policy = policy_do::load_site_policy(&st.env)
         .await
         .map_err(|e| {
@@ -179,45 +200,10 @@ pub(crate) async fn verify_siwe_and_ensure_user(
         ));
     }
 
-    let now = session::now_secs();
-    let Some(iat) = siwe::parse_rfc3339_epoch(&msg.issued_at) else {
-        return Err(api_error(
-            StatusCode::UNAUTHORIZED,
-            "invalid issued-at timestamp",
-        ));
-    };
-    if now.abs_diff(iat) > config::SIWE_MAX_AGE_SECS {
-        return Err(api_error(
-            StatusCode::UNAUTHORIZED,
-            "message issued-at out of range",
-        ));
-    }
-    if let Some(exp_str) = &msg.expiration_time {
-        let Some(exp) = siwe::parse_rfc3339_epoch(exp_str) else {
-            return Err(api_error(
-                StatusCode::UNAUTHORIZED,
-                "invalid expiration timestamp",
-            ));
-        };
-        if exp <= now {
-            return Err(api_error(StatusCode::UNAUTHORIZED, "message expired"));
-        }
-    }
-
-    // Atomic single-use nonce consumption scoped strictly to direct wallet login (F7)!
-    match challenge_do::consume_nonce(&st.env, &msg.nonce, NONCE_PURPOSE_LOGIN).await {
-        Ok(true) => {}
-        Ok(false) => {
-            return Err(api_error(
-                StatusCode::UNAUTHORIZED,
-                "unknown or expired nonce",
-            ));
-        }
-        Err(e) => {
-            worker::console_error!("siwe nonce consume failed: {e:?}");
-            return Err(internal_error());
-        }
-    }
+    consume_siwe_nonce(&msg, worker::Date::now().as_millis(), async |nonce| {
+        challenge_do::consume_nonce(&st.env, nonce, NONCE_PURPOSE_LOGIN).await
+    })
+    .await?;
 
     let addr = siwe::recover_address(&req.message, &req.signature)
         .map_err(|e| api_error(StatusCode::UNAUTHORIZED, e.to_string()))?;
@@ -239,8 +225,9 @@ pub(crate) async fn verify_siwe_and_ensure_user(
         assurance_verified_at: None,
         assurance_expires_at: None,
     };
-    let account = identity::resolve_or_create_login_account(st, &policy, &ident).await?;
-    Ok((account, ident))
+    let (account, binding_id) =
+        identity::resolve_or_create_login_account(st, &policy, &ident).await?;
+    Ok((account, ident, binding_id))
 }
 
 /// The exact challenge a Solana wallet signs to log in (SIWS).
@@ -253,7 +240,7 @@ pub fn siws_challenge(domain: &str, nonce: &str) -> String {
 pub(crate) async fn verify_siws_and_ensure_user(
     st: &AppState,
     req: &SiwsReq,
-) -> Result<(identity::ResolvedAccount, VerifiedExternalIdentity), Response> {
+) -> Result<(identity::ResolvedAccount, VerifiedExternalIdentity, String), Response> {
     let policy = policy_do::load_site_policy(&st.env)
         .await
         .map_err(|e| {
@@ -308,8 +295,9 @@ pub(crate) async fn verify_siws_and_ensure_user(
         assurance_verified_at: None,
         assurance_expires_at: None,
     };
-    let account = identity::resolve_or_create_login_account(st, &policy, &ident).await?;
-    Ok((account, ident))
+    let (account, binding_id) =
+        identity::resolve_or_create_login_account(st, &policy, &ident).await?;
+    Ok((account, ident, binding_id))
 }
 
 #[worker::send]
@@ -322,7 +310,7 @@ pub async fn verify(
     if let Err(r) = require_same_origin(&st, &headers) {
         return r;
     }
-    let (account, ident) = match verify_siwe_and_ensure_user(&st, &req).await {
+    let (account, ident, binding_id) = match verify_siwe_and_ensure_user(&st, &req).await {
         Ok(pair) => pair,
         Err(resp) => return resp,
     };
@@ -332,6 +320,7 @@ pub async fn verify(
         &account,
         AuthProviderId::Siwe.as_str(),
         &ident.identity_key(),
+        &binding_id,
         AssuranceLevel::None,
         false,
     )
@@ -355,7 +344,7 @@ pub async fn verify_solana(
     if let Err(r) = require_same_origin(&st, &headers) {
         return r;
     }
-    let (account, ident) = match verify_siws_and_ensure_user(&st, &req).await {
+    let (account, ident, binding_id) = match verify_siws_and_ensure_user(&st, &req).await {
         Ok(pair) => pair,
         Err(resp) => return resp,
     };
@@ -365,6 +354,7 @@ pub async fn verify_solana(
         &account,
         AuthProviderId::Siws.as_str(),
         &ident.identity_key(),
+        &binding_id,
         AssuranceLevel::None,
         false,
     )
@@ -672,6 +662,28 @@ mod tests {
             siws_challenge("app.example.com", "n1"),
             "Sign in to lets_embed with Solana\nDomain: app.example.com\nNonce: n1"
         );
+    }
+
+    #[tokio::test]
+    async fn future_siwe_message_leaves_nonce_available_at_not_before() {
+        let msg = siwe::parse_siwe(
+            "example.com wants you to sign in with your Ethereum account:\n0xabc\n\n\
+             URI: https://example.com\nVersion: 1\nChain ID: 1\nNonce: 12345678\n\
+             Issued At: 2026-07-04T00:00:00Z\nNot Before: 2026-07-04T00:00:01Z",
+        )
+        .unwrap();
+        let now = siwe::parse_rfc3339_epoch(&msg.issued_at).unwrap() * 1000;
+        let mut available = Some("12345678");
+        let mut consume = async |nonce: &str| Ok(available.take() == Some(nonce));
+
+        let err = consume_siwe_nonce(&msg, now, &mut consume)
+            .await
+            .unwrap_err();
+        assert_eq!(err.status(), StatusCode::UNAUTHORIZED);
+        consume_siwe_nonce(&msg, now + 1000, &mut consume)
+            .await
+            .unwrap();
+        assert!(available.is_none());
     }
 
     #[test]

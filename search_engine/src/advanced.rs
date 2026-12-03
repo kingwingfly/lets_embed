@@ -4,13 +4,11 @@
 
 use std::{
     collections::{HashMap, HashSet},
-    hash::{DefaultHasher, Hash, Hasher},
     io::Cursor,
-    sync::{Arc, LazyLock},
+    sync::Arc,
 };
 
 use anyhow::{anyhow, bail};
-use moka::future::Cache;
 use pgvector::HalfVector;
 use search_types::{
     Image, Post,
@@ -669,11 +667,9 @@ impl Engine {
     }
 
     pub(crate) async fn clip_text_vec_cached(&self, text: &str) -> anyhow::Result<Arc<Vec<f32>>> {
-        static CACHE: LazyLock<Cache<String, Arc<Vec<f32>>>> =
-            LazyLock::new(|| Cache::new(2 << 13));
         let key = text.to_owned();
         let text_owned = key.clone();
-        CACHE
+        self.clip_text_cache
             .try_get_with(key, async move {
                 let hv = self.clip_embedding([text_owned]).await?;
                 anyhow::Ok(Arc::new(halfvec_to_f32(&hv)))
@@ -686,11 +682,8 @@ impl Engine {
         &self,
         bytes: Vec<u8>,
     ) -> anyhow::Result<Arc<Vec<f32>>> {
-        static CACHE: LazyLock<Cache<u64, Arc<Vec<f32>>>> = LazyLock::new(|| Cache::new(2 << 12));
-        let mut hasher = DefaultHasher::default();
-        bytes.hash(&mut hasher);
-        let key = hasher.finish();
-        CACHE
+        let key = site_access::sha256_hex(&bytes);
+        self.dinov3_upload_cache
             .try_get_with(key, async move {
                 let hv = self.dinov3_embedding([Cursor::new(bytes)]).await?;
                 anyhow::Ok(Arc::new(halfvec_to_f32(&hv)))

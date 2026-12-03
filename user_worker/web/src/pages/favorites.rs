@@ -1174,7 +1174,7 @@ pub fn FavoritesPage() -> impl IntoView {
     let base_cards = RwSignal::new(Vec::<GalleryCard>::new());
     let hidden_keys = RwSignal::new(HashSet::<String>::new());
     let revealed_urls = RwSignal::new(HashMap::<(GalleryMediaKind, i64), RevealedEntry>::new());
-    let next_cursor = RwSignal::new(None::<i64>);
+    let next_cursor = RwSignal::new(None::<String>);
 
     let cards: Signal<Vec<GalleryCard>> = Signal::derive(move || {
         let now = now_epoch_secs();
@@ -1302,7 +1302,7 @@ pub fn FavoritesPage() -> impl IntoView {
     let report_ok = RwSignal::new(None::<String>);
 
     let load_page = Callback::new(
-        move |(next_filter, append, cursor): (Option<FavFilter>, bool, Option<i64>)| {
+        move |(next_filter, append, cursor): (Option<FavFilter>, bool, Option<String>)| {
             let mut started_seq = None;
             let mut cur_filter = FavFilter::All;
 
@@ -1335,8 +1335,9 @@ pub fn FavoritesPage() -> impl IntoView {
                     url.push_str("&kind=");
                     url.push_str(k);
                 }
-                if let Some(c) = cursor {
-                    url.push_str(&format!("&cursor={c}"));
+                if let Some(c) = cursor.as_deref().filter(|s| !s.is_empty()) {
+                    url.push_str("&cursor=");
+                    url.push_str(&urlencoding::encode(c));
                 }
 
                 let likes_resp = match api::get_json::<LikesResp>(&url).await {
@@ -2349,7 +2350,7 @@ pub fn FavoritesPage() -> impl IntoView {
                                             type="button"
                                             class="u-btn u-btn--secondary"
                                             disabled=is_loading_more
-                                            on:click=move |_| load_page.run((None, true, Some(cur)))
+                                            on:click=move |_| load_page.run((None, true, Some(cur.clone())))
                                         >
                                             {move || if is_loading_more() {
                                                 view! {

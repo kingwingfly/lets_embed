@@ -1,10 +1,11 @@
 //! UNIT 1: SIWE (EIP-4361) message parsing + EIP-191 signature recovery.
 //!
 //! Pure, host-testable code — no `worker` types in this module. Time is
-//! always passed in as `now: u64` parameters.
+//! passed in by the caller.
 
 use k256::ecdsa::{RecoveryId, Signature, VerifyingKey};
 use sha3::{Digest, Keccak256};
+use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 
 /// A parsed EIP-4361 message. `address` is kept exactly as written in the
 /// message (mixed case); callers compare `address.to_lowercase()` against the
@@ -21,6 +22,31 @@ pub struct SiweMessage {
     /// RFC 3339, as written.
     pub issued_at: String,
     pub expiration_time: Option<String>,
+    /// Earliest valid Unix timestamp in nanoseconds.
+    pub not_before: Option<i128>,
+}
+
+impl SiweMessage {
+    pub fn validate_time(&self, now_ms: u64) -> Result<(), &'static str> {
+        let now = now_ms / 1000;
+        let iat = parse_rfc3339_epoch(&self.issued_at).ok_or("invalid issued-at timestamp")?;
+        if now.abs_diff(iat) > crate::config::SIWE_MAX_AGE_SECS {
+            return Err("message issued-at out of range");
+        }
+        if let Some(exp) = &self.expiration_time {
+            let exp = parse_rfc3339_epoch(exp).ok_or("invalid expiration timestamp")?;
+            if exp <= now {
+                return Err("message expired");
+            }
+        }
+        if self
+            .not_before
+            .is_some_and(|nbf| nbf > i128::from(now_ms) * 1_000_000)
+        {
+            return Err("message not yet valid");
+        }
+        Ok(())
+    }
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -131,10 +157,18 @@ pub fn parse_siwe(msg: &str) -> Result<SiweMessage, SiweError> {
         lines.i += 1;
     }
 
-    // Tolerated trailing fields.
+    let mut not_before = None;
     while let Some(l) = lines.peek() {
         lines.i += 1;
-        if l.starts_with("Not Before: ") || l.starts_with("Request ID: ") {
+        if let Some(value) = l.strip_prefix("Not Before: ") {
+            if not_before.is_some() {
+                return Err(SiweError::Parse("duplicate Not Before"));
+            }
+            not_before =
+                Some(parse_not_before(value).ok_or(SiweError::Parse("invalid Not Before"))?);
+            continue;
+        }
+        if l.starts_with("Request ID: ") {
             continue;
         }
         if l == "Resources:" {
@@ -159,6 +193,7 @@ pub fn parse_siwe(msg: &str) -> Result<SiweMessage, SiweError> {
         nonce,
         issued_at,
         expiration_time,
+        not_before,
     })
 }
 
@@ -230,78 +265,31 @@ pub fn to_checksum(addr_lower: &str) -> String {
     out
 }
 
-/// Parse an RFC 3339 timestamp ("2026-07-04T12:34:56Z" or with fractional
-/// seconds / numeric offsets) to epoch seconds. No chrono.
+fn parse_rfc3339(s: &str) -> Option<OffsetDateTime> {
+    // SIWE uses the RFC 3339 date-time grammar with a literal T separator.
+    if !matches!(s.as_bytes().get(10), Some(b'T' | b't')) {
+        return None;
+    }
+    OffsetDateTime::parse(s, &Rfc3339).ok()
+}
+
+fn parse_not_before(s: &str) -> Option<i128> {
+    let nanos = parse_rfc3339(s)?.unix_timestamp_nanos();
+    // RFC 3339 allows arbitrary fractional precision. Round a lower bound up
+    // when the parser truncated a nonzero fraction below one nanosecond.
+    let subnanosecond = s.split_once('.').is_some_and(|(_, fraction)| {
+        fraction
+            .bytes()
+            .take_while(u8::is_ascii_digit)
+            .skip(9)
+            .any(|d| d != b'0')
+    });
+    Some(nanos + i128::from(subnanosecond))
+}
+
+/// Parse an RFC 3339 timestamp to whole Unix seconds.
 pub fn parse_rfc3339_epoch(s: &str) -> Option<u64> {
-    let b = s.as_bytes();
-    if b.len() < 20 {
-        return None;
-    }
-    let num = |range: std::ops::Range<usize>| -> Option<u64> {
-        let part = b.get(range)?;
-        if !part.iter().all(u8::is_ascii_digit) {
-            return None;
-        }
-        std::str::from_utf8(part).ok()?.parse().ok()
-    };
-    let sep = |i: usize, c: u8| b.get(i) == Some(&c);
-
-    let year = num(0..4)?;
-    let month = num(5..7)?;
-    let day = num(8..10)?;
-    let hour = num(11..13)?;
-    let min = num(14..16)?;
-    let sec = num(17..19)?;
-    if !(sep(4, b'-') && sep(7, b'-'))
-        || !(sep(10, b'T') || sep(10, b't'))
-        || !sep(13, b':')
-        || !sep(16, b':')
-    {
-        return None;
-    }
-    if !(1..=12).contains(&month) || !(1..=31).contains(&day) || hour > 23 || min > 59 || sec > 59 {
-        return None;
-    }
-
-    // Skip fractional seconds.
-    let mut i = 19;
-    if sep(i, b'.') {
-        i += 1;
-        let start = i;
-        while i < b.len() && b[i].is_ascii_digit() {
-            i += 1;
-        }
-        if i == start {
-            return None;
-        }
-    }
-
-    // Offset: Z or ±HH:MM, must consume the rest of the string.
-    let offset_secs: i64 = match b.get(i)? {
-        b'Z' | b'z' if i + 1 == b.len() => 0,
-        sign @ (b'+' | b'-') if i + 6 == b.len() && sep(i + 3, b':') => {
-            let oh = num(i + 1..i + 3)?;
-            let om = num(i + 4..i + 6)?;
-            if oh > 23 || om > 59 {
-                return None;
-            }
-            let mag = (oh * 3600 + om * 60) as i64;
-            if *sign == b'+' { mag } else { -mag }
-        }
-        _ => return None,
-    };
-
-    // Days from civil (Howard Hinnant), valid for year >= 1970 here.
-    let (y, m, d) = (year as i64, month as i64, day as i64);
-    let y = if m <= 2 { y - 1 } else { y };
-    let era = y.div_euclid(400);
-    let yoe = y - era * 400;
-    let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5 + d - 1;
-    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
-    let days = era * 146097 + doe - 719468;
-
-    let epoch = days * 86400 + (hour * 3600 + min * 60 + sec) as i64 - offset_secs;
-    u64::try_from(epoch).ok()
+    u64::try_from(parse_rfc3339(s)?.unix_timestamp()).ok()
 }
 
 #[cfg(test)]
@@ -426,6 +414,7 @@ Issued At: 2026-01-01T00:00:00Z";
         assert_eq!(m.statement, None);
         assert_eq!(m.chain_id, 5);
         assert_eq!(m.expiration_time, None);
+        assert_eq!(m.not_before, None);
     }
 
     #[test]
@@ -434,7 +423,32 @@ Issued At: 2026-01-01T00:00:00Z";
             "{MSG}\nNot Before: 2026-07-04T00:00:00Z\nRequest ID: xyz\nResources:\n- ipfs://a\n- https://b"
         );
         let m = parse_siwe(&msg).unwrap();
-        assert_eq!(m.nonce, "32891756");
+        let now = parse_rfc3339_epoch(&m.issued_at).unwrap() * 1000;
+        assert_eq!(m.validate_time(now - 1), Err("message not yet valid"));
+        assert_eq!(m.validate_time(now), Ok(()));
+    }
+
+    #[test]
+    fn not_before_respects_timezone_and_fractional_seconds() {
+        let msg = format!("{MSG}\nNot Before: 2026-07-04T02:00:00.1250000001+02:00");
+        let m = parse_siwe(&msg).unwrap();
+        let now = parse_rfc3339_epoch(&m.issued_at).unwrap() * 1000;
+        assert_eq!(m.validate_time(now + 125), Err("message not yet valid"));
+        assert_eq!(m.validate_time(now + 126), Ok(()));
+    }
+
+    #[test]
+    fn rejects_malformed_or_duplicate_not_before() {
+        for value in [
+            "",
+            "tomorrow",
+            "2026-02-30T00:00:00Z",
+            "2026-07-04T00:00:00",
+        ] {
+            assert!(parse_siwe(&format!("{MSG}\nNot Before: {value}")).is_err());
+        }
+        let field = "Not Before: 2026-07-04T00:00:00Z";
+        assert!(parse_siwe(&format!("{MSG}\n{field}\nRequest ID: xyz\n{field}")).is_err());
     }
 
     #[test]

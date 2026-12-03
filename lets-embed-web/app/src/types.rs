@@ -3,9 +3,8 @@ use lets_embed_ui::{
     Density, GalleryCard, GalleryCardKind, GalleryMask, GalleryMaskPreset, GalleryMedia,
     GalleryMediaKind, ReportTargetKind, ViewerItem,
 };
-use search_types::{
-    Author, MaskMetadata, PlaceholderPreset, Post, ProjectedImage, ProjectedVideo, Tag,
-};
+pub use search_types::ProjectedImageDetails;
+use search_types::{MaskMetadata, PlaceholderPreset, ProjectedImage, ProjectedVideo};
 use serde::{Deserialize, Serialize};
 use site_access::{AgeGateTrigger, AgeVerificationPolicy};
 
@@ -319,22 +318,6 @@ pub struct PostItem {
     pub image_count: usize,
     #[serde(default)]
     pub video_count: usize,
-}
-
-/// Projected image details response returned by `/api/fetch_image_details`.
-///
-/// Whenever `image` is NOT `ProjectedImage::Clear` (`Placeholder` or `Blurred`),
-/// `tags` is withheld (empty) and `og_image_allowed` is `false`.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub struct ProjectedImageDetails {
-    pub image: ProjectedImage,
-    pub post: Option<Post>,
-    pub authors: Vec<Author>,
-    pub tags: Vec<Tag>,
-    #[serde(default)]
-    pub og_image_allowed: bool,
-    #[serde(default)]
-    pub noindex: bool,
 }
 
 /// A single page of search results returned by the REST search endpoints.

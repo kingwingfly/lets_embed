@@ -1,4 +1,6 @@
 mod storage;
+#[cfg(test)]
+mod test_http;
 
 use std::{
     collections::{HashMap, HashSet},
@@ -30,6 +32,7 @@ use reqwest::{
     header::{AUTHORIZATION, HeaderMap, HeaderValue, RETRY_AFTER},
 };
 use serde::{Deserialize, Deserializer, Serialize};
+use sha2::{Digest, Sha256};
 use tokio::{
     sync::Semaphore,
     time::{Instant, MissedTickBehavior},
@@ -445,10 +448,32 @@ pub async fn walk_convert_prefix_with_concurrency(
     delete_origin: bool,
     concurrency: usize,
 ) -> anyhow::Result<HashSet<Meta>> {
+    walk_convert_prefix_and_then(src_op, dst_op, prefix, delete_origin, concurrency, Ok).await
+}
+
+/// Deliver the complete scan before conditionally deleting any of its source versions.
+pub async fn walk_convert_prefix_and_then<T>(
+    src_op: Operator,
+    dst_op: Operator,
+    prefix: &str,
+    delete_origin: bool,
+    concurrency: usize,
+    deliver: impl FnOnce(HashSet<Meta>) -> anyhow::Result<T>,
+) -> anyhow::Result<T> {
     if !(1..=256).contains(&concurrency) {
         bail!("concurrency must be in 1..=256");
     }
     let prefix = normalize_scan_prefix(prefix)?;
+    if delete_origin {
+        require_conditional_delete(&src_op)?;
+    }
+    let path = scan_journal_path(&src_op, &dst_op, &prefix);
+    let journal = if delete_origin || path.try_exists()? {
+        let lock = lock_journal(&path)?;
+        Some((path, lock))
+    } else {
+        None
+    };
     ensure_vips()?;
 
     let entries = src_op
@@ -456,7 +481,11 @@ pub async fn walk_convert_prefix_with_concurrency(
         .recursive(true)
         .await?;
 
-    let mut metas: HashMap<String, Meta> = HashMap::new();
+    let mut metas = match &journal {
+        Some((path, _)) => load_journal(path)?,
+        None => HashMap::new(),
+    };
+    let mut pending_deletes = Vec::new();
     let cancel = CancellationToken::new();
     let _signal_guard = AbortOnDrop(tokio::spawn({
         let cancel = cancel.clone();
@@ -473,7 +502,7 @@ pub async fn walk_convert_prefix_with_concurrency(
         .try_filter(|e| ready(e.metadata().is_file() && should_convert_path(e.path())))
         .map(async |entry| {
             let (path, entry_meta) = entry?.into_parts();
-            let outcome = convert_object(
+            let outcome = prepare_object(
                 &src_op,
                 &dst_op,
                 &path,
@@ -502,51 +531,118 @@ pub async fn walk_convert_prefix_with_concurrency(
                 continue;
             }
         };
-        match outcome {
-            Ok(ConvertOutcome::Converted {
-                new_path,
-                meta_key,
-                size: (width, height),
-            }) => {
-                tracing::info!(path, new_path, "converted");
-                record_meta(&mut metas, &new_path, meta_key, width, height);
-            }
-            Ok(ConvertOutcome::SkippedWithMeta {
-                new_path,
-                meta_key,
-                size: (width, height),
-                reason,
-            }) => {
-                tracing::debug!(path, new_path, reason, "skipping conversion");
-                record_meta(&mut metas, &new_path, meta_key, width, height);
-            }
-            Ok(ConvertOutcome::SkippedNoMeta { .. }) => {}
+        let (outcome, cleanup) = match outcome {
+            Ok(converted) => converted,
             Err(e) => {
                 tracing::error!(key = ?path, error = %format_args!("{e:#}"), "scan item conversion failed");
                 item_errors += 1;
                 if examples.len() < 3 {
                     examples.push(format!("  {path:?}: {e:#}"));
                 }
+                continue;
             }
+        };
+        match outcome {
+            ConvertOutcome::Converted {
+                new_path,
+                meta_key,
+                size: (width, height),
+                content_version,
+            } => {
+                tracing::info!(path, new_path, "converted");
+                record_meta(
+                    &mut metas,
+                    &new_path,
+                    meta_key,
+                    width,
+                    height,
+                    content_version,
+                );
+            }
+            ConvertOutcome::SkippedWithMeta {
+                new_path,
+                meta_key,
+                size: (width, height),
+                content_version,
+                reason,
+            } => {
+                tracing::debug!(path, new_path, reason, "skipping conversion");
+                record_meta(
+                    &mut metas,
+                    &new_path,
+                    meta_key,
+                    width,
+                    height,
+                    content_version,
+                );
+            }
+            ConvertOutcome::SkippedNoMeta { .. } => continue,
         }
+        pending_deletes.extend(cleanup);
     }
 
     let list_failed = first_list_error.is_some();
-    let summary = if cancel.is_cancelled() {
-        format!(
-            "walk interrupted by signal after converting {} image(s) (errors={item_errors})",
-            metas.values().map(|m| m.images.len()).sum::<usize>()
-        )
-    } else if list_failed || item_errors > 0 {
-        format!("walk completed with errors (list_failed={list_failed}, item_errors={item_errors})")
-    } else {
-        return Ok(metas.into_values().collect());
-    };
-    if let Some(error) = first_list_error {
-        examples.insert(0, format!("  listing {prefix:?}: {error}"));
+    if cancel.is_cancelled() || list_failed || item_errors > 0 {
+        let summary = if cancel.is_cancelled() {
+            format!(
+                "walk interrupted by signal after converting {} image(s) (errors={item_errors})",
+                metas.values().map(|m| m.images.len()).sum::<usize>()
+            )
+        } else {
+            format!(
+                "walk completed with errors (list_failed={list_failed}, item_errors={item_errors})"
+            )
+        };
+        if let Some(error) = first_list_error {
+            examples.insert(0, format!("  listing {prefix:?}: {error}"));
+        }
+        examples.insert(0, summary);
+        bail!("{}", examples.join("\n"));
     }
-    examples.insert(0, summary);
-    bail!("{}", examples.join("\n"))
+
+    if let Some((path, _)) = &journal {
+        persist_journal(path, &metas)?;
+    }
+    let delivered = deliver(metas.into_values().collect())?;
+    let cleanup = futures::stream::iter(pending_deletes)
+        .map(Ok::<_, anyhow::Error>)
+        .try_for_each_concurrent(concurrency, |cleanup| cleanup.execute(&src_op, &dst_op));
+    tokio::select! {
+        biased;
+        _ = cancel.cancelled() => bail!("walk interrupted during origin cleanup"),
+        result = cleanup => result?,
+    }
+    if let Some((path, _lock)) = journal {
+        std::fs::remove_file(path)?;
+    }
+    Ok(delivered)
+}
+
+fn scan_journal_path(src: &Operator, dst: &Operator, prefix: &str) -> PathBuf {
+    #[cfg(not(test))]
+    if let Some(path) = std::env::var_os("IMG2WEBP_SCAN_JOURNAL").filter(|p| !p.is_empty()) {
+        return PathBuf::from(path);
+    }
+    let mut digest = Sha256::new();
+    if let Some(endpoint) =
+        std::env::var_os("R2_ENDPOINT").or_else(|| std::env::var_os("S3_ENDPOINT"))
+    {
+        digest.update(endpoint.as_encoded_bytes());
+    }
+    digest.update([0]);
+    for info in [src.info(), dst.info()] {
+        for field in [info.scheme().to_owned(), info.name(), info.root()] {
+            digest.update(field.as_bytes());
+            digest.update([0]);
+        }
+    }
+    digest.update(prefix);
+    let filename = format!("img2webp-scan-{:x}.json", digest.finalize());
+    #[cfg(not(test))]
+    let directory = std::env::temp_dir();
+    #[cfg(test)]
+    let directory = tests::scan_journal_directory();
+    directory.join(filename)
 }
 
 fn one_shot_journal_path(cfg: &QueueConfig) -> PathBuf {
@@ -602,7 +698,10 @@ fn lock_journal(path: &Path) -> anyhow::Result<std::fs::File> {
 }
 
 fn persist_journal(path: &Path, metas: &HashMap<String, Meta>) -> anyhow::Result<()> {
-    let parent = path.parent().unwrap_or_else(|| Path::new("."));
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
     std::fs::create_dir_all(parent)?;
     let tmp = path.with_extension(format!("json.tmp.{}", std::process::id()));
     let bytes = serde_json::to_vec(metas)?;
@@ -614,9 +713,7 @@ fn persist_journal(path: &Path, metas: &HashMap<String, Meta>) -> anyhow::Result
     }
     std::fs::rename(&tmp, path)?;
     #[cfg(unix)]
-    if let Ok(dir) = std::fs::File::open(parent) {
-        let _ = dir.sync_all();
-    }
+    std::fs::File::open(parent)?.sync_all()?;
     Ok(())
 }
 
@@ -790,6 +887,9 @@ async fn pull_convert_inner_with_opts<T>(
     deliver: impl FnOnce(HashSet<Meta>) -> anyhow::Result<T>,
 ) -> anyhow::Result<T> {
     cfg.validate()?;
+    if delete_origin {
+        require_conditional_delete(&src_op)?;
+    }
     ensure_vips()?;
 
     let expected_bucket = (src_op.info().scheme() == "s3" && !src_op.info().name().is_empty())
@@ -1207,6 +1307,7 @@ async fn pull_convert_inner_with_opts<T>(
                             new_path,
                             meta_key,
                             size: (width, height),
+                            content_version,
                         }) => {
                             consecutive_transport_errors = 0;
                             total_converted += 1;
@@ -1221,7 +1322,7 @@ async fn pull_convert_inner_with_opts<T>(
                                 "converted"
                             );
                             if collect_meta {
-                                record_meta(&mut metas, &new_path, meta_key, width, height);
+                                record_meta(&mut metas, &new_path, meta_key, width, height, content_version);
                                 journal_dirty = true;
                             }
                             for lease in group.leases {
@@ -1244,6 +1345,7 @@ async fn pull_convert_inner_with_opts<T>(
                             new_path,
                             meta_key,
                             size: (width, height),
+                            content_version,
                             reason,
                         }) => {
                             consecutive_transport_errors = 0;
@@ -1260,7 +1362,7 @@ async fn pull_convert_inner_with_opts<T>(
                                 "skipped conversion using existing webp"
                             );
                             if collect_meta {
-                                record_meta(&mut metas, &new_path, meta_key, width, height);
+                                record_meta(&mut metas, &new_path, meta_key, width, height, content_version);
                                 journal_dirty = true;
                             }
                             for lease in group.leases {
@@ -1729,21 +1831,26 @@ async fn pull_with_retry(
     }
 }
 
+#[cfg(not(test))]
+async fn send_queue_request(request: reqwest::RequestBuilder) -> anyhow::Result<reqwest::Response> {
+    Ok(request.send().await?)
+}
+
+#[cfg(test)]
+use test_http::send_queue_request;
+
 async fn pull_messages(
     http: &reqwest::Client,
     pull_url: &str,
     batch_size: u8,
     visibility_timeout_ms: u64,
 ) -> Result<(Vec<QueueMessage>, usize, Option<u64>), ApiError> {
-    let resp = http
-        .post(pull_url)
-        .json(&PullRequest {
-            batch_size,
-            visibility_timeout_ms,
-        })
-        .send()
-        .await
-        .map_err(|e| ApiError::Transient(e.into(), None))?;
+    let resp = send_queue_request(http.post(pull_url).json(&PullRequest {
+        batch_size,
+        visibility_timeout_ms,
+    }))
+    .await
+    .map_err(|e| ApiError::Transient(e, None))?;
 
     let status = resp.status();
     if !status.is_success() {
@@ -1822,12 +1929,9 @@ async fn ack_once(
     ack_url: &str,
     req: &AckRequest,
 ) -> Result<AckOutcome, ApiError> {
-    let resp = http
-        .post(ack_url)
-        .json(req)
-        .send()
+    let resp = send_queue_request(http.post(ack_url).json(req))
         .await
-        .map_err(|e| ApiError::Transient(e.into(), None))?;
+        .map_err(|e| ApiError::Transient(e, None))?;
 
     let status = resp.status();
     if !status.is_success() {
@@ -1878,34 +1982,18 @@ async fn ack_once(
 #[derive(Clone, Debug)]
 struct SourceIdentity {
     etag: Option<String>,
-    last_modified: Option<opendal::raw::Timestamp>,
     content_length: u64,
 }
 
 impl SourceIdentity {
     fn from_meta(m: &Metadata) -> Self {
         Self {
-            etag: m.etag().map(str::to_owned),
-            last_modified: m.last_modified(),
+            etag: m
+                .etag()
+                .filter(|etag| !matches!(etag.trim(), "" | "*"))
+                .map(str::to_owned),
             content_length: m.content_length(),
         }
-    }
-
-    fn matches(&self, other: &Self) -> bool {
-        if self.content_length != other.content_length {
-            return false;
-        }
-        match (&self.etag, &other.etag) {
-            (Some(a), Some(b)) => a == b,
-            (None, None) => {
-                self.last_modified.is_some() && self.last_modified == other.last_modified
-            }
-            _ => false,
-        }
-    }
-
-    fn has_version_token(&self) -> bool {
-        self.etag.is_some() || self.last_modified.is_some()
     }
 }
 
@@ -1915,11 +2003,13 @@ enum ConvertOutcome {
         new_path: String,
         meta_key: String,
         size: (usize, usize),
+        content_version: Option<String>,
     },
     SkippedWithMeta {
         new_path: String,
         meta_key: String,
         size: (usize, usize),
+        content_version: Option<String>,
         reason: &'static str,
     },
     SkippedNoMeta {
@@ -1927,32 +2017,19 @@ enum ConvertOutcome {
     },
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum DestinationOwnership<'a> {
-    Owned { source_etag: Option<&'a str> },
-    LegacyUnlabeled,
-}
-
-impl<'a> DestinationOwnership<'a> {
-    fn source_etag(self) -> Option<&'a str> {
-        match self {
-            Self::Owned { source_etag } => source_etag,
-            Self::LegacyUnlabeled => None,
-        }
-    }
-}
-
 /// Checks whether a destination WebP belongs to `path` and extracts its recorded source ETag.
 fn inspect_destination_ownership<'a>(
     dst_meta: &'a Metadata,
     path: &str,
     new_path: &str,
-) -> anyhow::Result<DestinationOwnership<'a>> {
-    let Some(um) = dst_meta.user_metadata() else {
-        return Ok(DestinationOwnership::LegacyUnlabeled);
-    };
+) -> anyhow::Result<Option<&'a str>> {
+    let um = dst_meta
+        .user_metadata()
+        .filter(|um| um.get("source-key").is_some())
+        .with_context(|| {
+            format!("destination collision for {new_path}: missing source-key metadata")
+        })?;
     let matches = match (um.get("source-key"), um.get("source-key-encoding")) {
-        (None, None) => return Ok(DestinationOwnership::LegacyUnlabeled),
         (Some(key), None) => key == path,
         (Some(key), Some("base64")) => {
             key == base64::engine::general_purpose::STANDARD.encode(path)
@@ -1962,9 +2039,14 @@ fn inspect_destination_ownership<'a>(
     if !matches {
         bail!("destination collision for {new_path}: source key metadata does not match {path}");
     }
-    Ok(DestinationOwnership::Owned {
-        source_etag: um.get("source-etag"),
-    })
+    Ok(um.get("source-etag"))
+}
+
+fn content_version(meta: &Metadata) -> Option<String> {
+    meta.user_metadata()
+        .and_then(|um| um.get("webp-sha256"))
+        .map(|digest| format!("sha256:{digest}"))
+        .or_else(|| meta.etag().map(|etag| format!("etag:{etag}")))
 }
 
 enum ReadSourceOutcome {
@@ -2043,206 +2125,166 @@ async fn read_source_bytes(
     }
 }
 
-async fn reconcile_delete_precondition(
-    src_op: &Operator,
-    dst_op: &Operator,
-    path: &str,
-    new_path: &str,
-    src_id: &SourceIdentity,
-    original_err: opendal::Error,
-) -> anyhow::Result<()> {
-    match storage::stat(src_op, path).await {
-        Err(se) if se.kind() == ErrorKind::NotFound => {
-            // Source is already gone (e.g., an earlier conditional DELETE committed on R2
-            // before a retry/disconnect, or another converter deleted it). Confirm the
-            // destination still exists and belongs to `path` before accepting completion.
-            let dst_meta = storage::stat(dst_op, new_path).await.with_context(|| {
-                format!("source {path} disappeared during delete, and destination {new_path} could not be verified")
-            })?;
-            inspect_destination_ownership(&dst_meta, path, new_path)?;
-            tracing::info!(
-                %path,
-                %new_path,
-                "source already absent after conditional delete precondition; verified destination intact"
-            );
-            Ok(())
-        }
-        Ok(current_stat) => {
-            let current_id = SourceIdentity::from_meta(&current_stat);
-            if !src_id.matches(&current_id) {
-                bail!(
-                    "source object {path} changed during conversion; refusing to delete newer upload"
-                );
+#[derive(Debug)]
+struct PendingDelete {
+    path: String,
+    etag: String,
+}
+
+impl PendingDelete {
+    fn for_source(path: &str, src_id: &SourceIdentity) -> anyhow::Result<Self> {
+        let etag = src_id
+            .etag
+            .as_ref()
+            .with_context(|| format!("refusing --delete-origin on {path}: missing source ETag"))?;
+        Ok(Self {
+            path: path.to_owned(),
+            etag: etag.clone(),
+        })
+    }
+
+    async fn execute(self, src_op: &Operator, dst_op: &Operator) -> anyhow::Result<()> {
+        let Self { path, etag } = self;
+        match storage::delete(src_op, &path, &etag).await {
+            Ok(()) => Ok(()),
+            Err(e)
+                if e.kind() == ErrorKind::NotFound || e.kind() == ErrorKind::ConditionNotMatch =>
+            {
+                match storage::stat(src_op, &path).await {
+                    Err(se) if se.kind() == ErrorKind::NotFound => {
+                        // A previous conditional DELETE may have committed before its response was lost.
+                        let (destination, _) = target_paths(&path);
+                        let meta = storage::stat(dst_op, &destination).await?;
+                        inspect_destination_ownership(&meta, &path, &destination)?;
+                        Ok(())
+                    }
+                    Ok(meta) if meta.etag() != Some(&etag) => {
+                        bail!(
+                            "source object {path} changed during conversion; refusing to delete newer upload"
+                        )
+                    }
+                    Ok(_) => {
+                        Err(e).with_context(|| format!("conditional delete failed for {path}"))
+                    }
+                    Err(se) => Err(se.into()),
+                }
             }
-            Err(original_err)
-                .with_context(|| format!("conditional delete precondition failed for unchanged source {path}"))
+            Err(e) => Err(e.into()),
         }
-        Err(se) => Err(se.into()),
     }
 }
 
-async fn delete_source_verified(
-    src_op: &Operator,
-    dst_op: &Operator,
-    path: &str,
-    new_path: &str,
-    src_id: &SourceIdentity,
-) -> anyhow::Result<()> {
-    if !src_id.has_version_token() {
+fn require_conditional_delete(src_op: &Operator) -> anyhow::Result<()> {
+    let caps = src_op.info().capability();
+    if !caps.delete_with_if_match || !caps.read_with_if_match {
         bail!(
-            "refusing --delete-origin on {path}: storage backend returned no version token/timestamp"
+            "--delete-origin requires atomic ETag-conditional reads and deletes on the source backend"
         );
     }
-    if src_op.info().capability().delete_with_if_match
-        && let Some(etag) = src_id.etag.as_deref()
-    {
-        match storage::delete(src_op, path, Some(etag)).await {
-            Ok(()) => return Ok(()),
-            Err(e) if e.kind() == ErrorKind::NotFound => return Ok(()),
-            Err(e) if e.kind() == ErrorKind::ConditionNotMatch => {
-                return reconcile_delete_precondition(src_op, dst_op, path, new_path, src_id, e)
-                    .await;
-            }
-            Err(e) if e.kind() == ErrorKind::Unsupported => {}
-            Err(e) => return Err(e.into()),
-        }
-    }
-    match storage::stat(src_op, path).await {
-        Ok(current_stat) => {
-            let current_id = SourceIdentity::from_meta(&current_stat);
-            if !src_id.matches(&current_id) {
-                bail!(
-                    "source object {path} changed during conversion; refusing to delete newer upload"
-                );
-            }
-            storage::delete(src_op, path, None).await?;
-            Ok(())
-        }
-        Err(e) if e.kind() == ErrorKind::NotFound => Ok(()),
-        Err(e) => Err(e.into()),
+    Ok(())
+}
+
+struct EncodedWebp {
+    bytes: Vec<u8>,
+    size: (usize, usize),
+    sha256: String,
+}
+
+impl EncodedWebp {
+    fn from_bytes(bytes: Vec<u8>) -> anyhow::Result<Self> {
+        let imagesize::ImageSize { width, height } = imagesize::blob_size(&bytes)?;
+        let sha256 = format!("{:x}", Sha256::digest(&bytes));
+        Ok(Self {
+            bytes,
+            size: (width, height),
+            sha256,
+        })
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-async fn publish_and_cleanup(
-    src_op: &Operator,
+/// A published locator is write-once, including when a second worker wins the conditional PUT.
+async fn publish_webp(
     dst_op: &Operator,
     path: &str,
     new_path: &str,
     src_id: &SourceIdentity,
-    pre_dst: Option<Metadata>,
-    webp_bytes: Vec<u8>,
-    dimensions: (usize, usize),
-    delete_origin: bool,
-) -> anyhow::Result<()> {
-    let caps = dst_op.info().capability();
-    let dst_path = storage::rooted_path(new_path);
-    let buf_webp = opendal::Buffer::from(webp_bytes);
-    let make_user_meta = || {
-        let mut um = Vec::with_capacity(5);
-        // Keep the legacy header when signing and HTTP whitespace normalization preserve it.
-        let header_safe = path
-            .split(' ')
-            .all(|part| !part.is_empty() && part.bytes().all(|b| b.is_ascii_graphic()));
-        let source_key = if header_safe {
-            path.to_owned()
-        } else {
-            um.push(("source-key-encoding".to_string(), "base64".to_string()));
-            base64::engine::general_purpose::STANDARD.encode(path)
-        };
-        um.push(("source-key".to_string(), source_key));
-        if let Some(etag) = &src_id.etag {
-            um.push(("source-etag".to_string(), etag.clone()));
-        }
-        um.push(("webp-width".to_string(), dimensions.0.to_string()));
-        um.push(("webp-height".to_string(), dimensions.1.to_string()));
-        um
-    };
-
-    let mut existing_dst = match pre_dst {
-        Some(m) => Some(m),
-        None if !caps.write_with_if_not_exists => match storage::stat(dst_op, new_path).await {
-            Ok(m) => Some(m),
-            Err(e) if e.kind() == ErrorKind::NotFound => None,
-            Err(e) => return Err(e.into()),
-        },
-        None => None,
-    };
-
-    let mut published = false;
-    if existing_dst.is_none() {
-        if caps.write_with_if_not_exists {
-            let mut writer = dst_op.write_with(&dst_path, buf_webp.clone());
-            if caps.write_with_user_metadata {
-                writer = writer.user_metadata(make_user_meta());
+    existing_dst: Option<Metadata>,
+    webp: EncodedWebp,
+) -> anyhow::Result<String> {
+    if !is_safe_media_path(new_path) {
+        bail!(
+            "refusing capability-incompatible destination key {new_path:?} for source {path:?}"
+        );
+    }
+    let EncodedWebp {
+        bytes,
+        size: (width, height),
+        sha256: digest,
+    } = webp;
+    let existing = match existing_dst {
+        Some(meta) => meta,
+        None => {
+            let caps = dst_op.info().capability();
+            // Fs can rename a temp file over the target after checking existence.
+            // It also sets the ownership xattrs separately from publishing the bytes.
+            if dst_op.info().scheme() == "fs"
+                || !caps.write_with_if_not_exists
+                || !caps.write_with_user_metadata
+            {
+                bail!(
+                    "publishing {new_path} requires atomic create-if-absent with source metadata"
+                );
             }
-            writer = writer.if_not_exists(true);
-            match writer.await {
-                Ok(_) => published = true,
-                Err(e) if e.kind() == ErrorKind::ConditionNotMatch => {
-                    let m = storage::stat(dst_op, new_path).await?;
-                    existing_dst = Some(m);
+            let mut um = vec![
+                ("webp-width".to_owned(), width.to_string()),
+                ("webp-height".to_owned(), height.to_string()),
+                ("webp-sha256".to_owned(), digest.clone()),
+            ];
+            // Use base64 when HTTP header normalization would change the literal source key.
+            let header_safe = path
+                .split(' ')
+                .all(|part| !part.is_empty() && part.bytes().all(|b| b.is_ascii_graphic()));
+            if header_safe {
+                um.push(("source-key".to_owned(), path.to_owned()));
+            } else {
+                um.push(("source-key-encoding".to_owned(), "base64".to_owned()));
+                um.push((
+                    "source-key".to_owned(),
+                    base64::engine::general_purpose::STANDARD.encode(path),
+                ));
+            }
+            if let Some(etag) = &src_id.etag {
+                um.push(("source-etag".to_owned(), etag.clone()));
+            }
+            match dst_op
+                .write_with(&storage::rooted_path(new_path), bytes)
+                .user_metadata(um)
+                .if_not_exists(true)
+                .await
+            {
+                Ok(_) => return Ok(format!("sha256:{digest}")),
+                Err(e)
+                    if e.kind() == ErrorKind::ConditionNotMatch
+                        || e.kind() == ErrorKind::AlreadyExists =>
+                {
+                    storage::stat(dst_op, new_path).await?
                 }
                 Err(e) => return Err(e.into()),
             }
-        } else {
-            let current_src = storage::stat(src_op, path).await.with_context(|| {
-                format!("source object {path} disappeared before publishing {new_path}")
-            })?;
-            let current_id = SourceIdentity::from_meta(&current_src);
-            if !src_id.matches(&current_id) {
-                bail!(
-                    "source object {path} changed during conversion; refusing to publish stale version"
-                );
-            }
-            let mut writer = dst_op.write_with(&dst_path, buf_webp.clone());
-            if caps.write_with_user_metadata {
-                writer = writer.user_metadata(make_user_meta());
-            }
-            writer.await?;
-            published = true;
         }
-    }
+    };
 
-    if !published
-        && let Some(ref dst_meta) = existing_dst
+    inspect_destination_ownership(&existing, path, new_path)?;
+    if existing
+        .user_metadata()
+        .and_then(|um| um.get("webp-sha256"))
+        != Some(digest.as_str())
     {
-        let ownership = inspect_destination_ownership(dst_meta, path, new_path)?;
-        if ownership == DestinationOwnership::LegacyUnlabeled {
-            tracing::warn!(
-                %path,
-                %new_path,
-                "overwriting legacy destination lacking source-key metadata"
-            );
-        }
-        let stored_etag = ownership.source_etag();
-        if stored_etag.is_none() || stored_etag != src_id.etag.as_deref() {
-            let current_src = storage::stat(src_op, path).await.with_context(|| {
-                format!("source object {path} disappeared before overwriting {new_path}")
-            })?;
-            let current_id = SourceIdentity::from_meta(&current_src);
-            if !src_id.matches(&current_id) {
-                bail!(
-                    "source object {path} changed during conversion; refusing to overwrite {new_path} with stale version"
-                );
-            }
-            let mut writer = dst_op.write_with(&dst_path, buf_webp);
-            if caps.write_with_user_metadata {
-                writer = writer.user_metadata(make_user_meta());
-            }
-            if caps.write_with_if_match
-                && let Some(etag) = dst_meta.etag()
-            {
-                writer = writer.if_match(etag);
-            }
-            writer.await?;
-        }
+        bail!(
+            "immutable destination {new_path} already exists with different or unverified content (use a versioned source filename)"
+        );
     }
-
-    if delete_origin && path != new_path {
-        delete_source_verified(src_op, dst_op, path, new_path, src_id).await?;
-    }
-    Ok(())
+    Ok(format!("sha256:{digest}"))
 }
 
 fn convert_checked(raw: &[u8]) -> anyhow::Result<Vec<u8>> {
@@ -2368,36 +2410,14 @@ async fn recover_missing_source(
         }
         Err(e) => return Err(e.into()),
     };
-    let ownership = inspect_destination_ownership(&dst_meta, path, &new_path)?;
-    if ownership == DestinationOwnership::LegacyUnlabeled {
-        tracing::warn!(
-            %path,
-            %new_path,
-            attempts,
-            "recovering missing source from legacy destination lacking source-key metadata"
-        );
-        // Even when not collecting metadata (daemon mode), verify an unlabeled destination
-        // is actually a valid image before ACKing a missing source.
-        let size = recover_webp_dimensions(dst_op, &new_path, &dst_meta).await?;
-        return Ok(if collect_meta {
-            ConvertOutcome::SkippedWithMeta {
-                new_path,
-                meta_key,
-                size,
-                reason: "recovered_legacy_missing_source",
-            }
-        } else {
-            ConvertOutcome::SkippedNoMeta {
-                reason: "recovered_legacy_missing_source",
-            }
-        });
-    }
+    inspect_destination_ownership(&dst_meta, path, &new_path)?;
     if collect_meta {
         let size = recover_webp_dimensions(dst_op, &new_path, &dst_meta).await?;
         Ok(ConvertOutcome::SkippedWithMeta {
             new_path,
             meta_key,
             size,
+            content_version: content_version(&dst_meta),
             reason: "recovered_missing_source",
         })
     } else {
@@ -2419,34 +2439,49 @@ async fn convert_object(
     byte_sem: &Arc<Semaphore>,
     cpu_sem: &Arc<Semaphore>,
 ) -> anyhow::Result<ConvertOutcome> {
-    if !is_valid_object_key(path) {
-        bail!("refusing non-canonical object key: {path:?}");
+    let (outcome, cleanup) = prepare_object(
+        src_op,
+        dst_op,
+        path,
+        list_meta,
+        delete_origin,
+        collect_meta,
+        attempts,
+        byte_sem,
+        cpu_sem,
+    )
+    .await?;
+    if let Some(cleanup) = cleanup {
+        cleanup.execute(src_op, dst_op).await?;
     }
-    let (new_path, meta_key) = target_paths(path);
+    Ok(outcome)
+}
 
-    // In scan mode (`list_meta` present with ETag), avoid extra source HEAD RPCs.
-    // In queue mode (`list_meta` absent), check source FIRST so already-deleted replays
-    // only need 2 HEADs (source 404 + one fresh destination HEAD) instead of 3.
-    let (existing_dst, stored_etag, mut src_id) = if let Some(m) =
-        list_meta.filter(|m| m.etag().is_some())
-    {
-        let existing_dst = match storage::stat(dst_op, &new_path).await {
-            Ok(m) => Some(m),
-            Err(e) if e.kind() == ErrorKind::NotFound => None,
-            Err(e) => return Err(e.into()),
-        };
-        let stored_etag = match &existing_dst {
-            Some(m) => inspect_destination_ownership(m, path, &new_path)?
-                .source_etag()
-                .map(str::to_owned),
-            None => None,
-        };
-        (existing_dst, stored_etag, SourceIdentity::from_meta(m))
+#[allow(clippy::too_many_arguments)]
+async fn prepare_object(
+    src_op: &Operator,
+    dst_op: &Operator,
+    path: &str,
+    list_meta: Option<&Metadata>,
+    delete_origin: bool,
+    collect_meta: bool,
+    attempts: u32,
+    byte_sem: &Arc<Semaphore>,
+    cpu_sem: &Arc<Semaphore>,
+) -> anyhow::Result<(ConvertOutcome, Option<PendingDelete>)> {
+    let (new_path, meta_key) = validate_conversion_targets(path)?;
+    if delete_origin {
+        require_conditional_delete(src_op)?;
+    }
+
+    // Listing supplies the source ETag on S3. On queue replay the source may already be gone.
+    let mut src_id = if let Some(m) = list_meta.filter(|m| m.etag().is_some()) {
+        SourceIdentity::from_meta(m)
     } else {
-        let src_id = match storage::stat(src_op, path).await {
-            Ok(stat) => SourceIdentity::from_meta(&stat),
+        match storage::stat(src_op, path).await {
+            Ok(m) => SourceIdentity::from_meta(&m),
             Err(e) if e.kind() == ErrorKind::NotFound => {
-                return recover_missing_source(
+                let outcome = recover_missing_source(
                     dst_op,
                     path,
                     new_path,
@@ -2454,53 +2489,57 @@ async fn convert_object(
                     collect_meta,
                     attempts,
                 )
-                .await;
+                .await?;
+                return Ok((outcome, None));
             }
             Err(e) => return Err(e.into()),
-        };
-        let existing_dst = match storage::stat(dst_op, &new_path).await {
-            Ok(m) => Some(m),
-            Err(e) if e.kind() == ErrorKind::NotFound => None,
-            Err(e) => return Err(e.into()),
-        };
-        let stored_etag = match &existing_dst {
-            Some(m) => inspect_destination_ownership(m, path, &new_path)?
-                .source_etag()
-                .map(str::to_owned),
-            None => None,
-        };
-        (existing_dst, stored_etag, src_id)
+        }
+    };
+    if !src_op.info().capability().read_with_if_match {
+        src_id.etag = None;
+    }
+    let existing_dst = match storage::stat(dst_op, &new_path).await {
+        Ok(meta) => Some(meta),
+        Err(e) if e.kind() == ErrorKind::NotFound => None,
+        Err(e) => return Err(e.into()),
     };
 
-    if let (Some(dst_meta), Some(etag)) = (&existing_dst, stored_etag.as_deref())
-        && Some(etag) == src_id.etag.as_deref()
+    if let Some(dst_meta) = &existing_dst
+        && let Some(stored_etag) = inspect_destination_ownership(dst_meta, path, &new_path)?
+        && let Some(etag) = &src_id.etag
     {
-        let size = if collect_meta {
-            Some(recover_webp_dimensions(dst_op, &new_path, dst_meta).await?)
-        } else {
-            None
-        };
-        if delete_origin && path != new_path {
-            delete_source_verified(src_op, dst_op, path, &new_path, &src_id).await?;
+        if stored_etag != etag {
+            bail!(
+                "immutable destination {new_path} already exists for a different source version (use a versioned source filename)"
+            );
         }
-        return Ok(match size {
-            Some(size) => ConvertOutcome::SkippedWithMeta {
+        let cleanup = delete_origin
+            .then(|| PendingDelete::for_source(path, &src_id))
+            .transpose()?;
+        let outcome = if collect_meta {
+            let size = recover_webp_dimensions(dst_op, &new_path, dst_meta).await?;
+            ConvertOutcome::SkippedWithMeta {
                 new_path,
                 meta_key,
                 size,
+                content_version: content_version(dst_meta),
                 reason: "unchanged",
-            },
-            None => ConvertOutcome::SkippedNoMeta {
+            }
+        } else {
+            ConvertOutcome::SkippedNoMeta {
                 reason: "unchanged",
-            },
-        });
+            }
+        };
+        return Ok((outcome, cleanup));
     }
 
     let (buf, byte_permit) = match read_source_bytes(src_op, path, &mut src_id, byte_sem).await? {
         ReadSourceOutcome::Loaded(buf, permit) => (buf, permit),
         ReadSourceOutcome::NotFound => {
-            return recover_missing_source(dst_op, path, new_path, meta_key, collect_meta, attempts)
-                .await;
+            let outcome =
+                recover_missing_source(dst_op, path, new_path, meta_key, collect_meta, attempts)
+                    .await?;
+            return Ok((outcome, None));
         }
     };
 
@@ -2509,36 +2548,76 @@ async fn convert_object(
         .await
         .context("cpu semaphore closed")?;
 
-    let webp_bytes = tokio::task::spawn_blocking(move || {
+    let webp = tokio::task::spawn_blocking(move || {
         let _cpu_permit = cpu_permit;
         let _byte_permit = byte_permit;
         let raw = buf.to_bytes();
         let out = convert_checked(&raw);
         drop(raw);
         drop(buf);
-        out
+        EncodedWebp::from_bytes(out?)
     })
     .await?
     .with_context(|| format!("libvips convert failed for {path}"))?;
 
-    let imagesize::ImageSize { width, height } = imagesize::blob_size(&webp_bytes)?;
-    publish_and_cleanup(
-        src_op,
-        dst_op,
-        path,
-        &new_path,
-        &src_id,
-        existing_dst,
-        webp_bytes,
-        (width, height),
-        delete_origin,
-    )
-    .await?;
-    Ok(ConvertOutcome::Converted {
-        new_path,
-        meta_key,
-        size: (width, height),
-    })
+    let size = webp.size;
+    let cleanup = delete_origin
+        .then(|| PendingDelete::for_source(path, &src_id))
+        .transpose()?;
+    let version = publish_webp(dst_op, path, &new_path, &src_id, existing_dst, webp).await?;
+    Ok((
+        ConvertOutcome::Converted {
+            new_path,
+            meta_key,
+            size,
+            content_version: Some(version),
+        },
+        cleanup,
+    ))
+}
+
+const MAX_MEDIA_PATH_LEN: usize = 1024;
+
+/// Must stay aligned with `site_access::tokens::is_safe_media_path` and
+/// `gateway_worker::media::encode_canonical_cap_path` so every published `.webp`
+/// destination key can be minted into a Managed Mode media capability URL.
+fn is_safe_media_path(path: &str) -> bool {
+    if path.is_empty()
+        || path.len() > MAX_MEDIA_PATH_LEN
+        || path != path.trim()
+        || path.starts_with('/')
+        || path.ends_with('/')
+    {
+        return false;
+    }
+    if path
+        .chars()
+        .any(|c| c.is_control() || matches!(c, '%' | ':' | '\\' | '?' | '#'))
+    {
+        return false;
+    }
+    !path
+        .split('/')
+        .any(|seg| seg.is_empty() || seg == "." || seg == "..")
+}
+
+fn validate_conversion_targets(path: &str) -> anyhow::Result<(String, String)> {
+    if !is_valid_object_key(path) {
+        bail!("refusing non-canonical object key: {path:?}");
+    }
+    let (new_path, meta_key) = target_paths(path);
+    if path == new_path {
+        bail!("source {path} is already a WebP destination");
+    }
+    if !is_valid_object_key(&meta_key) {
+        bail!("refusing degenerate destination metadata key {meta_key:?} for source {path:?}");
+    }
+    if !is_safe_media_path(&new_path) {
+        bail!(
+            "refusing capability-incompatible destination key {new_path:?} for source {path:?}"
+        );
+    }
+    Ok((new_path, meta_key))
 }
 
 fn is_valid_object_key(key: &str) -> bool {
@@ -2981,6 +3060,7 @@ fn record_meta(
     key: String,
     width: usize,
     height: usize,
+    content_version: Option<String>,
 ) {
     let (title, author) = {
         let p = Path::new(new_path);
@@ -3012,10 +3092,10 @@ fn record_meta(
         name: key,
         width: width as i32,
         height: height as i32,
+        content_version,
     };
     if let Some(existing) = meta.images.iter_mut().find(|i| i.name == new_image.name) {
-        existing.width = new_image.width;
-        existing.height = new_image.height;
+        *existing = new_image;
     } else {
         meta.images.push(new_image);
     }
@@ -3510,7 +3590,7 @@ mod tests {
     #[test]
     fn record_meta_updates_replaced_image_dimensions() {
         let mut metas = HashMap::new();
-        record_meta(&mut metas, "root.webp", "root".to_string(), 100, 200);
+        record_meta(&mut metas, "root.webp", "root".to_string(), 100, 200, None);
         assert!(metas.contains_key("/"));
         assert_eq!(metas["/"].authors, vec!["Unknown".to_string()]);
         record_meta(
@@ -3519,6 +3599,7 @@ mod tests {
             "Unknown/photo".to_string(),
             300,
             400,
+            None,
         );
         assert!(metas.contains_key("Unknown"));
         assert_eq!(metas["/"].images.len(), 1);
@@ -3530,6 +3611,7 @@ mod tests {
             "Title A/by Author - Title A - photo 1".to_string(),
             800,
             600,
+            Some("first".into()),
         );
         record_meta(
             &mut metas,
@@ -3537,11 +3619,13 @@ mod tests {
             "Title A/by Author - Title A - photo 1".to_string(),
             1200,
             900,
+            Some("second".into()),
         );
         let m = &metas["Title A"];
         assert_eq!(m.images.len(), 1);
         assert_eq!(m.images[0].width, 1200);
         assert_eq!(m.images[0].height, 900);
+        assert_eq!(m.images[0].content_version.as_deref(), Some("second"));
     }
 
     #[test]
@@ -3660,6 +3744,11 @@ mod tests {
 
     struct TestDir(PathBuf);
 
+    pub(super) fn scan_journal_directory() -> PathBuf {
+        thread_local! { static DIR: TestDir = TestDir::new("scan-journals"); }
+        DIR.with(|dir| dir.path().to_owned())
+    }
+
     impl TestDir {
         fn new(label: &str) -> Self {
             let seq = TEST_DIR_SEQ.fetch_add(1, Ordering::Relaxed);
@@ -3762,7 +3851,7 @@ mod tests {
     }
 
     async fn read_http_req(
-        reader: &mut tokio::io::BufReader<tokio::net::tcp::OwnedReadHalf>,
+        reader: &mut tokio::io::BufReader<impl tokio::io::AsyncRead + Unpin>,
     ) -> std::io::Result<Option<RawHttpReq>> {
         use tokio::io::{AsyncBufReadExt as _, AsyncReadExt as _};
         let mut req_line = String::new();
@@ -3834,7 +3923,7 @@ mod tests {
     }
 
     async fn write_http_resp(
-        writer: &mut tokio::net::tcp::OwnedWriteHalf,
+        writer: &mut (impl tokio::io::AsyncWrite + Unpin),
         status: u16,
         reason: &str,
         extra_headers: &[(String, String)],
@@ -3903,6 +3992,23 @@ mod tests {
         delete_count: usize,
     }
 
+    fn mock_s3_operator(endpoint: &str, bucket: &str) -> Operator {
+        let op = Operator::new(
+            S3::default()
+                .endpoint(endpoint)
+                .bucket(bucket)
+                .region("us-east-1")
+                .access_key_id("test-key")
+                .secret_access_key("test-secret")
+                .disable_config_load()
+                .disable_ec2_metadata(),
+        )
+        .unwrap();
+        let transport = HttpTransporter::new(test_http::Transport);
+        let ctx = op.base_context().with_http_transport(transport);
+        op.with_context(ctx)
+    }
+
     struct MockS3Server {
         endpoint: String,
         bucket: String,
@@ -3923,16 +4029,14 @@ mod tests {
                 delete_count: 0,
             }));
 
-            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-            let addr = listener.local_addr().unwrap();
-            let endpoint = format!("http://{addr}");
+            let (mut listener, endpoint) = test_http::listener();
 
             let state_loop = Arc::clone(&state);
             let handle = tokio::spawn(async move {
-                while let Ok((stream, _)) = listener.accept().await {
+                while let Some(stream) = listener.recv().await {
                     let st = Arc::clone(&state_loop);
                     tokio::spawn(async move {
-                        let (r, mut w) = stream.into_split();
+                        let (r, mut w) = tokio::io::split(stream);
                         let mut reader = tokio::io::BufReader::new(r);
                         while let Ok(Some(req)) = read_http_req(&mut reader).await {
                             if handle_s3_req(&st, &req, &mut w).await.is_err() {
@@ -3952,17 +4056,7 @@ mod tests {
         }
 
         fn operator(&self) -> Operator {
-            Operator::new(
-                S3::default()
-                    .endpoint(&self.endpoint)
-                    .bucket(&self.bucket)
-                    .region("us-east-1")
-                    .access_key_id("test-key")
-                    .secret_access_key("test-secret")
-                    .disable_config_load()
-                    .disable_ec2_metadata(),
-            )
-            .unwrap()
+            mock_s3_operator(&self.endpoint, &self.bucket)
         }
 
         async fn put_raw(&self, key: &str, bytes: Vec<u8>) -> String {
@@ -3993,7 +4087,7 @@ mod tests {
     async fn handle_s3_req(
         state: &Arc<tokio::sync::Mutex<MockS3State>>,
         req: &RawHttpReq,
-        writer: &mut tokio::net::tcp::OwnedWriteHalf,
+        writer: &mut (impl tokio::io::AsyncWrite + Unpin),
     ) -> std::io::Result<()> {
         let (raw_path, query) = req.target.split_once('?').unwrap_or((&req.target, ""));
         let mut st = state.lock().await;
@@ -4285,16 +4379,14 @@ mod tests {
                 cancel_on_first_pull,
                 received_acks: Vec::new(),
             }));
-            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-            let addr = listener.local_addr().unwrap();
-            let base_url = format!("http://{addr}");
+            let (mut listener, base_url) = test_http::listener();
 
             let st_loop = Arc::clone(&state);
             let handle = tokio::spawn(async move {
-                while let Ok((stream, _)) = listener.accept().await {
+                while let Some(stream) = listener.recv().await {
                     let st = Arc::clone(&st_loop);
                     tokio::spawn(async move {
-                        let (r, mut w) = stream.into_split();
+                        let (r, mut w) = tokio::io::split(stream);
                         let mut reader = tokio::io::BufReader::new(r);
                         while let Ok(Some(req)) = read_http_req(&mut reader).await {
                             let mut guard = st.lock().await;
@@ -4390,7 +4482,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn walk_convert_fs_bin_prefix_boundary_and_delete_origin() {
+    async fn walk_convert_fs_scopes_prefix_and_refuses_unsafe_storage_operations() {
         let dir = TestDir::new("walk-fs");
         let fs_op =
             Operator::new(opendal::services::Fs::default().root(&dir.path().to_string_lossy()))
@@ -4413,18 +4505,40 @@ mod tests {
             .await
             .unwrap();
 
-        let metas = walk_convert_prefix(fs_op.clone(), fs_op.clone(), "album", true)
+        let s3 = MockS3Server::start("fs-scan").await;
+        let dst = s3.operator();
+        let err = walk_convert_prefix(fs_op.clone(), dst.clone(), "album", true)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("atomic ETag-conditional"));
+        assert_eq!(s3.state.lock().await.put_count, 0);
+
+        let err = walk_convert_prefix(fs_op.clone(), fs_op.clone(), "album", false)
+            .await
+            .unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("atomic create-if-absent with source metadata")
+        );
+        assert!(!fs_op.exists("album/legacy.webp").await.unwrap());
+
+        let metas = walk_convert_prefix(fs_op.clone(), dst.clone(), "album", false)
             .await
             .unwrap();
-
-        assert!(!fs_op.exists("album/by Alice - photo 1.png").await.unwrap());
-        assert!(!fs_op.exists("album/legacy.bin").await.unwrap());
-        assert!(fs_op.exists("album/by Alice - photo 1.webp").await.unwrap());
-        assert!(fs_op.exists("album/legacy.webp").await.unwrap());
+        assert!(fs_op.exists("album/by Alice - photo 1.png").await.unwrap());
+        assert!(fs_op.exists("album/legacy.bin").await.unwrap());
+        assert!(dst.exists("album/by Alice - photo 1.webp").await.unwrap());
+        assert!(dst.exists("album/legacy.webp").await.unwrap());
         assert!(fs_op.exists("album/video.mp4").await.unwrap());
-        // Prefix boundary: `album` must NOT touch `album-other/`!
         assert!(fs_op.exists("album-other/outside.png").await.unwrap());
-        assert!(!fs_op.exists("album-other/outside.webp").await.unwrap());
+        assert!(!dst.exists("album-other/outside.webp").await.unwrap());
+
+        // With no source ETag, retry by comparing the encoded bytes to the published digest.
+        s3.reset_counts().await;
+        walk_convert_prefix(fs_op.clone(), dst, "album", false)
+            .await
+            .unwrap();
+        assert_eq!(s3.state.lock().await.put_count, 0);
 
         assert_eq!(metas.len(), 1);
         let meta = metas.iter().next().unwrap();
@@ -4487,15 +4601,17 @@ mod tests {
     async fn scan_preserves_whitespace_in_r2_keys() {
         let s3 = MockS3Server::start("test-bucket").await;
         let op = s3.operator();
-        let src = "\u{a0}Album/by \u{a0}Artist - photo 9.bin";
-        let dst = "\u{a0}Album/by \u{a0}Artist - photo 9.webp";
-        let sibling = src.trim_start();
+        let src = "Album/by \u{a0}Artist - photo 9.bin";
+        let dst = "Album/by \u{a0}Artist - photo 9.webp";
+        let sibling = "Album/by Artist - photo 9.bin";
+        let sibling_dst = "Album/by Artist - photo 9.webp";
         let sibling_png = make_png(4, 5, [50, 100, 150]);
         let etag = s3.put_raw(src, make_png(12, 9, [100, 50, 120])).await;
         s3.put_raw(sibling, sibling_png.clone()).await;
 
         let metas = walk_convert(op.clone(), op.clone(), false).await.unwrap();
-        assert_eq!(metas.len(), 2);
+        assert_eq!(metas.len(), 1);
+        assert_eq!(metas.iter().next().unwrap().images.len(), 2);
         {
             let st = s3.state.lock().await;
             let webp = &st.objects[dst];
@@ -4509,19 +4625,21 @@ mod tests {
                     .unwrap(),
                 src.as_bytes()
             );
-            let other_size = imagesize::blob_size(&st.objects[dst.trim_start()].data).unwrap();
+            let other_size = imagesize::blob_size(&st.objects[sibling_dst].data).unwrap();
             assert_eq!((other_size.width, other_size.height), (4, 5));
         }
 
         s3.reset_counts().await;
-        let metas = walk_convert_prefix(op.clone(), op, "\u{a0}Album", true)
+        let metas = walk_convert_prefix(op.clone(), op, "Album", true)
             .await
             .unwrap();
         assert_eq!(metas.len(), 1);
-        assert_eq!(metas.iter().next().unwrap().title, "\u{a0}Album");
+        assert_eq!(metas.iter().next().unwrap().title, "Album");
         let st = s3.state.lock().await;
         assert!(!st.objects.contains_key(src));
-        assert_eq!(st.objects[sibling].data.as_ref(), sibling_png.as_slice());
+        assert!(!st.objects.contains_key(sibling));
+        assert!(st.objects.contains_key(dst));
+        assert!(st.objects.contains_key(sibling_dst));
         assert_eq!(st.put_count, 0);
         assert_eq!(st.get_count, 0);
     }
@@ -4631,8 +4749,139 @@ mod tests {
         );
         let st = s3.state.lock().await;
         assert!(st.objects.contains_key("Album/good.webp"));
-        assert!(!st.objects.contains_key("Album/good.png"));
+        assert!(st.objects.contains_key("Album/good.png"));
+        assert_eq!(st.delete_count, 0);
         assert!((0..5).all(|i| st.objects.contains_key(&format!("Album/bad-{i}.jpg"))));
+    }
+
+    #[tokio::test]
+    async fn deleting_scan_checkpoints_before_delivery_and_replays_after_partial_cleanup() {
+        let s3 = MockS3Server::start("scan-checkpoint").await;
+        let op = s3.operator();
+        for key in ["Album/a.png", "Album/b.png"] {
+            s3.put_raw(key, make_png(8, 6, [100, 50, 10])).await;
+        }
+        let journal = scan_journal_path(&op, &op, "Album/");
+        let err = walk_convert_prefix_and_then(op.clone(), op.clone(), "Album", true, 1, |_| {
+            assert_eq!(load_journal(&journal)?["Album"].images.len(), 2);
+            Err::<(), _>(std::io::Error::from(std::io::ErrorKind::BrokenPipe).into())
+        })
+        .await
+        .unwrap_err();
+        assert!(err.downcast_ref::<std::io::Error>().is_some());
+        assert_eq!(s3.state.lock().await.delete_count, 0);
+
+        let err = walk_convert_prefix_and_then(op.clone(), op.clone(), "Album", true, 1, |metas| {
+            assert_eq!(metas.get("Album").unwrap().images.len(), 2);
+            let mut state = s3.state.try_lock().unwrap();
+            assert_eq!(state.delete_count, 0);
+            let newer = state.objects.get_mut("Album/b.png").unwrap();
+            newer.etag = "\"newer\"".into();
+            newer.data = make_png(8, 6, [1, 2, 3]).into();
+            Ok(())
+        })
+        .await
+        .unwrap_err();
+        assert!(err.to_string().contains("changed during conversion"));
+        assert!(!op.exists("Album/a.png").await.unwrap());
+        assert!(op.exists("Album/b.png").await.unwrap());
+        let saved = load_journal(&journal).unwrap();
+        assert!(
+            saved["Album"]
+                .images
+                .iter()
+                .all(|image| image.content_version.is_some())
+        );
+
+        // Move the conflicting upload to its own versioned stem. The next scan also emits a.png.
+        let newer = s3.state.lock().await.objects.remove("Album/b.png").unwrap();
+        s3.put_raw("Album/b-v2.png", newer.data.to_vec()).await;
+        let metas = walk_convert_prefix(op.clone(), op, "Album", false)
+            .await
+            .unwrap();
+        let names: HashSet<_> = metas
+            .get("Album")
+            .unwrap()
+            .images
+            .iter()
+            .map(|i| i.name.as_str())
+            .collect();
+        assert_eq!(names, HashSet::from(["Album/a", "Album/b", "Album/b-v2"]));
+        assert!(!journal.exists());
+    }
+
+    #[tokio::test]
+    async fn same_size_replacement_requires_a_new_locator() {
+        let s3 = MockS3Server::start("immutable").await;
+        let op = s3.operator();
+        let src = "album/photo.png";
+        let dst = "album/photo.webp";
+        s3.put_raw(src, make_png(8, 6, [255, 0, 0])).await;
+        let metas = walk_convert(op.clone(), op.clone(), false).await.unwrap();
+        let original = op.read(dst).await.unwrap().to_bytes();
+        let version = format!("sha256:{:x}", Sha256::digest(&original));
+        assert_eq!(
+            metas.get("album").unwrap().images[0]
+                .content_version
+                .as_ref(),
+            Some(&version)
+        );
+
+        let replacement = make_png(8, 6, [0, 0, 255]);
+        s3.put_raw(src, replacement.clone()).await;
+        s3.reset_counts().await;
+        let err = walk_convert(op.clone(), op.clone(), true)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("use a versioned source filename"));
+        assert_eq!(s3.state.lock().await.put_count, 0);
+        assert_eq!(op.read(dst).await.unwrap().to_bytes(), original);
+        assert_eq!(op.read(src).await.unwrap().to_bytes().as_ref(), replacement);
+
+        s3.state.lock().await.objects.remove(src);
+        s3.put_raw("album/photo-v2.png", replacement).await;
+        let metas = walk_convert(op.clone(), op.clone(), false).await.unwrap();
+        let image = &metas.get("album").unwrap().images[0];
+        assert_eq!(image.name, "album/photo-v2");
+        assert_ne!(image.content_version.as_ref(), Some(&version));
+        assert_ne!(
+            op.read("album/photo-v2.webp").await.unwrap().to_bytes(),
+            original
+        );
+        assert_eq!(op.read(dst).await.unwrap().to_bytes(), original);
+    }
+
+    #[tokio::test]
+    async fn independent_webp_survives_scan_and_a_racing_conditional_create() {
+        let s3 = MockS3Server::start("independent-webp").await;
+        let op = s3.operator();
+        let png = make_png(8, 6, [1, 2, 3]);
+        let webp = convert_checked(&png).unwrap();
+        s3.put_raw("photo.png", png).await;
+        // Even identical bytes do not prove that the converter owns an independent upload.
+        s3.put_raw("photo.webp", webp.clone()).await;
+        let err = walk_convert(op.clone(), op.clone(), false)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("missing source-key"));
+        assert_eq!(s3.state.lock().await.put_count, 0);
+        let src_id = SourceIdentity::from_meta(&op.stat("photo.png").await.unwrap());
+        let err = publish_webp(
+            &op,
+            "photo.png",
+            "photo.webp",
+            &src_id,
+            None,
+            EncodedWebp::from_bytes(webp.clone()).unwrap(),
+        )
+        .await
+        .unwrap_err();
+        assert!(err.to_string().contains("missing source-key"));
+        let st = s3.state.lock().await;
+        assert_eq!(st.put_count, 1);
+        assert!(st.objects.contains_key("photo.png"));
+        assert_eq!(st.objects["photo.webp"].data.as_ref(), webp);
+        assert!(st.objects["photo.webp"].user_meta.is_empty());
     }
 
     #[tokio::test]
@@ -4720,6 +4969,7 @@ mod tests {
             "PostCrashed/saved".to_string(),
             20,
             30,
+            None,
         );
         persist_journal(&journal_file, &crashed_metas).unwrap();
 
@@ -5021,8 +5271,8 @@ mod tests {
     #[tokio::test]
     async fn collision_and_stale_version_overwrite_protection() {
         let s3 = MockS3Server::start("my-bucket").await;
-        let jpg = "相册 100%/照片.jpg";
-        let png = "相册 100%/照片.png";
+        let jpg = "相册 100分/照片.jpg";
+        let png = "相册 100分/照片.png";
         s3.put_raw(jpg, make_png(8, 6, [10, 20, 30]))
             .await;
         s3.put_raw(png, make_png(12, 9, [40, 50, 60]))
@@ -5097,21 +5347,18 @@ mod tests {
         .await
         .unwrap();
 
-        // Now slow Worker 1 attempts to publish stale v1 (with pre_dst = None AND with existing dst)
-        let stale_err = publish_and_cleanup(
-            &op,
+        // Worker 1 observed an absent destination before worker 2 published v2.
+        let stale_err = publish_webp(
             &op,
             "Album/mutable.jpg",
             "Album/mutable.webp",
             &v1_id,
             None,
-            v1_webp,
-            (8, 6),
-            true,
+            EncodedWebp::from_bytes(v1_webp).unwrap(),
         )
         .await
         .unwrap_err();
-        assert!(stale_err.to_string().contains("changed during conversion"));
+        assert!(stale_err.to_string().contains("immutable destination"));
         assert!(
             op.exists("Album/mutable.jpg").await.unwrap(),
             "newer source v2 must not be deleted by stale worker"
@@ -5272,7 +5519,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn delete_source_verified_reconciles_condition_not_match_when_absent_and_protects_newer() {
+    async fn delete_source_verified_reconciles_condition_not_match_when_absent_and_protects_newer()
+    {
         let s3 = MockS3Server::start("my-bucket").await;
         let op = s3.operator();
         let src = "Album/by Coser - photo 1";
@@ -5297,7 +5545,9 @@ mod tests {
         // Conditional DELETE with If-Match gets 404 -> OpenDAL maps to ConditionNotMatch ->
         // delete_source_verified must reconcile via stat(src)=404 + stat(dst) owned and return Ok!
         s3.state.lock().await.objects.remove(src);
-        delete_source_verified(&op, &op, src, dst, &src_id)
+        PendingDelete::for_source(src, &src_id)
+            .unwrap()
+            .execute(&op, &op)
             .await
             .expect("already-absent source with intact destination must reconcile cleanly");
 
@@ -5305,7 +5555,9 @@ mod tests {
         // Conditional DELETE gets 412 -> ConditionNotMatch -> stat(src) sees new ETag -> must refuse!
         let newer_png = make_png(16, 12, [90, 60, 30]);
         s3.put_raw(src, newer_png.clone()).await;
-        let err = delete_source_verified(&op, &op, src, dst, &src_id)
+        let err = PendingDelete::for_source(src, &src_id)
+            .unwrap()
+            .execute(&op, &op)
             .await
             .unwrap_err();
         assert!(
@@ -5319,7 +5571,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn deleted_source_recovery_uses_two_heads_coalesces_duplicates_and_rejects_corrupt_legacy() {
+    async fn deleted_source_recovery_coalesces_duplicates_and_requires_proven_ownership() {
         let s3 = MockS3Server::start("my-bucket").await;
         let op = s3.operator();
         let key = "Album/by Coser - photo 42";
@@ -5405,10 +5657,14 @@ mod tests {
             .collect();
         assert_eq!(acked.len(), 2, "both coalesced leases must be acked");
 
-        // Legacy unlabeled corrupt destination must NOT allow silent recovery even in daemon mode
+        // A valid, independently uploaded WebP cannot establish ownership, even in daemon mode.
         let corrupt_key = "Album/corrupt-legacy";
         let corrupt_dst = "Album/corrupt-legacy.webp";
-        s3.put_raw(corrupt_dst, b"not-a-webp".to_vec()).await;
+        s3.put_raw(
+            corrupt_dst,
+            convert_checked(&make_png(2, 2, [1, 2, 3])).unwrap(),
+        )
+        .await;
         let err = convert_object(
             &op,
             &op,
@@ -5423,7 +5679,7 @@ mod tests {
         .await
         .unwrap_err();
         assert!(
-            err.to_string().contains("valid webp dimensions"),
+            err.to_string().contains("destination collision"),
             "unexpected error: {err}"
         );
     }
@@ -5450,20 +5706,18 @@ mod tests {
             ));
             let received_acks = Arc::new(tokio::sync::Mutex::new(Vec::new()));
             let pull_count = Arc::new(AtomicUsize::new(0));
-            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-            let addr = listener.local_addr().unwrap();
-            let base_url = format!("http://{addr}");
+            let (mut listener, base_url) = test_http::listener();
 
             let q_loop = Arc::clone(&queue);
             let a_loop = Arc::clone(&received_acks);
             let p_loop = Arc::clone(&pull_count);
             let handle = tokio::spawn(async move {
-                while let Ok((stream, _)) = listener.accept().await {
+                while let Some(stream) = listener.recv().await {
                     let q = Arc::clone(&q_loop);
                     let a = Arc::clone(&a_loop);
                     let p = Arc::clone(&p_loop);
                     tokio::spawn(async move {
-                        let (r, mut w) = stream.into_split();
+                        let (r, mut w) = tokio::io::split(stream);
                         let mut reader = tokio::io::BufReader::new(r);
                         while let Ok(Some(req)) = read_http_req(&mut reader).await {
                             if req.target.ends_with("/messages/pull") {
@@ -5810,26 +6064,15 @@ mod tests {
 
     #[tokio::test]
     async fn transport_outage_trips_circuit_breaker_and_stops_burning_queue_retries() {
-        // TCP listener that accepts and immediately drops connections (EOF during request/connect)
-        let eof_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let eof_addr = eof_listener.local_addr().unwrap();
+        // Accept and immediately drop connections (EOF during request/connect).
+        let (mut eof_listener, endpoint) = test_http::listener();
         let _eof_task = AbortOnDrop(tokio::spawn(async move {
-            while let Ok((stream, _)) = eof_listener.accept().await {
+            while let Some(stream) = eof_listener.recv().await {
                 drop(stream);
             }
         }));
 
-        let bad_op = Operator::new(
-            S3::default()
-                .endpoint(&format!("http://{eof_addr}"))
-                .bucket("my-bucket")
-                .region("us-east-1")
-                .access_key_id("test-key")
-                .secret_access_key("test-secret")
-                .disable_config_load()
-                .disable_ec2_metadata(),
-        )
-        .unwrap();
+        let bad_op = mock_s3_operator(&endpoint, "my-bucket");
 
         let mut msgs = Vec::new();
         for i in 0..8 {
@@ -5901,5 +6144,175 @@ mod tests {
         let immediate_0 = all_retries.iter().filter(|r| r.delay_seconds == 0).count();
         assert_eq!(backoff_30, TRANSPORT_CIRCUIT_THRESHOLD);
         assert_eq!(immediate_0, 8 - TRANSPORT_CIRCUIT_THRESHOLD);
+    }
+
+    #[test]
+    fn capability_safe_media_path_contract_accepts_and_rejects_expected_keys() {
+        let exact_1024 = format!("a/{}.webp", "x".repeat(MAX_MEDIA_PATH_LEN - 7));
+        assert_eq!(exact_1024.len(), MAX_MEDIA_PATH_LEN);
+        let over_1024 = format!("a/{}.webp", "x".repeat(MAX_MEDIA_PATH_LEN - 6));
+        assert_eq!(over_1024.len(), MAX_MEDIA_PATH_LEN + 1);
+
+        for good in [
+            "photo.webp",
+            "Album/by Alice (v1.0) [set]/照片 1.webp",
+            "Album/by \u{a0}Artist - photo.webp",
+            "Album/photo .webp",
+            &exact_1024,
+        ] {
+            assert!(is_safe_media_path(good), "expected safe path: {good:?}");
+        }
+
+        for bad in [
+            "",
+            " photo.webp",
+            "\u{a0}Album/photo.webp",
+            "\u{3000}相册/照片.webp",
+            "Album/photo.webp ",
+            "/Album/photo.webp",
+            "Album/photo.webp/",
+            "Album//photo.webp",
+            "./photo.webp",
+            "Album/../photo.webp",
+            "Album/a#b.webp",
+            "Album/a?b.webp",
+            "Album/100%.webp",
+            "Album/a:b.webp",
+            "Album/a\\b.webp",
+            "Album/a\0b.webp",
+            "Album/a\tb.webp",
+            "Album/a\nb.webp",
+            "Album/a\rb.webp",
+            "Album/a\x7fb.webp",
+            "Album/a\u{85}b.webp",
+            &over_1024,
+        ] {
+            assert!(!is_safe_media_path(bad), "expected unsafe path: {bad:?}");
+        }
+
+        // Source -> destination target validation catches .jpg (4 bytes) -> .webp (5 bytes) overflow
+        let exact_src_jpg = format!("{}.jpg", "a".repeat(MAX_MEDIA_PATH_LEN - 5));
+        assert_eq!(exact_src_jpg.len(), MAX_MEDIA_PATH_LEN - 1);
+        let (dst, meta) = validate_conversion_targets(&exact_src_jpg).unwrap();
+        assert_eq!(dst.len(), MAX_MEDIA_PATH_LEN);
+        assert_eq!(meta.len(), MAX_MEDIA_PATH_LEN - 5);
+
+        let overflowing_src_jpg = format!("{}.jpg", "a".repeat(MAX_MEDIA_PATH_LEN - 4));
+        assert_eq!(overflowing_src_jpg.len(), MAX_MEDIA_PATH_LEN);
+        assert!(validate_conversion_targets(&overflowing_src_jpg).is_err());
+
+        // Trailing space on source produces capability-safe `.webp` destination.
+        assert_eq!(
+            validate_conversion_targets("Album/photo ").unwrap(),
+            ("Album/photo .webp".to_string(), "Album/photo ".to_string())
+        );
+
+        // Degenerate stems and leading whitespace are rejected.
+        for bad_src in [
+            ".png",
+            "Album/.png",
+            "Album/..png",
+            "Album/...png",
+            " Album/photo.png",
+            "\u{a0}Album/photo.bin",
+            "\u{3000}相册/照片.jpg",
+        ] {
+            assert!(
+                validate_conversion_targets(bad_src).is_err(),
+                "expected bad source rejected: {bad_src:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn rejects_capability_incompatible_keys_before_conversion_or_deletion() {
+        let s3 = MockS3Server::start("cap-safe").await;
+        let op = s3.operator();
+        let png = make_png(8, 6, [40, 80, 120]);
+        let byte_sem = Arc::new(Semaphore::new(SOURCE_BYTE_BUDGET));
+        let cpu_sem = Arc::new(Semaphore::new(2));
+
+        let overflowing_jpg = format!("Album/{}.jpg", "k".repeat(MAX_MEDIA_PATH_LEN - 10));
+        assert_eq!(overflowing_jpg.len(), MAX_MEDIA_PATH_LEN);
+
+        let bad_keys = [
+            "Album/photo#1.png",
+            "Album/photo?v=1.png",
+            "相册 100%/照片.jpg",
+            "Album/photo:1.png",
+            "Album/sub\\photo.png",
+            "Album/photo\t1.png",
+            " Album/leading.png",
+            "\u{a0}Album/nbsp.bin",
+            &overflowing_jpg,
+        ];
+
+        for key in bad_keys {
+            s3.put_raw(key, png.clone()).await;
+        }
+        s3.reset_counts().await;
+
+        for key in bad_keys {
+            let err = convert_object(&op, &op, key, None, true, true, 1, &byte_sem, &cpu_sem)
+                .await
+                .unwrap_err();
+            assert!(
+                err.to_string().contains("capability-incompatible destination key"),
+                "unexpected error for {key:?}: {err}"
+            );
+            assert!(
+                s3.state.lock().await.objects.contains_key(key),
+                "source {key:?} must not be deleted"
+            );
+            let (dst, _) = target_paths(key);
+            assert!(
+                !s3.state.lock().await.objects.contains_key(&dst),
+                "destination {dst:?} must not be created"
+            );
+        }
+
+        {
+            let st = s3.state.lock().await;
+            assert_eq!(st.head_src_count, 0, "must reject before source HEAD");
+            assert_eq!(st.head_dst_count, 0, "must reject before destination HEAD");
+            assert_eq!(st.get_count, 0, "must reject before source GET");
+            assert_eq!(st.put_count, 0, "must reject before destination PUT");
+            assert_eq!(st.delete_count, 0, "must reject before source DELETE");
+        }
+
+        // Direct publish_webp call must also fail closed on unsafe destination keys.
+        let src_id = SourceIdentity {
+            etag: Some("\"e1\"".to_string()),
+            content_length: png.len() as u64,
+        };
+        let encoded = EncodedWebp::from_bytes(convert_checked(&png).unwrap()).unwrap();
+        let pub_err = publish_webp(&op, "Album/a#b.png", "Album/a#b.webp", &src_id, None, encoded)
+            .await
+            .unwrap_err();
+        assert!(
+            pub_err
+                .to_string()
+                .contains("capability-incompatible destination key")
+        );
+        assert_eq!(s3.state.lock().await.put_count, 0);
+
+        // Scan mode with a mix of good and incompatible keys must fail without deleting any source.
+        let s3_scan = MockS3Server::start("cap-safe-scan").await;
+        let scan_op = s3_scan.operator();
+        s3_scan.put_raw("Album/good.png", png.clone()).await;
+        s3_scan.put_raw("Album/bad#key.png", png).await;
+        let err = walk_convert(scan_op.clone(), scan_op, true)
+            .await
+            .unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("capability-incompatible destination key"),
+            "{err}"
+        );
+        let st = s3_scan.state.lock().await;
+        assert_eq!(st.delete_count, 0, "failed scan must not delete any origins");
+        assert!(st.objects.contains_key("Album/good.png"));
+        assert!(st.objects.contains_key("Album/bad#key.png"));
+        assert!(!st.objects.contains_key("Album/bad#key.webp"));
     }
 }

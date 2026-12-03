@@ -8,6 +8,7 @@ repository.workspace = true
 documentation.workspace = true
 
 [dependencies]
+model_output = { path = "../model_output" }
 wd_tagger = { path = "../wd_tagger" }
 siglip2 = { path = "../siglip2" }
 dinov3 = { path = "../dinov3" }
@@ -38,3 +39,6 @@ sysinfo = "0.40"
 nvml-wrapper = "0.13"
 parking_lot.workspace = true
 starve-not = { version = "0.1.0-alpha.5", features = ["diagnostics"] }
+
+[dev-dependencies]
+tempfile = "3"
