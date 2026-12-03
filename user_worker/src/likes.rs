@@ -65,6 +65,18 @@ fn parse_status_items(raw: &str) -> Result<BTreeMap<&'static str, Vec<i64>>, &'s
     Ok(grouped)
 }
 
+/// List query aliasing `CAST(target_id AS TEXT)` to `target_id_text` so
+/// `ORDER BY created_at DESC, kind ASC, target_id DESC` sorts the integer
+/// `target_id` column numerically rather than lexically.
+pub(crate) const LIST_LIKES_SELECT_PREFIX: &str =
+    "SELECT kind, CAST(target_id AS TEXT) AS target_id_text, created_at \
+     FROM likes WHERE address = ?";
+
+/// Composite `(created_at, kind, target_id)` keyset predicate matching
+/// `ORDER BY created_at DESC, kind ASC, target_id DESC`.
+pub(crate) const COMPOSITE_CURSOR_WHERE_SQL: &str =
+    " AND (created_at < ? OR (created_at = ? AND (kind > ? OR (kind = ? AND target_id < CAST(? AS INTEGER)))))";
+
 #[derive(Debug, Deserialize)]
 pub struct LikeQuery {
     pub kind: String,
@@ -78,7 +90,73 @@ pub struct LikesQuery {
     #[serde(default, deserialize_with = "empty_as_none")]
     pub limit: Option<u32>,
     #[serde(default, deserialize_with = "empty_as_none")]
-    pub cursor: Option<i64>,
+    pub cursor: Option<String>,
+}
+
+/// Decoded pagination cursor for `GET /user/api/likes`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum LikesCursor {
+    /// Composite cursor `"<created_at>:<kind>:<target_id>"`.
+    Composite {
+        created_at: i64,
+        kind: &'static str,
+        target_id: i64,
+    },
+    /// Backwards-compatible legacy cursor containing only a plain integer `created_at`.
+    LegacyCreatedAt(i64),
+}
+
+pub(crate) fn format_likes_cursor(row: &LikeRow) -> String {
+    format!("{}:{}:{}", row.created_at, row.kind, row.target_id)
+}
+
+pub(crate) fn parse_likes_cursor(raw: &str) -> Result<LikesCursor, &'static str> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("invalid cursor");
+    }
+    if trimmed.contains(':') {
+        let mut parts = trimmed.split(':');
+        let (Some(ts_raw), Some(kind_raw), Some(id_raw), None) =
+            (parts.next(), parts.next(), parts.next(), parts.next())
+        else {
+            return Err("invalid cursor");
+        };
+        let created_at = ts_raw.parse::<i64>().map_err(|_| "invalid cursor")?;
+        let kind = match kind_raw {
+            "post" => "post",
+            "image" => "image",
+            "video" => "video",
+            _ => return Err("invalid cursor"),
+        };
+        let target_id = id_raw.parse::<i64>().map_err(|_| "invalid cursor")?;
+        Ok(LikesCursor::Composite {
+            created_at,
+            kind,
+            target_id,
+        })
+    } else {
+        let created_at = trimmed.parse::<i64>().map_err(|_| "invalid cursor")?;
+        Ok(LikesCursor::LegacyCreatedAt(created_at))
+    }
+}
+
+/// Given `rows` fetched with `LIMIT (limit + 1)`, truncates to `limit` and emits
+/// a composite `next_cursor` only when at least one more row exists.
+pub(crate) fn paginate_likes_rows(
+    mut rows: Vec<LikeRow>,
+    limit: usize,
+) -> (Vec<LikeRow>, Option<String>) {
+    let has_more = rows.len() > limit;
+    if has_more {
+        rows.truncate(limit);
+    }
+    let next_cursor = if has_more {
+        rows.last().map(format_likes_cursor)
+    } else {
+        None
+    };
+    (rows, next_cursor)
 }
 
 fn empty_as_none<'de, D, T>(de: D) -> Result<Option<T>, D::Error>
@@ -106,13 +184,6 @@ fn check_kind(kind: &str) -> Result<(), Response> {
     valid_like_kind(kind)
         .then_some(())
         .ok_or_else(|| err(StatusCode::BAD_REQUEST, "invalid kind"))
-}
-
-fn page_cursor(items: &[LikeRow], limit: usize) -> Option<i64> {
-    match items.last() {
-        Some(last) if items.len() == limit => Some(last.created_at),
-        _ => None,
-    }
 }
 
 #[worker::send]
@@ -246,29 +317,51 @@ pub async fn list(
     {
         return r;
     }
+    let cursor = match q.cursor.as_deref() {
+        Some(raw) => match parse_likes_cursor(raw) {
+            Ok(c) => Some(c),
+            Err(msg) => return err(StatusCode::BAD_REQUEST, msg),
+        },
+        None => None,
+    };
     let limit = q.limit.unwrap_or(50).clamp(1, 100);
+    let fetch_limit = limit.saturating_add(1);
 
     #[derive(Deserialize)]
     struct ListRow {
         kind: String,
-        target_id: String,
+        target_id_text: String,
         created_at: i64,
     }
 
-    let mut sql = String::from(
-        "SELECT kind, CAST(target_id AS TEXT) AS target_id, created_at FROM likes WHERE address = ?",
-    );
+    let mut sql = String::from(LIST_LIKES_SELECT_PREFIX);
     let mut binds: Vec<JsValue> = vec![active.user_id.into()];
     if let Some(kind) = q.kind {
         sql.push_str(" AND kind = ?");
         binds.push(kind.into());
     }
-    if let Some(cursor) = q.cursor {
-        sql.push_str(" AND created_at < ?");
-        binds.push((cursor as f64).into());
+    if let Some(cursor) = cursor {
+        match cursor {
+            LikesCursor::Composite {
+                created_at,
+                kind,
+                target_id,
+            } => {
+                sql.push_str(COMPOSITE_CURSOR_WHERE_SQL);
+                binds.push((created_at as f64).into());
+                binds.push((created_at as f64).into());
+                binds.push(kind.into());
+                binds.push(kind.into());
+                binds.push(target_id.to_string().into());
+            }
+            LikesCursor::LegacyCreatedAt(ts) => {
+                sql.push_str(" AND created_at < ?");
+                binds.push((ts as f64).into());
+            }
+        }
     }
-    sql.push_str(" ORDER BY created_at DESC LIMIT ?");
-    binds.push((limit as f64).into());
+    sql.push_str(" ORDER BY created_at DESC, kind ASC, target_id DESC LIMIT ?");
+    binds.push((fetch_limit as f64).into());
 
     let res = async {
         let rows = st
@@ -282,7 +375,7 @@ pub async fn list(
         let mut items = Vec::with_capacity(rows.len());
         for r in rows {
             let target_id = r
-                .target_id
+                .target_id_text
                 .parse::<i64>()
                 .map_err(|e| worker::Error::RustError(format!("invalid target_id: {e}")))?;
             items.push(LikeRow {
@@ -295,8 +388,8 @@ pub async fn list(
     }
     .await;
     match res {
-        Ok(items) => {
-            let next_cursor = page_cursor(&items, limit as usize);
+        Ok(rows) => {
+            let (items, next_cursor) = paginate_likes_rows(rows, limit as usize);
             Json(LikesResp { items, next_cursor }).into_response()
         }
         Err(e) => db_err(e),
@@ -366,10 +459,10 @@ pub async fn status_batch(
 mod tests {
     use super::*;
 
-    fn row(created_at: i64) -> LikeRow {
+    fn row(kind: &str, target_id: i64, created_at: i64) -> LikeRow {
         LikeRow {
-            kind: "image".into(),
-            target_id: 1,
+            kind: kind.into(),
+            target_id,
             created_at,
         }
     }
@@ -381,14 +474,139 @@ mod tests {
         let q: LikesQuery =
             serde_json::from_str(r#"{"kind":"image","limit":"10","cursor":"99"}"#).unwrap();
         assert_eq!(q.kind.as_deref(), Some("image"));
-        assert_eq!((q.limit, q.cursor), (Some(10), Some(99)));
+        assert_eq!(q.limit, Some(10));
+        assert_eq!(q.cursor.as_deref(), Some("99"));
+        let q_comp: LikesQuery = serde_json::from_str(
+            r#"{"kind":"post","limit":"2","cursor":"1700000000:image:42"}"#,
+        )
+        .unwrap();
+        assert_eq!(q_comp.cursor.as_deref(), Some("1700000000:image:42"));
     }
 
     #[test]
-    fn cursor_only_on_full_page() {
-        assert_eq!(page_cursor(&[row(30), row(20)], 3), None);
-        assert_eq!(page_cursor(&[row(30), row(20), row(10)], 3), Some(10));
-        assert_eq!(page_cursor(&[], 3), None);
+    fn parse_likes_cursor_accepts_composite_and_legacy_and_rejects_malformed() {
+        assert_eq!(
+            parse_likes_cursor("1700000000:image:9007199254740993"),
+            Ok(LikesCursor::Composite {
+                created_at: 1_700_000_000,
+                kind: "image",
+                target_id: 9_007_199_254_740_993,
+            })
+        );
+        assert_eq!(
+            parse_likes_cursor("1700000000"),
+            Ok(LikesCursor::LegacyCreatedAt(1_700_000_000))
+        );
+        for bad in ["", " ", "abc", "1700:bad:1", "1700:image:nan", "1700:image:1:extra"] {
+            assert!(parse_likes_cursor(bad).is_err(), "expected error for {bad:?}");
+        }
+    }
+
+    #[test]
+    fn paginate_likes_rows_emits_composite_cursor_only_when_lookahead_exists() {
+        let (items, cur) = paginate_likes_rows(vec![row("image", 10, 30), row("image", 9, 20)], 2);
+        assert_eq!(items.len(), 2);
+        assert_eq!(cur, None);
+
+        let (items, cur) = paginate_likes_rows(
+            vec![
+                row("image", 10, 30),
+                row("image", 9, 30),
+                row("image", 8, 30),
+            ],
+            2,
+        );
+        assert_eq!(items.len(), 2);
+        assert_eq!(cur.as_deref(), Some("30:image:9"));
+
+        let (items, cur) = paginate_likes_rows(Vec::new(), 2);
+        assert!(items.is_empty());
+        assert_eq!(cur, None);
+    }
+
+    #[tokio::test]
+    async fn composite_keyset_pagination_preserves_same_second_ties_and_numeric_ids() {
+        use sqlx::Row as _;
+
+        let mut db = crate::test_db::migrated_d1().await;
+        let user = "usr:fav-user";
+        let big_id = 9_007_199_254_740_993_i64;
+        // 4 items liked within the exact same second (1000), plus 1 older item (999).
+        for (kind, id, ts) in [
+            ("image", 10_i64, 1000_i64),
+            ("image", 2_i64, 1000_i64),
+            ("image", big_id, 1000_i64),
+            ("post", 5_i64, 1000_i64),
+            ("video", 1_i64, 999_i64),
+        ] {
+            sqlx::query(
+                "INSERT INTO likes (address, kind, target_id, created_at) VALUES (?1, ?2, ?3, ?4)",
+            )
+            .bind(user)
+            .bind(kind)
+            .bind(id)
+            .bind(ts)
+            .execute(&mut db)
+            .await
+            .unwrap();
+        }
+
+        let mut collected = Vec::new();
+        let mut cursor: Option<String> = None;
+        let page_size = 2usize;
+        loop {
+            let mut sql = String::from(LIST_LIKES_SELECT_PREFIX);
+            let parsed = cursor.as_deref().map(|c| parse_likes_cursor(c).unwrap());
+            if parsed.is_some() {
+                sql.push_str(COMPOSITE_CURSOR_WHERE_SQL);
+            }
+            sql.push_str(" ORDER BY created_at DESC, kind ASC, target_id DESC LIMIT ?");
+
+            let mut q = sqlx::query(sqlx::AssertSqlSafe(sql)).bind(user);
+            if let Some(LikesCursor::Composite {
+                created_at,
+                kind,
+                target_id,
+            }) = parsed
+            {
+                q = q
+                    .bind(created_at)
+                    .bind(created_at)
+                    .bind(kind)
+                    .bind(kind)
+                    .bind(target_id.to_string());
+            }
+            let raw_rows = q
+                .bind((page_size + 1) as i64)
+                .fetch_all(&mut db)
+                .await
+                .unwrap();
+            let rows: Vec<LikeRow> = raw_rows
+                .into_iter()
+                .map(|r| LikeRow {
+                    kind: r.get("kind"),
+                    target_id: r.get::<String, _>("target_id_text").parse().unwrap(),
+                    created_at: r.get("created_at"),
+                })
+                .collect();
+            let (page_items, next_cur) = paginate_likes_rows(rows, page_size);
+            collected.extend(page_items);
+            cursor = next_cur;
+            if cursor.is_none() {
+                break;
+            }
+        }
+
+        assert_eq!(
+            collected,
+            vec![
+                row("image", big_id, 1000),
+                row("image", 10, 1000),
+                row("image", 2, 1000),
+                row("post", 5, 1000),
+                row("video", 1, 999),
+            ]
+        );
     }
 
     #[test]

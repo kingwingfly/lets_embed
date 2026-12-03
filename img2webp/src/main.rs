@@ -3,7 +3,7 @@ use std::{io::Write, path::PathBuf, time::Duration};
 use clap::Parser;
 use img2webp::{
     QueueConfig, default_io_concurrency, operator, pull_convert_and_then,
-    walk_convert_prefix_with_concurrency,
+    walk_convert_prefix_and_then,
 };
 use opendal::{Operator, services::Fs};
 use tracing_subscriber::EnvFilter;
@@ -18,6 +18,7 @@ fn parse_concurrency(s: &str) -> Result<usize, String> {
 
 #[derive(Debug, Parser)]
 struct Cli {
+    /// Delete converted sources using their ETags (requires conditional delete support).
     #[clap(short, long)]
     delete_origin: bool,
     /// Walk only this R2/FS prefix instead of pulling from Cloudflare Queue
@@ -82,45 +83,48 @@ async fn main() -> anyhow::Result<()> {
 
     let concurrency = cli.concurrency.unwrap_or_else(default_io_concurrency);
     let s3 = operator().await?;
-    let metas = match cli.src_path {
+    match cli.src_path {
         Some(path) => {
             let prefix = match cli.prefix.as_deref() {
                 Some("") => anyhow::bail!("--prefix cannot be empty"),
                 Some(p) => p,
                 None => "/",
             };
-            walk_convert_prefix_with_concurrency(
+            walk_convert_prefix_and_then(
                 Operator::new(Fs::default().root(&path.to_string_lossy()))?,
                 s3,
                 prefix,
                 cli.delete_origin,
                 concurrency,
+                print_metadata,
             )
-            .await?
+            .await
         }
         None if cli.full_scan => {
-            walk_convert_prefix_with_concurrency(
+            walk_convert_prefix_and_then(
                 s3.clone(),
                 s3,
                 "/",
                 cli.delete_origin,
                 concurrency,
+                print_metadata,
             )
-            .await?
+            .await
         }
         None => {
             if let Some(prefix) = cli.prefix.as_deref() {
                 if prefix.is_empty() {
                     anyhow::bail!("--prefix cannot be empty (use --full-scan for \"/\")");
                 }
-                walk_convert_prefix_with_concurrency(
+                walk_convert_prefix_and_then(
                     s3.clone(),
                     s3,
                     prefix,
                     cli.delete_origin,
                     concurrency,
+                    print_metadata,
                 )
-                .await?
+                .await
             } else {
                 let cfg = QueueConfig::from_env(
                     cli.batch_size,
@@ -129,18 +133,17 @@ async fn main() -> anyhow::Result<()> {
                     Duration::from_secs(cli.poll_interval_secs),
                 )?
                 .with_concurrency(concurrency);
-                return pull_convert_and_then(
+                pull_convert_and_then(
                     s3.clone(),
                     s3,
                     cfg,
                     cli.delete_origin,
                     print_metadata,
                 )
-                .await;
+                .await
             }
         }
-    };
-    print_metadata(metas)
+    }
 }
 
 #[cfg(test)]

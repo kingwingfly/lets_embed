@@ -225,6 +225,21 @@ async fn d1_exec(env: &Env, sql: &str, binds: &[JsValue]) -> worker::Result<()> 
     Ok(())
 }
 
+// Reserve the quote only while the settlement account can still receive it.
+pub(crate) const RESERVE_PAYMENT_SQL: &str =
+    "INSERT INTO payments(tx_hash,address,chain,token,amount,points,settlement_do_key,created_at,status)
+     SELECT ?1,?2,?3,?4,?5,?6,?7,unixepoch(),'pending'
+     WHERE NOT EXISTS (SELECT 1 FROM account_merges WHERE abandoned_do_key=?7 AND status='started' AND legacy_paid_deposits IS NOT NULL)
+       AND NOT EXISTS (SELECT 1 FROM users_v2 WHERE account_do_key=?7 AND merged_into IS NOT NULL)
+     ON CONFLICT(tx_hash) DO UPDATE SET
+       address=excluded.address, chain=excluded.chain, token=excluded.token,
+       amount=excluded.amount, points=excluded.points, settlement_do_key=excluded.settlement_do_key,
+       status='pending'
+     WHERE payments.status='rejected' OR
+       (payments.status='pending' AND payments.points=0 AND payments.settlement_do_key=?7)";
+
+pub(crate) const FINALIZE_PAYMENT_SQL: &str = "UPDATE payments SET status='credited' WHERE tx_hash=? AND settlement_do_key=? AND status='pending'";
+
 struct Deposit<'a> {
     user_id: &'a str,
     do_key: &'a str,
@@ -239,13 +254,14 @@ impl Deposit<'_> {
         #[derive(Deserialize)]
         struct Receipt {
             address: String,
+            settlement_do_key: Option<String>,
             chain: String,
             token: String,
             status: String,
             points: String,
         }
         let row = st.env.d1(crate::D1_BINDING)?
-            .prepare("SELECT address, chain, token, status, CAST(points AS TEXT) AS points FROM payments WHERE tx_hash=?")
+            .prepare("SELECT address, settlement_do_key, chain, token, status, CAST(points AS TEXT) AS points FROM payments WHERE tx_hash=?")
             .bind(&[self.hash.into()])?.first::<Receipt>(None).await?;
         let Some(row) = row else { return Ok(None) };
         if row.status == "rejected" {
@@ -261,26 +277,30 @@ impl Deposit<'_> {
                 Json(serde_json::json!({"status": "credited", "error": "Payment already credited"})),
             ).into_response()));
         }
-        if row.status == "pending" {
+        if row.status == "pending" && same_owner {
+            let Some(settlement_do_key) = row.settlement_do_key.as_deref() else {
+                return Ok(Some(api_err(
+                    StatusCode::CONFLICT,
+                    "This historical receipt needs reconciliation before it can be settled.",
+                )));
+            };
             if row.points == "0" {
                 // Older Workers saved only a boolean in the account. A new quote
                 // could misstate an earlier credit if its ledger write failed.
-                if !do_client::payment_applied(&st.env, &row.address, self.hash).await? {
+                if !do_client::payment_applied(&st.env, settlement_do_key, self.hash).await? {
                     return Ok(None);
                 }
-                if same_owner {
-                    return Ok(Some(api_err(
-                        StatusCode::CONFLICT,
-                        "This payment was already credited. If it still shows as pending, contact support to reconcile the original receipt.",
-                    )));
-                }
+                return Ok(Some(api_err(
+                    StatusCode::CONFLICT,
+                    "This payment was already credited. If it still shows as pending, contact support to reconcile the original receipt.",
+                )));
             } else if same_payment {
                 let points = row
                     .points
                     .parse::<i64>()
                     .map_err(|e| worker::Error::RustError(e.to_string()))?;
                 return Ok(Some(
-                    finalize_credit(st, &row.address, self.do_key, self.hash, points).await,
+                    finalize_credit(st, settlement_do_key, self.hash, points).await,
                 ));
             }
         }
@@ -307,12 +327,7 @@ impl Deposit<'_> {
         // can finish that same credit even if the market price has since changed.
         let write = d1_exec(
             &st.env,
-            "INSERT INTO payments(tx_hash,address,chain,token,amount,points,created_at,status)
-             VALUES(?,?,?,?,?,?,unixepoch(),'pending') ON CONFLICT(tx_hash) DO UPDATE SET
-             address=excluded.address, chain=excluded.chain, token=excluded.token,
-             amount=excluded.amount, points=excluded.points, status='pending'
-             WHERE payments.status='rejected' OR
-             (payments.status='pending' AND payments.points=0)",
+            RESERVE_PAYMENT_SQL,
             &[
                 self.hash.into(),
                 self.user_id.into(),
@@ -320,6 +335,7 @@ impl Deposit<'_> {
                 self.token.symbol.into(),
                 amount.to_string().into(),
                 points.to_string().into(),
+                self.do_key.into(),
             ],
         )
         .await;
@@ -380,13 +396,28 @@ async fn plan_passthrough(
     let code = resp.status_code();
     let text = resp.text().await.unwrap_or_default();
     if code == 200 {
-        let (v2_sql, v2_binds): (&str, Vec<JsValue>) = match plan {
+        let parsed_status = serde_json::from_str::<crate::types::StatusResp>(&text).ok();
+        let (effective_plan, effective_period_end) = match parsed_status.as_ref() {
+            Some(status) => {
+                let p = status.plan.as_deref().filter(|_| status.period_end > 0);
+                let end = p.map(|_| status.period_end);
+                (p, end)
+            }
+            None => (plan, None),
+        };
+        let (v2_sql, v2_binds): (&str, Vec<JsValue>) = match effective_plan {
             Some(p) => (
-                "UPDATE users_v2 SET plan = ?1 WHERE id = ?2",
-                vec![p.into(), user_id.into()],
+                "UPDATE users_v2 SET plan = ?1, plan_period_end = ?2 WHERE id = ?3",
+                vec![
+                    p.into(),
+                    effective_period_end
+                        .map(|ts| (ts as f64).into())
+                        .unwrap_or(JsValue::NULL),
+                    user_id.into(),
+                ],
             ),
             None => (
-                "UPDATE users_v2 SET plan = NULL WHERE id = ?1",
+                "UPDATE users_v2 SET plan = NULL, plan_period_end = NULL WHERE id = ?1",
                 vec![user_id.into()],
             ),
         };
@@ -394,7 +425,7 @@ async fn plan_passthrough(
             worker::console_error!("users_v2.plan mirror failed: {e:?}");
         }
         if session::is_valid_principal(do_key) {
-            let (sql, binds): (&str, Vec<JsValue>) = match plan {
+            let (sql, binds): (&str, Vec<JsValue>) = match effective_plan {
                 Some(p) => (
                     "UPDATE users SET plan = ?1 WHERE address = ?2",
                     vec![p.into(), do_key.into()],
@@ -870,13 +901,7 @@ async fn topup_ethereum(st: &AppState, deposit: &Deposit<'_>) -> Response {
 
 /// Credit points via the DO ("tx:{hash}" idempotency key), then finalize the
 /// payment row. Shared by every chain/token path.
-async fn finalize_credit(
-    st: &AppState,
-    user_id: &str,
-    do_key: &str,
-    tx_hash: &str,
-    points: i64,
-) -> Response {
+async fn finalize_credit(st: &AppState, do_key: &str, tx_hash: &str, points: i64) -> Response {
     let credit = CreditReq {
         points,
         key: format!("tx:{tx_hash}"),
@@ -897,8 +922,8 @@ async fn finalize_credit(
 
     if let Err(e) = d1_exec(
         &st.env,
-        "UPDATE payments SET status='credited' WHERE tx_hash=? AND address=? AND status='pending'",
-        &[tx_hash.into(), user_id.into()],
+        FINALIZE_PAYMENT_SQL,
+        &[tx_hash.into(), do_key.into()],
     )
     .await
     {
@@ -1000,6 +1025,38 @@ mod tests {
             value: value.into(),
             block_hash: None,
         }
+    }
+
+    #[tokio::test]
+    async fn legacy_receipts_resolve_the_account_do_and_quarantine_ambiguous_merge_history() {
+        let mut db = crate::test_db::existing_d1().await;
+        sqlx::raw_sql(
+            "INSERT INTO users_v2(id,account_do_key,created_at,last_login) VALUES
+                ('source','usr:source',0,0), ('keep','usr:keep',0,0);
+             INSERT INTO account_merges(merge_id,preserved_user_id,abandoned_user_id,preserved_do_key,abandoned_do_key,
+                favorites_mode,status,created_at,completed_at) VALUES ('old','keep','source','usr:keep','usr:source','both','completed',100,101);
+             INSERT INTO payments(tx_hash,address,created_at,status) VALUES
+                ('ambiguous','keep',99,'pending'), ('later','keep',102,'pending'), ('legacy-key','usr:keep',103,'pending');",
+        ).execute(&mut db).await.unwrap();
+        sqlx::raw_sql(crate::test_db::ACCOUNT_MIGRATION)
+            .execute(&mut db)
+            .await
+            .unwrap();
+        let rows: Vec<Option<String>> =
+            sqlx::query_scalar("SELECT settlement_do_key FROM payments ORDER BY tx_hash")
+                .fetch_all(&mut db)
+                .await
+                .unwrap();
+        assert_eq!(
+            rows,
+            [None, Some("usr:keep".into()), Some("usr:keep".into())]
+        );
+        assert!(
+            sqlx::query("UPDATE payments SET settlement_do_key='usr:source' WHERE tx_hash='later'")
+                .execute(&mut db)
+                .await
+                .is_err()
+        );
     }
 
     #[test]

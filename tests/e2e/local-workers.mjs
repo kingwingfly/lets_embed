@@ -16,6 +16,7 @@ const __dirname = path.dirname(__filename);
 const ROOT = path.resolve(__dirname, '../..');
 
 const require = createRequire(import.meta.url);
+const { unstable_splitSqlQuery: splitSqlStatements } = require('wrangler');
 const { Miniflare, convertV4MiniflareOptions } = require(
   path.join(ROOT, 'node_modules/miniflare')
 );
@@ -280,91 +281,6 @@ const mf = new Miniflare({
   resourcePersistencePath: MF_PERSIST_DIR,
 });
 
-function splitSqlStatements(rawSql) {
-  const stmts = [];
-  let buf = '';
-  let inSingle = false;
-  let inDouble = false;
-  let inLineComment = false;
-  let inBlockComment = false;
-
-  for (let i = 0; i < rawSql.length; i++) {
-    const ch = rawSql[i];
-    const next = rawSql[i + 1];
-
-    if (inLineComment) {
-      if (ch === '\n') {
-        inLineComment = false;
-        buf += '\n';
-      }
-      continue;
-    }
-    if (inBlockComment) {
-      if (ch === '*' && next === '/') {
-        inBlockComment = false;
-        i++;
-      }
-      continue;
-    }
-    if (inSingle) {
-      buf += ch;
-      if (ch === "'") {
-        if (next === "'") {
-          buf += next;
-          i++;
-        } else {
-          inSingle = false;
-        }
-      }
-      continue;
-    }
-    if (inDouble) {
-      buf += ch;
-      if (ch === '"') {
-        if (next === '"') {
-          buf += next;
-          i++;
-        } else {
-          inDouble = false;
-        }
-      }
-      continue;
-    }
-
-    if (ch === '-' && next === '-') {
-      inLineComment = true;
-      i++;
-      continue;
-    }
-    if (ch === '/' && next === '*') {
-      inBlockComment = true;
-      i++;
-      continue;
-    }
-    if (ch === "'") {
-      inSingle = true;
-      buf += ch;
-      continue;
-    }
-    if (ch === '"') {
-      inDouble = true;
-      buf += ch;
-      continue;
-    }
-    if (ch === ';') {
-      const trimmed = buf.trim();
-      if (trimmed) stmts.push(trimmed);
-      buf = '';
-      continue;
-    }
-    buf += ch;
-  }
-
-  const tail = buf.trim();
-  if (tail) stmts.push(tail);
-  return stmts;
-}
-
 function discoverMigrationFiles(migrationsDir) {
   const files = fs
     .readdirSync(migrationsDir, { withFileTypes: true })
@@ -424,6 +340,9 @@ if (appliedMigrations.size === 0) {
       }
     }
   }
+  const settingsCols = existingTables.has('site_settings')
+    ? (await db.prepare('PRAGMA table_info(site_settings)').all()).results.map((row) => row.name)
+    : [];
   const hasExistingSchema =
     existingTables.has('users') ||
     existingTables.has('site_settings') ||
@@ -444,6 +363,8 @@ if (appliedMigrations.size === 0) {
       }
       if (filename.startsWith('0007_')) return existingTables.has('user_hidden_items');
       if (filename.startsWith('0008_')) return existingTables.has('pending_unlink_revocations');
+      if (filename.startsWith('0009_')) return existingTables.has('merge_tickets');
+      if (filename.startsWith('0010_')) return settingsCols.includes('activated_at');
       return false;
     };
     const nowSecs = Math.floor(Date.now() / 1000);

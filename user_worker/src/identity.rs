@@ -46,6 +46,17 @@ fn internal_err() -> Response {
 // Data Models
 // ---------------------------------------------------------------------------
 
+pub(crate) const FIRST_LOGIN_INSERT_USER_SQL: &str =
+    "INSERT INTO users_v2 \
+     (id, account_do_key, display_name, email, created_at, last_login, content_prefs_json, plan, banned) \
+     VALUES (?1, ?2, ?3, ?4, ?5, ?6, '{}', ?7, ?8)";
+
+pub(crate) const FIRST_LOGIN_INSERT_IDENTITY_SQL: &str =
+    "INSERT INTO user_identities \
+     (provider_id, issuer, subject, user_id, purpose, label, verified_email, \
+      assurance_level, assurance_method, assurance_verified_at, assurance_expires_at, created_at, binding_id) \
+     VALUES (?1, ?2, ?3, ?4, 'login', ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)";
+
 /// Verified active caller session backed by live `UserAccount` DO state.
 #[derive(Debug, Clone)]
 pub struct ActiveSession {
@@ -102,6 +113,8 @@ pub struct ResolvedAccount {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct IdentityView {
+    #[serde(skip)]
+    pub binding_id: String,
     pub provider_id: String,
     pub issuer: String,
     pub subject: String,
@@ -377,6 +390,7 @@ pub async fn issue_v2_session(
     account: &ResolvedAccount,
     auth_method: &str,
     identity_key: &str,
+    binding_id: &str,
     assurance_level: AssuranceLevel,
     strict_age_ok: bool,
 ) -> Result<String, Response> {
@@ -386,6 +400,7 @@ pub async fn issue_v2_session(
         account,
         auth_method,
         identity_key,
+        binding_id,
         assurance_level,
         strict_age_ok,
         None,
@@ -402,6 +417,7 @@ pub async fn issue_v2_session_with_auth_time(
     account: &ResolvedAccount,
     auth_method: &str,
     identity_key: &str,
+    binding_id: &str,
     assurance_level: AssuranceLevel,
     strict_age_ok: bool,
     auth_time: Option<u64>,
@@ -424,6 +440,7 @@ pub async fn issue_v2_session_with_auth_time(
         sid: sid.clone(),
         auth_method: auth_method.to_string(),
         identity_key: identity_key.to_string(),
+        binding_id: binding_id.to_string(),
         assurance_level,
         strict_age_ok: strict_flag,
         expires_at,
@@ -432,10 +449,10 @@ pub async fn issue_v2_session_with_auth_time(
     if let Err(e) = do_client::do_session_issue(&st.env, &account.account_do_key, &issue_req).await
     {
         worker::console_error!("do_session_issue failed: {e:?}");
-        return Err(api_err(StatusCode::FORBIDDEN, "account banned or unavailable"));
+        return Err(api_err(StatusCode::FORBIDDEN, "Sign-in method changed or account unavailable. Please sign in again."));
     }
 
-    // Mirror D1 accepted terms / prefs into DO if present (keeps DO authoritative on cold start).
+    // Seed accepted terms from D1 using the original acceptance time, if known.
     if let (Some(ver), Some(digest)) = (
         account.terms_version_accepted,
         account.terms_digest_accepted.as_ref(),
@@ -446,7 +463,7 @@ pub async fn issue_v2_session_with_auth_time(
             &TermsAcceptReq {
                 terms_version: ver,
                 terms_digest: digest.clone(),
-                accepted_at: account.terms_accepted_at.unwrap_or(now),
+                accepted_at: account.terms_accepted_at,
                 self_attestation: None,
                 sid: Some(sid.clone()),
             },
@@ -545,6 +562,11 @@ pub async fn load_account_by_id(
     Ok(row.map(ResolvedAccount::from))
 }
 
+pub(crate) const LOGIN_BINDING_SQL: &str =
+    "SELECT 1 AS bound FROM user_identities i JOIN users_v2 u ON u.id=i.user_id
+     WHERE u.account_do_key=?1 AND u.merged_into IS NULL AND i.purpose='login'
+       AND i.provider_id || '|' || i.issuer || '|' || i.subject = ?2 AND i.binding_id=?3";
+
 /// Resolve or create a `users_v2` account for a verified external login identity.
 ///
 /// - Enforces `AgeVerificationPolicy` & provider enablement.
@@ -555,7 +577,7 @@ pub async fn resolve_or_create_login_account(
     st: &AppState,
     policy: &PublicSitePolicy,
     ident: &VerifiedExternalIdentity,
-) -> Result<ResolvedAccount, Response> {
+) -> Result<(ResolvedAccount, String), Response> {
     if let Err(msg) = check_login_provider_eligibility(
         policy,
         ident.provider_id,
@@ -574,10 +596,11 @@ pub async fn resolve_or_create_login_account(
     struct IdentMatchRow {
         user_id: String,
         purpose: String,
+        binding_id: String,
     }
     let existing = db
         .prepare(
-            "SELECT user_id, purpose FROM user_identities \
+            "SELECT user_id, purpose, binding_id FROM user_identities \
              WHERE provider_id = ?1 AND issuer = ?2 AND subject = ?3",
         )
         .bind(&[
@@ -606,6 +629,11 @@ pub async fn resolve_or_create_login_account(
             ));
         }
         LoginResolutionAction::UseExistingAccount(user_id) => {
+            let binding_id = existing.ok_or_else(internal_err)?.binding_id;
+            if crate::merge::resume_for_login(st, &user_id).await? {
+                // A fresh login resolves the identity at its post-merge owner and binding.
+                return Err(api_err(StatusCode::CONFLICT, "Account merge completed. Please sign in again."));
+            }
             let Some(account) = load_account_by_id(st, &user_id).await? else {
                 return Err(internal_err());
             };
@@ -628,7 +656,8 @@ pub async fn resolve_or_create_login_account(
                         assurance_method = COALESCE(?4, assurance_method), \
                         assurance_verified_at = COALESCE(?5, assurance_verified_at), \
                         assurance_expires_at = ?6 \
-                     WHERE provider_id = ?7 AND issuer = ?8 AND subject = ?9",
+                     WHERE provider_id = ?7 AND issuer = ?8 AND subject = ?9 \
+                       AND user_id = ?10 AND binding_id = ?11 AND purpose = 'login'",
                 )
                 .bind(&[
                     opt_str_js(ident.label.as_deref()),
@@ -640,6 +669,8 @@ pub async fn resolve_or_create_login_account(
                     ident.provider_id.as_str().into(),
                     ident.issuer.as_str().into(),
                     ident.subject.as_str().into(),
+                    user_id.as_str().into(),
+                    binding_id.as_str().into(),
                 ])
                 .map_err(|_| internal_err())?
                 .run()
@@ -651,7 +682,7 @@ pub async fn resolve_or_create_login_account(
             {
                 let _ = stmt.run().await;
             }
-            return Ok(account);
+            return Ok((account, binding_id));
         }
         LoginResolutionAction::CreateNewAccount => {}
     }
@@ -731,37 +762,26 @@ pub async fn resolve_or_create_login_account(
         (new_id, do_key, None, false, now)
     };
 
-    // Atomically insert `users_v2` + `user_identities`.
-    db.prepare(
-        "INSERT OR IGNORE INTO users_v2 \
-         (id, account_do_key, display_name, email, created_at, last_login, content_prefs_json, plan, banned) \
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, '{}', ?7, ?8)",
-    )
-    .bind(&[
-        user_id.as_str().into(),
-        account_do_key.as_str().into(),
-        opt_str_js(ident.label.as_deref()),
-        opt_str_js(ident.verified_email.as_deref()),
-        (created_at as f64).into(),
-        (now as f64).into(),
-        opt_str_js(plan.as_deref()),
-        if banned { 1.0 } else { 0.0 }.into(),
-    ])
-    .map_err(|_| internal_err())?
-    .run()
-    .await
-    .map_err(|e| {
-        worker::console_error!("users_v2 insert failed: {e:?}");
-        internal_err()
-    })?;
+    // Atomically insert `users_v2` + `user_identities` inside a single D1 batch
+    // transaction so a concurrent first-login UNIQUE conflict rolls back the
+    // losing candidate `users_v2` row instead of leaving an orphan account.
+    let binding_id = uuid::Uuid::new_v4().to_string();
+    let insert_user_stmt = db
+        .prepare(FIRST_LOGIN_INSERT_USER_SQL)
+        .bind(&[
+            user_id.as_str().into(),
+            account_do_key.as_str().into(),
+            opt_str_js(ident.label.as_deref()),
+            opt_str_js(ident.verified_email.as_deref()),
+            (created_at as f64).into(),
+            (now as f64).into(),
+            opt_str_js(plan.as_deref()),
+            if banned { 1.0 } else { 0.0 }.into(),
+        ])
+        .map_err(|_| internal_err())?;
 
-    let insert_ident = db
-        .prepare(
-            "INSERT INTO user_identities \
-             (provider_id, issuer, subject, user_id, purpose, label, verified_email, \
-              assurance_level, assurance_method, assurance_verified_at, assurance_expires_at, created_at) \
-             VALUES (?1, ?2, ?3, ?4, 'login', ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
-        )
+    let insert_ident_stmt = db
+        .prepare(FIRST_LOGIN_INSERT_IDENTITY_SQL)
         .bind(&[
             ident.provider_id.as_str().into(),
             ident.issuer.as_str().into(),
@@ -774,18 +794,27 @@ pub async fn resolve_or_create_login_account(
             opt_u64_js(ident.assurance_verified_at),
             opt_u64_js(ident.assurance_expires_at),
             (now as f64).into(),
+            binding_id.as_str().into(),
         ])
-        .map_err(|_| internal_err())?
-        .run()
-        .await;
+        .map_err(|_| internal_err())?;
 
-    if let Err(e) = insert_ident {
-        // Concurrent first-time login race: re-fetch existing owner cleanly.
-        let msg = format!("{e:?}").to_lowercase();
+    let batch_err: Option<String> = match db.batch(vec![insert_user_stmt, insert_ident_stmt]).await
+    {
+        Ok(results) => results
+            .into_iter()
+            .find(|r| !r.success())
+            .map(|r| r.error().unwrap_or_else(|| "batch statement failed".into())),
+        Err(e) => Some(format!("{e:?}")),
+    };
+
+    if let Some(err_detail) = batch_err {
+        // Concurrent first-time login race: the batch transaction rolled back the
+        // losing candidate `users_v2` row; re-fetch the winning owner cleanly.
+        let msg = err_detail.to_lowercase();
         if msg.contains("constraint") || msg.contains("unique") {
             let row = db
                 .prepare(
-                    "SELECT user_id, purpose FROM user_identities \
+                    "SELECT user_id, purpose, binding_id FROM user_identities \
                      WHERE provider_id = ?1 AND issuer = ?2 AND subject = ?3",
                 )
                 .bind(&[
@@ -808,15 +837,15 @@ pub async fn resolve_or_create_login_account(
                     if acct.banned {
                         return Err(api_err(StatusCode::FORBIDDEN, "account banned"));
                     }
-                    return Ok(acct);
+                    return Ok((acct, r.binding_id));
                 }
             }
         }
-        worker::console_error!("user_identities insert failed: {e:?}");
+        worker::console_error!("atomic first-login insert failed: {err_detail}");
         return Err(internal_err());
     }
 
-    Ok(ResolvedAccount {
+    Ok((ResolvedAccount {
         user_id,
         account_do_key,
         display_name: ident.label.clone(),
@@ -828,7 +857,7 @@ pub async fn resolve_or_create_login_account(
         pref_version: 1,
         plan,
         banned,
-    })
+    }, binding_id))
 }
 
 /// Verify caller has recently authenticated (`auth_time <= 600s`) before linking identities.
@@ -936,7 +965,7 @@ pub async fn link_identity_atomic(
     ident: &VerifiedExternalIdentity,
     purpose: &str,
     caller_sid: Option<&str>,
-) -> Result<(), Response> {
+) -> Result<String, Response> {
     if !matches!(purpose, "login" | "payment") {
         return Err(api_err(StatusCode::BAD_REQUEST, "invalid identity purpose"));
     }
@@ -982,12 +1011,13 @@ pub async fn link_identity_atomic(
 
     // Guard the INSERT atomically against a concurrent unlink creating a pending outbox row
     // between the pre-check above and this commit.
+    let binding_id = uuid::Uuid::new_v4().to_string();
     let guarded_res = db
         .prepare(
             "INSERT INTO user_identities \
              (provider_id, issuer, subject, user_id, purpose, label, verified_email, \
-              assurance_level, assurance_method, assurance_verified_at, assurance_expires_at, created_at) \
-             SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12 \
+              assurance_level, assurance_method, assurance_verified_at, assurance_expires_at, created_at, binding_id) \
+             SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13 \
              WHERE NOT EXISTS ( \
                SELECT 1 FROM pending_unlink_revocations \
                WHERE user_id = ?4 AND provider_id = ?1 AND issuer = ?2 AND subject = ?3 \
@@ -1007,6 +1037,7 @@ pub async fn link_identity_atomic(
             opt_u64_js(verified_at),
             opt_u64_js(expires_at),
             (now as f64).into(),
+            binding_id.as_str().into(),
         ])
         .map_err(|_| internal_err())?
         .run()
@@ -1028,8 +1059,8 @@ pub async fn link_identity_atomic(
             db.prepare(
                 "INSERT INTO user_identities \
                  (provider_id, issuer, subject, user_id, purpose, label, verified_email, \
-                  assurance_level, assurance_method, assurance_verified_at, assurance_expires_at, created_at) \
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+                  assurance_level, assurance_method, assurance_verified_at, assurance_expires_at, created_at, binding_id) \
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
             )
             .bind(&[
                 ident.provider_id.as_str().into(),
@@ -1044,6 +1075,7 @@ pub async fn link_identity_atomic(
                 opt_u64_js(verified_at),
                 opt_u64_js(expires_at),
                 (now as f64).into(),
+                binding_id.as_str().into(),
             ])
             .map_err(|_| internal_err())?
             .run()
@@ -1063,7 +1095,7 @@ pub async fn link_identity_atomic(
         worker::console_error!("link_identity_atomic failed: {e:?}");
         return Err(internal_err());
     }
-    Ok(())
+    Ok(binding_id)
 }
 
 /// List all identities linked to `user_id`.
@@ -1073,6 +1105,7 @@ pub async fn list_user_identities(
 ) -> Result<Vec<IdentityView>, Response> {
     #[derive(Deserialize)]
     struct Row {
+        binding_id: String,
         provider_id: String,
         issuer: String,
         subject: String,
@@ -1088,7 +1121,7 @@ pub async fn list_user_identities(
     let db = st.env.d1(crate::D1_BINDING).map_err(|_| internal_err())?;
     let rows = db
         .prepare(
-            "SELECT provider_id, issuer, subject, purpose, label, verified_email, \
+            "SELECT binding_id, provider_id, issuer, subject, purpose, label, verified_email, \
              assurance_level, assurance_method, assurance_verified_at, assurance_expires_at, created_at \
              FROM user_identities WHERE user_id = ?1 ORDER BY created_at ASC",
         )
@@ -1106,6 +1139,7 @@ pub async fn list_user_identities(
     Ok(rows
         .into_iter()
         .map(|r| IdentityView {
+            binding_id: r.binding_id,
             provider_id: r.provider_id,
             issuer: r.issuer,
             subject: r.subject,
@@ -1193,6 +1227,7 @@ pub async fn rotate_session_on_identity_link(
     cookies: &Cookies,
     active: &ActiveSession,
     linked_ident: &VerifiedExternalIdentity,
+    linked_binding: String,
 ) -> Result<(), Response> {
     let cur_info = if let Some(sid) = active.sid.as_deref() {
         let info = do_client::do_session_info(&st.env, &active.do_key, sid)
@@ -1234,11 +1269,13 @@ pub async fn rotate_session_on_identity_link(
 
     let now = session::now_secs();
     let linked_strict = linked_ident.is_strict_age_verified(now);
-    let (auth_method, identity_key, assurance_level, strict_age_ok, preserved_auth_time) =
+    let linked_key = linked_ident.identity_key();
+    let (auth_method, identity_key, binding_id, assurance_level, strict_age_ok, preserved_auth_time) =
         if linked_strict {
             (
                 linked_ident.provider_id.as_str().to_string(),
-                linked_ident.identity_key(),
+                linked_key,
+                linked_binding,
                 AssuranceLevel::Verified18,
                 true,
                 None,
@@ -1254,6 +1291,7 @@ pub async fn rotate_session_on_identity_link(
             (
                 ci.auth_method,
                 ci.identity_key,
+                ci.binding_id,
                 best_assurance,
                 ci.strict_age_ok && best_assurance == AssuranceLevel::Verified18,
                 Some(ci.created_at),
@@ -1262,7 +1300,8 @@ pub async fn rotate_session_on_identity_link(
             // Legacy cutover cookie (`sid: None`) has no `strict_age_ok` OIDC provenance.
             (
                 linked_ident.provider_id.as_str().to_string(),
-                linked_ident.identity_key(),
+                linked_key,
+                linked_binding,
                 linked_ident.assurance_level,
                 false,
                 None,
@@ -1275,6 +1314,7 @@ pub async fn rotate_session_on_identity_link(
         &account,
         &auth_method,
         &identity_key,
+        &binding_id,
         assurance_level,
         strict_age_ok,
         preserved_auth_time,
@@ -1641,6 +1681,7 @@ pub async fn unlink_identity(
                 &account,
                 &fallback.provider_id,
                 &fallback_key,
+                &fallback.binding_id,
                 eff_assurance,
                 fallback_strict,
                 preserved_auth_time,
@@ -2072,6 +2113,7 @@ mod tests {
     #[test]
     fn unlink_rotation_enforces_live_policy_and_strict_18() {
         let github = IdentityView {
+                binding_id: String::new(),
             provider_id: "github".into(),
             issuer: "https://github.com".into(),
             subject: "gh-1".into(),
@@ -2085,6 +2127,7 @@ mod tests {
             created_at: 100,
         };
         let oidc_valid = IdentityView {
+                binding_id: String::new(),
             provider_id: "oidc_age_assurance".into(),
             issuer: "https://age.example.com".into(),
             subject: "age-2".into(),
@@ -2098,6 +2141,7 @@ mod tests {
             created_at: 200,
         };
         let oidc_expired = IdentityView {
+                binding_id: String::new(),
             assurance_expires_at: Some(999),
             ..oidc_valid.clone()
         };
@@ -2269,6 +2313,7 @@ mod tests {
         let legacy_sol = "4Nd1mBQtrMJVYVfKf2PJy9NZUZdTAsp7D4xWLs4gDB4T";
         let still_linked_identities = vec![
             IdentityView {
+                binding_id: String::new(),
                 provider_id: "siwe".into(),
                 issuer: "eip155:1".into(),
                 subject: legacy_evm.into(),
@@ -2282,6 +2327,7 @@ mod tests {
                 created_at: 1_700_000_000,
             },
             IdentityView {
+                binding_id: String::new(),
                 provider_id: "google".into(),
                 issuer: "https://accounts.google.com".into(),
                 subject: "sub-123".into(),
@@ -2418,5 +2464,69 @@ mod tests {
         assert!(!is_missing_pending_unlink_table_err(
             "D1_ERROR: no such table: user_identities"
         ));
+    }
+
+    #[tokio::test]
+    async fn atomic_first_login_batch_rolls_back_candidate_user_on_unique_conflict() {
+        use sqlx::{Connection as _, Row as _};
+
+        let mut db = crate::test_db::migrated_d1().await;
+
+        async fn run_first_login_batch(
+            db: &mut sqlx::SqliteConnection,
+            user_id: &str,
+            do_key: &str,
+            binding_id: &str,
+        ) -> Result<(), sqlx::Error> {
+            let mut tx = db.begin().await?;
+            sqlx::query(FIRST_LOGIN_INSERT_USER_SQL)
+                .bind(user_id)
+                .bind(do_key)
+                .bind(Some("Alice"))
+                .bind(Some("alice@example.com"))
+                .bind(1_700_000_000_i64)
+                .bind(1_700_000_000_i64)
+                .bind(Option::<&str>::None)
+                .bind(0_i64)
+                .execute(&mut *tx)
+                .await?;
+            sqlx::query(FIRST_LOGIN_INSERT_IDENTITY_SQL)
+                .bind("google")
+                .bind("https://accounts.google.com")
+                .bind("sub-concurrent-1")
+                .bind(user_id)
+                .bind(Some("Alice"))
+                .bind(Some("alice@example.com"))
+                .bind("none")
+                .bind(Option::<&str>::None)
+                .bind(Option::<i64>::None)
+                .bind(Option::<i64>::None)
+                .bind(1_700_000_000_i64)
+                .bind(binding_id)
+                .execute(&mut *tx)
+                .await?;
+            tx.commit().await
+        }
+
+        // Winning concurrent first login commits both users_v2 + user_identities.
+        run_first_login_batch(&mut db, "u-winner", "usr:u-winner", "bind-1")
+            .await
+            .expect("winning first login succeeds");
+
+        // Losing concurrent first login with a different candidate UUID hits the
+        // user_identities UNIQUE/PK constraint and rolls back its users_v2 row.
+        let err = run_first_login_batch(&mut db, "u-loser", "usr:u-loser", "bind-2")
+            .await
+            .expect_err("losing concurrent first login must fail on identity conflict");
+        let msg = err.to_string().to_lowercase();
+        assert!(msg.contains("unique") || msg.contains("constraint"));
+
+        // Verify zero orphan users_v2 row remains!
+        let rows = sqlx::query("SELECT id FROM users_v2 ORDER BY id")
+            .fetch_all(&mut db)
+            .await
+            .unwrap();
+        let ids: Vec<String> = rows.into_iter().map(|r| r.get("id")).collect();
+        assert_eq!(ids, vec!["u-winner".to_string()]);
     }
 }

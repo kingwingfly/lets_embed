@@ -30,6 +30,9 @@ pub mod solana;
 pub mod solana_link;
 pub mod types;
 
+#[cfg(test)]
+mod test_db;
+
 pub use account_do::UserAccount;
 pub use challenge_do::AuthChallengeDO;
 pub use policy_do::SitePolicyDO;

@@ -610,6 +610,104 @@ fn conservative_min_enforce_rev_and_grant_generation_bumps() {
     assert_eq!(compute_next_min_enforce_rev(&base, &toggled_blur, 5), (5, true));
 }
 
+#[test]
+fn server_side_grant_generation_blocks_recreate_consent_reactivation_and_overflow() {
+    use std::collections::HashMap;
+    use crate::settings::{
+        fold_policy_generations_from_document_json, prepare_safety_update_with_history,
+    };
+
+    // Seed high-water mark from a historical site_settings revision where slug "r18"
+    // had already reached grant_generation 50 (e.g. from pre-fix client value or many edits).
+    let mut hwm: HashMap<String, u64> = HashMap::new();
+    fold_policy_generations_from_document_json(
+        r#"{"schema_version":3,"policies":[{"id":"R18","grant_generation":50}]}"#,
+        &mut hwm,
+    );
+    assert_eq!(hwm.get("r18"), Some(&50));
+
+    // Current revision 6 has "r18" deleted.
+    let mut rev6_deleted = PublicSitePolicy {
+        schema_version: SITE_POLICY_SCHEMA_VERSION,
+        revision: 6,
+        min_enforce_rev: 6,
+        safety_enabled: true,
+        policies: Vec::new(),
+        ..PublicSitePolicy::fresh_bootstrap()
+    };
+    rev6_deleted.refresh_policy_digest();
+
+    // Admin recreates "r18" at revision 7 using a saved definition claiming grant_generation=50
+    // (or 9999) for DIFFERENT content. Server MUST ignore client value and allocate 51 (> 50).
+    let recreate_req = SaveSafetyReq {
+        revision: 6,
+        safety_enabled: true,
+        policies: vec![ContentPolicy {
+            id: "r18".into(),
+            grant_generation: 50,
+            enabled: true,
+            priority: 10,
+            name: "Recreated Different Content".into(),
+            preset: PlaceholderPreset::R18,
+            match_expr: "tag:blood >= 0.45".into(),
+            except_expr: None,
+            default_tag_min: 0.45,
+            action: PolicyAction::Block,
+            bypass: PolicyBypass {
+                include_switcher: true,
+                ..PolicyBypass::default()
+            },
+        }],
+        unclassified_mode: rev6_deleted.unclassified_mode,
+        fixed_blur_enabled: rev6_deleted.fixed_blur_enabled,
+        age_policy: rev6_deleted.age_policy,
+        age_gate_trigger: rev6_deleted.age_gate_trigger,
+        similarity: rev6_deleted.similarity,
+        geo: rev6_deleted.geo.clone(),
+        legal: rev6_deleted.legal.clone(),
+        confirm_policy_v3_migration: true,
+    };
+    let recreated =
+        prepare_safety_update_with_history(&rev6_deleted, &recreate_req, 7, &hwm).expect("recreate");
+    assert_eq!(recreated.next_policy.policies[0].grant_generation, 51);
+    assert_eq!(recreated.grant_high_water.get("r18"), Some(&51));
+
+    // A client sending a tampered grant_generation=999999 on a no-op save is ignored and keeps 51.
+    let mut spoofed_noop = recreate_req.clone();
+    spoofed_noop.revision = 7;
+    spoofed_noop.policies[0].grant_generation = 999_999;
+    let noop = prepare_safety_update_with_history(
+        &recreated.next_policy,
+        &spoofed_noop,
+        8,
+        &recreated.grant_high_water,
+    )
+    .expect("spoofed noop");
+    assert_eq!(noop.next_policy.policies[0].grant_generation, 51);
+    assert!(is_public_policy_unchanged(
+        &recreated.next_policy,
+        &noop.next_policy
+    ));
+
+    // Exhausted generation (u64::MAX) fails closed instead of saturating.
+    let mut maxed_hwm = recreated.grant_high_water.clone();
+    maxed_hwm.insert("r18".into(), u64::MAX);
+    let err = prepare_safety_update_with_history(&rev6_deleted, &recreate_req, 9, &maxed_hwm)
+        .expect_err("overflow on recreate must fail closed");
+    assert!(err.contains("overflow"));
+}
+
+#[test]
+fn accounts_summary_sql_excludes_expired_subscriptions() {
+    let sql = crate::handlers::overview::ACCOUNTS_SUMMARY_SQL;
+    assert!(sql.contains(
+        "plan = 'basic' AND (plan_period_end IS NULL OR plan_period_end > unixepoch())"
+    ));
+    assert!(sql.contains(
+        "plan = 'pro' AND (plan_period_end IS NULL OR plan_period_end > unixepoch())"
+    ));
+}
+
 // ---------------------------------------------------------------------------
 // 4. Two-Phase SitePolicyDO ACK Verification
 // ---------------------------------------------------------------------------
@@ -2023,4 +2121,74 @@ fn admin_accounts_revoke_scope_credit_validation_and_payment_offset_clamping() {
     .expect("DoAdminInspectResp with totals");
     assert_eq!(with_totals.total_sessions_count, Some(42));
     assert_eq!(with_totals.total_admin_events_count, Some(77));
+}
+
+#[test]
+fn policy_grant_high_water_folds_current_policies_and_diffs_minimal_writes() {
+    use std::collections::HashMap;
+    use crate::settings::{
+        diff_policy_grant_high_water, fold_policy_generations_from_policies,
+        prepare_safety_update_with_history,
+    };
+
+    let mut pol = compact_admin_safety_presets().into_iter().next().unwrap();
+    pol.id = "r18".into();
+    pol.grant_generation = 7;
+    pol.bypass.require_age_18 = false;
+
+    // 1. Folding loaded policies into persisted HWM preserves higher historical deleted slugs
+    //    and adds any loaded policy missing from persisted table.
+    let persisted = HashMap::from([("deleted_slug".to_string(), 50u64), ("r18".to_string(), 7u64)]);
+    let mut effective = persisted.clone();
+    fold_policy_generations_from_policies(&[pol.clone()], &mut effective);
+    assert_eq!(effective.get("deleted_slug"), Some(&50));
+    assert_eq!(effective.get("r18"), Some(&7));
+
+    // 2. Non-policy save (e.g. Geo edit) produces ZERO HWM diff writes.
+    let mut base = PublicSitePolicy {
+        schema_version: SITE_POLICY_SCHEMA_VERSION,
+        revision: 10,
+        min_enforce_rev: 10,
+        safety_enabled: true,
+        policies: vec![pol.clone()],
+        ..PublicSitePolicy::fresh_bootstrap()
+    };
+    base.refresh_policy_digest();
+
+    let mut geo_req = SaveSafetyReq {
+        revision: 10,
+        safety_enabled: base.safety_enabled,
+        policies: base.policies.clone(),
+        unclassified_mode: base.unclassified_mode,
+        fixed_blur_enabled: base.fixed_blur_enabled,
+        age_policy: base.age_policy,
+        age_gate_trigger: base.age_gate_trigger,
+        similarity: base.similarity,
+        geo: base.geo.clone(),
+        legal: base.legal.clone(),
+        confirm_policy_v3_migration: true,
+    };
+    geo_req.geo.blocked_countries = vec!["KP".into()];
+    let geo_upd = prepare_safety_update_with_history(&base, &geo_req, 11, &effective).unwrap();
+    assert!(
+        diff_policy_grant_high_water(&persisted, &geo_upd.grant_high_water).is_empty(),
+        "geo-only edit must not emit redundant policy_grant_generations upserts"
+    );
+
+    // 3. Tightening `r18` emits ONLY the single incremented slug (`deleted_slug` is NOT rewritten).
+    let mut tighten_req = geo_req.clone();
+    tighten_req.policies[0].default_tag_min = 0.60;
+    let tighten_upd =
+        prepare_safety_update_with_history(&base, &tighten_req, 11, &effective).unwrap();
+    assert_eq!(
+        diff_policy_grant_high_water(&persisted, &tighten_upd.grant_high_water),
+        vec![("r18".to_string(), 8u64)]
+    );
+
+    // 4. Healing case: if `r18` was missing from `persisted`, diff emits it so D1 catches up.
+    let missing_r18 = HashMap::from([("deleted_slug".to_string(), 50u64)]);
+    assert_eq!(
+        diff_policy_grant_high_water(&missing_r18, &geo_upd.grant_high_water),
+        vec![("r18".to_string(), 7u64)]
+    );
 }

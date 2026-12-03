@@ -10,11 +10,11 @@ use serde::{Deserialize, Serialize};
 //   POST /charge        ChargeReq -> 200 ChargeResp | 402 ChargeResp | 403
 //   POST /can-charge    ChargeReq -> 200 | 402 ChargeResp | 403
 //   POST /reserve       ChargeReq -> 200 HoldResp | 402 ChargeResp | 403
-//   POST /commit        HoldReq   -> 200
+//   POST /commit        HoldReq   -> 200 | 409 (hold unavailable)
 //   POST /release       HoldReq   -> 200
 //   POST /guest         GuestReq  -> 200 | 401 | 402
 //   POST /reserve-guest GuestReq  -> 200 HoldResp | 401 | 402
-//   POST /commit-guest  HoldReq   -> 200
+//   POST /commit-guest  HoldReq   -> 200 | 409 (hold unavailable)
 //   POST /release-guest HoldReq   -> 200
 //   POST /credit        CreditReq -> 200 BalanceResp
 //   GET  /status                  -> 200 StatusResp
@@ -274,18 +274,18 @@ pub struct LikedResp {
     pub liked: bool,
 }
 
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LikeRow {
     pub kind: String,
     pub target_id: i64,
     pub created_at: i64,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Serialize, Deserialize)]
 pub struct LikesResp {
     pub items: Vec<LikeRow>,
-    /// Pass back as `cursor` to fetch the next page (keyset on created_at).
-    pub next_cursor: Option<i64>,
+    /// Opaque composite keyset cursor `"<created_at>:<kind>:<target_id>"` for the next page.
+    pub next_cursor: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]

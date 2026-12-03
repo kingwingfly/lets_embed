@@ -1194,51 +1194,123 @@ pub fn compute_next_min_enforce_rev(
     }
 }
 
-/// Updates `grant_generation` on every policy in `new.policies` relative to `old.policies`.
+/// Server-authoritatively computes `grant_generation` on every policy in
+/// `new.policies` relative to `old.policies` and a persisted per-slug high-water
+/// mark map (`high_water`) that retains the highest generation ever issued for
+/// every slug across deletions.
 ///
-/// Advances `grant_generation` (`old.grant_generation.max(1) + 1`) whenever a
-/// policy changes what a saved opt-in (`include_switcher`) authorizes:
-/// selector (`match_expr`), exception (`except_expr`), threshold (`default_tag_min`),
-/// action (`Block <-> Blur`), re-enabling the policy or its switcher branch, or
-/// modifying any `require_*` / `exclude_*` bypass condition.
-///
-/// Never allows `grant_generation` to decrease below the previous generation.
-pub fn compute_next_grant_generations(old: &PublicSitePolicy, new: &mut PublicSitePolicy) {
+/// Security invariants:
+/// - Client-supplied `next_p.grant_generation` is completely ignored.
+/// - Deleting a policy slug and later recreating it always allocates a generation
+///   strictly greater than any previously issued generation for that slug (and at
+///   least `new.revision.max(1)`).
+/// - Fails closed with `Err(...)` if advancing a generation would overflow `u64::MAX`.
+/// - Updates `high_water` in place with every generation in `old` and `new` only
+///   after all policies validate without overflow.
+pub fn compute_next_grant_generations_checked(
+    old: &PublicSitePolicy,
+    new: &mut PublicSitePolicy,
+    high_water: &mut HashMap<String, u64>,
+) -> Result<(), String> {
     let prev_by_id: HashMap<&str, &ContentPolicy> = old
         .policies
         .iter()
         .map(|p| (p.id.as_str(), p))
         .collect();
 
-    for next_p in &mut new.policies {
-        let Some(&prev_p) = prev_by_id.get(next_p.id.as_str()) else {
-            // Monotonic floor using `new.revision`: if an admin deletes a policy slug
-            // and later recreates the same slug, its `grant_generation` jumps above any
-            // previously issued generation so stale user DO opt-ins never reactivate.
-            let fresh_floor = new.revision.max(1);
-            next_p.grant_generation = next_p.grant_generation.max(fresh_floor);
-            continue;
+    let mut effective_hwm = high_water.clone();
+    for prev_p in &old.policies {
+        let prev_gen = prev_p.grant_generation.max(1);
+        let entry = effective_hwm.entry(prev_p.id.clone()).or_insert(0);
+        if prev_gen > *entry {
+            *entry = prev_gen;
+        }
+    }
+
+    let fresh_floor = new.revision.max(1);
+    let mut planned: Vec<(String, u64)> = Vec::with_capacity(new.policies.len());
+
+    for next_p in &new.policies {
+        let recorded_hwm = effective_hwm.get(next_p.id.as_str()).copied().unwrap_or(0);
+        let assigned = match prev_by_id.get(next_p.id.as_str()) {
+            None => {
+                // Newly created or recreated after deletion: ignore client-supplied
+                // grant_generation and strictly exceed any previously issued generation
+                // for this slug so stored user opt-ins can never reactivate.
+                if recorded_hwm > 0 {
+                    let next_after_hwm = recorded_hwm.checked_add(1).ok_or_else(|| {
+                        format!(
+                            "Policy '{}' grant_generation overflow: high-water mark reached u64::MAX",
+                            next_p.id
+                        )
+                    })?;
+                    next_after_hwm.max(fresh_floor)
+                } else {
+                    fresh_floor
+                }
+            }
+            Some(&prev_p) => {
+                let base = prev_p.grant_generation.max(1);
+                let opt_in_scope_changed = prev_p.match_expr.trim() != next_p.match_expr.trim()
+                    || normalized_opt_expr(prev_p.except_expr.as_deref())
+                        != normalized_opt_expr(next_p.except_expr.as_deref())
+                    || prev_p.default_tag_min.to_bits() != next_p.default_tag_min.to_bits()
+                    || prev_p.action != next_p.action
+                    || (!prev_p.enabled && next_p.enabled)
+                    || (!prev_p.bypass.include_switcher && next_p.bypass.include_switcher)
+                    || prev_p.bypass.require_gallery_login != next_p.bypass.require_gallery_login
+                    || prev_p.bypass.require_age_18 != next_p.bypass.require_age_18
+                    || prev_p.bypass.require_current_terms != next_p.bypass.require_current_terms
+                    || prev_p.bypass.exclude_anonymous != next_p.bypass.exclude_anonymous
+                    || normalized_countries(&prev_p.bypass.exclude_countries)
+                        != normalized_countries(&next_p.bypass.exclude_countries);
+
+                if opt_in_scope_changed {
+                    let ceiling = base.max(recorded_hwm);
+                    ceiling.checked_add(1).ok_or_else(|| {
+                        format!(
+                            "Policy '{}' grant_generation overflow: generation reached u64::MAX",
+                            next_p.id
+                        )
+                    })?
+                } else {
+                    // Purely cosmetic edit: preserve server's active generation (ignoring client input).
+                    base
+                }
+            }
         };
+        planned.push((next_p.id.clone(), assigned));
+    }
 
-        let base = prev_p.grant_generation.max(1);
-        let opt_in_scope_changed = prev_p.match_expr.trim() != next_p.match_expr.trim()
-            || normalized_opt_expr(prev_p.except_expr.as_deref())
-                != normalized_opt_expr(next_p.except_expr.as_deref())
-            || prev_p.default_tag_min.to_bits() != next_p.default_tag_min.to_bits()
-            || prev_p.action != next_p.action
-            || (!prev_p.enabled && next_p.enabled)
-            || (!prev_p.bypass.include_switcher && next_p.bypass.include_switcher)
-            || prev_p.bypass.require_gallery_login != next_p.bypass.require_gallery_login
-            || prev_p.bypass.require_age_18 != next_p.bypass.require_age_18
-            || prev_p.bypass.require_current_terms != next_p.bypass.require_current_terms
-            || prev_p.bypass.exclude_anonymous != next_p.bypass.exclude_anonymous
-            || normalized_countries(&prev_p.bypass.exclude_countries)
-                != normalized_countries(&next_p.bypass.exclude_countries);
+    for (next_p, (id, assigned)) in new.policies.iter_mut().zip(planned) {
+        next_p.grant_generation = assigned;
+        let entry = effective_hwm.entry(id).or_insert(0);
+        if assigned > *entry {
+            *entry = assigned;
+        }
+    }
+    *high_water = effective_hwm;
+    Ok(())
+}
 
-        if opt_in_scope_changed {
-            next_p.grant_generation = base.saturating_add(1).max(next_p.grant_generation);
-        } else {
-            next_p.grant_generation = base.max(next_p.grant_generation);
+/// Updates `grant_generation` on every policy in `new.policies` relative to `old.policies`.
+///
+/// Server-authoritatively ignores client-supplied `grant_generation`. Callers with
+/// persisted deletion history should prefer [`compute_next_grant_generations_checked`].
+pub fn compute_next_grant_generations(old: &PublicSitePolicy, new: &mut PublicSitePolicy) {
+    let mut high_water = HashMap::new();
+    if compute_next_grant_generations_checked(old, new, &mut high_water).is_err() {
+        // Legacy infallible wrapper fallback: never trust client input, saturate only on u64::MAX.
+        let prev_by_id: HashMap<&str, &ContentPolicy> = old
+            .policies
+            .iter()
+            .map(|p| (p.id.as_str(), p))
+            .collect();
+        let fresh_floor = new.revision.max(1);
+        for next_p in &mut new.policies {
+            next_p.grant_generation = prev_by_id
+                .get(next_p.id.as_str())
+                .map_or(fresh_floor, |p| p.grant_generation.max(1).saturating_add(1));
         }
     }
 }
@@ -1983,5 +2055,85 @@ mod tests {
         };
         compute_next_grant_generations(&after_delete, &mut recreated);
         assert_eq!(recreated.policies[0].grant_generation, 6);
+    }
+
+    #[test]
+    fn grant_generation_ignores_client_values_retains_deleted_high_water_and_rejects_overflow() {
+        let mut hwm = HashMap::new();
+
+        // Client attempts to inject grant_generation=500 on fresh create at rev 2 -> ignored, gets 2.
+        let empty_rev1 = PublicSitePolicy {
+            revision: 1,
+            min_enforce_rev: 1,
+            policies: Vec::new(),
+            ..PublicSitePolicy::default()
+        };
+        let mut created = PublicSitePolicy {
+            revision: 2,
+            min_enforce_rev: 1,
+            policies: vec![ContentPolicy {
+                id: "r18".into(),
+                grant_generation: 500,
+                enabled: true,
+                priority: 10,
+                name: "R-18".into(),
+                preset: PlaceholderPreset::R18,
+                match_expr: "tag:explicit >= 0.45".into(),
+                except_expr: None,
+                default_tag_min: 0.45,
+                action: PolicyAction::Block,
+                bypass: PolicyBypass::default(),
+            }],
+            ..PublicSitePolicy::default()
+        };
+        compute_next_grant_generations_checked(&empty_rev1, &mut created, &mut hwm)
+            .expect("server allocation succeeds");
+        assert_eq!(created.policies[0].grant_generation, 2);
+        assert_eq!(hwm.get("r18"), Some(&2));
+
+        // Simulate legacy/previously issued high-water mark 500 for slug "r18" that was deleted at rev 3.
+        hwm.insert("r18".into(), 500);
+        let after_delete = PublicSitePolicy {
+            revision: 3,
+            min_enforce_rev: 3,
+            policies: Vec::new(),
+            ..PublicSitePolicy::default()
+        };
+        // Recreating "r18" at rev 4 from a saved definition claiming grant_generation=500 (or 1)
+        // MUST allocate 501 (> 500), never reusing 500 or falling back to rev 4.
+        let mut recreated = created.clone();
+        recreated.revision = 4;
+        recreated.policies[0].grant_generation = 500;
+        recreated.policies[0].match_expr = "tag:blood >= 0.45".into();
+        compute_next_grant_generations_checked(&after_delete, &mut recreated, &mut hwm)
+            .expect("recreate above hwm");
+        assert_eq!(recreated.policies[0].grant_generation, 501);
+        assert_eq!(hwm.get("r18"), Some(&501));
+
+        // Purely cosmetic edit ignores client's bogus grant_generation=9999 and preserves 501.
+        let mut cosmetic = recreated.clone();
+        cosmetic.revision = 5;
+        cosmetic.policies[0].name = "Renamed".into();
+        cosmetic.policies[0].grant_generation = 9_999;
+        compute_next_grant_generations_checked(&recreated, &mut cosmetic, &mut hwm)
+            .expect("cosmetic edit");
+        assert_eq!(cosmetic.policies[0].grant_generation, 501);
+
+        // Overflow at u64::MAX fails closed on both scope edit and recreate.
+        hwm.insert("r18".into(), u64::MAX);
+        let mut overflow_recreate = recreated.clone();
+        overflow_recreate.revision = 6;
+        let err = compute_next_grant_generations_checked(&after_delete, &mut overflow_recreate, &mut hwm)
+            .expect_err("recreate at u64::MAX must fail closed");
+        assert!(err.contains("overflow"));
+
+        let mut prev_max = recreated.clone();
+        prev_max.policies[0].grant_generation = u64::MAX;
+        let mut overflow_scope = prev_max.clone();
+        overflow_scope.revision = 7;
+        overflow_scope.policies[0].default_tag_min = 0.60;
+        let err = compute_next_grant_generations_checked(&prev_max, &mut overflow_scope, &mut hwm)
+            .expect_err("scope change at u64::MAX must fail closed");
+        assert!(err.contains("overflow"));
     }
 }

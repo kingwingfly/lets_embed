@@ -30,7 +30,8 @@ use crate::{
     settings::{
         ActivationOutcome, LEGACY_UNCLASSIFIED_NOTE, LoadedSettings, build_catalog_field_errors,
         compact_admin_safety_presets, ensure_v3_ready_for_non_safety_mutation,
-        ensure_v3_ready_for_safety_mutation, is_public_policy_unchanged, prepare_safety_update,
+        ensure_v3_ready_for_safety_mutation, is_public_policy_unchanged,
+        prepare_safety_update_with_history,
     },
 };
 
@@ -110,8 +111,27 @@ pub async fn save_safety(
         );
     }
 
-    let next_rev = req.revision.saturating_add(1);
-    let prepared = match prepare_safety_update(&loaded.doc.public, &req, next_rev) {
+    let Some(next_rev) = req.revision.checked_add(1) else {
+        return bad_request("Settings revision overflow");
+    };
+    let grant_hwm = match LoadedSettings::load_policy_grant_high_water(
+        &st.env,
+        &loaded.doc.public.policies,
+    )
+    .await
+    {
+        Ok(hwm) => hwm,
+        Err(e) => {
+            worker::console_error!("load policy_grant_generations failed: {e:?}");
+            return internal_error();
+        }
+    };
+    let prepared = match prepare_safety_update_with_history(
+        &loaded.doc.public,
+        &req,
+        next_rev,
+        &grant_hwm.effective,
+    ) {
         Ok(u) => u,
         Err(msg) => return bad_request(msg),
     };
@@ -175,7 +195,27 @@ pub async fn save_safety(
 
     loaded.doc.public = prepared.next_policy.clone();
 
-    match LoadedSettings::save_and_activate(&st.env, req.revision, &loaded.doc, editor).await {
+    let hwm_writes = match LoadedSettings::build_policy_grant_high_water_writes(
+        &st.env,
+        &grant_hwm.persisted,
+        &prepared.grant_high_water,
+    ) {
+        Ok(writes) => writes,
+        Err(e) => {
+            worker::console_error!("prepare policy_grant_generations writes failed: {e:?}");
+            return internal_error();
+        }
+    };
+
+    match LoadedSettings::save_and_activate_with_writes(
+        &st.env,
+        req.revision,
+        &loaded.doc,
+        editor,
+        hwm_writes,
+    )
+    .await
+    {
         Ok(Some(ActivationOutcome::Active {
             ack,
             min_enforce_rev,

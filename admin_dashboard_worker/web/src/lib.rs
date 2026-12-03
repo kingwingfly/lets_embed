@@ -95,13 +95,14 @@ pub fn AdminApp() -> impl IntoView {
     };
 
     // Hydrate root drafts ONLY when `!tab.dirty` so tab switches & cross-tab saves
-    // never overwrite unsaved edits. Always keep `revision` fresh to prevent stale-rev 409s.
+    // never overwrite unsaved edits. For dirty tabs, preserve base_revision whenever
+    // that tab's own section changed on the server so 409 conflict detection works.
     Effect::new(move |_| {
         if let Some(ov) = overview.get() {
             if !drafts.access.dirty.get_untracked() {
                 drafts.access.hydrate(&ov);
             } else {
-                drafts.access.revision.set(ov.revision);
+                drafts.access.sync_dirty_from_server(&ov);
             }
         }
     });
@@ -111,25 +112,25 @@ pub fn AdminApp() -> impl IntoView {
             if !drafts.safety.dirty.get_untracked() {
                 drafts.safety.hydrate(&cfg, true);
             } else {
-                drafts.safety.sync_revision(&cfg);
+                drafts.safety.sync_dirty_from_server(&cfg);
             }
 
             if !drafts.geo.dirty.get_untracked() {
                 drafts.geo.hydrate(&cfg);
             } else {
-                drafts.geo.revision.set(cfg.revision);
+                drafts.geo.sync_dirty_from_server(&cfg);
             }
 
             if !drafts.similarity.dirty.get_untracked() {
                 drafts.similarity.hydrate(&cfg);
             } else {
-                drafts.similarity.revision.set(cfg.revision);
+                drafts.similarity.sync_dirty_from_server(&cfg);
             }
 
             if !drafts.age_legal.dirty.get_untracked() {
                 drafts.age_legal.hydrate(&cfg);
             } else {
-                drafts.age_legal.revision.set(cfg.revision);
+                drafts.age_legal.sync_dirty_from_server(&cfg);
             }
         }
     });

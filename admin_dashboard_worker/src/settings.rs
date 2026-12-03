@@ -7,7 +7,7 @@
 //! keeping compatibility with `user_worker` billing/deposit lookups and
 //! `SitePolicyDO` cold-start bootstrapping.
 
-use std::collections::{BTreeSet, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 
 use search_types::{
     WD_VOCAB_DIGEST,
@@ -19,8 +19,8 @@ use serde_json::Value;
 use site_access::{
     AgeGateTrigger, AgeVerificationPolicy, AuthProviderId, AuthProviderPublicConfig, ChargeKind,
     ContentPolicy, GeoPolicy, LegalDocConfig, PublicSitePolicy, SITE_POLICY_SCHEMA_VERSION,
-    SimilarityDefaults, compute_next_grant_generations, compute_next_min_enforce_rev,
-    compute_policy_digest, compute_terms_digest, is_eth_address, is_sol_principal,
+    SimilarityDefaults, compute_next_min_enforce_rev, compute_policy_digest, compute_terms_digest,
+    is_eth_address, is_sol_principal, policy::compute_next_grant_generations_checked,
     validate_policy_set_with_mode,
 };
 use worker::{Env, Result};
@@ -339,6 +339,97 @@ pub struct ValidatedSafetyUpdate {
     pub all_post_tags: Vec<String>,
     pub all_authors: Vec<String>,
     pub field_refs: Vec<PolicyFieldCatalogRefs>,
+    /// Updated monotonic per-slug `grant_generation` high-water marks to persist in D1.
+    pub grant_high_water: HashMap<String, u64>,
+}
+
+/// Monotonic upsert SQL for `policy_grant_generations` (canonical decimal `u64` text).
+pub(crate) const POLICY_GRANT_HIGH_WATER_UPSERT_SQL: &str =
+    "INSERT INTO policy_grant_generations (policy_id, max_generation, updated_at) \
+     VALUES (?1, ?2, unixepoch()) \
+     ON CONFLICT(policy_id) DO UPDATE SET \
+       max_generation = CASE \
+         WHEN length(excluded.max_generation) > length(policy_grant_generations.max_generation) \
+           OR (length(excluded.max_generation) = length(policy_grant_generations.max_generation) \
+               AND excluded.max_generation > policy_grant_generations.max_generation) \
+         THEN excluded.max_generation \
+         ELSE policy_grant_generations.max_generation \
+       END, \
+       updated_at = unixepoch()";
+
+/// Folds `policies[].{id, grant_generation}` from an already-loaded [`ContentPolicy`]
+/// slice into `high_water` in memory (defense-in-depth without scanning `site_settings`).
+pub fn fold_policy_generations_from_policies(
+    policies: &[ContentPolicy],
+    high_water: &mut HashMap<String, u64>,
+) {
+    for pol in policies {
+        let id = pol.id.trim().to_ascii_lowercase();
+        if id.is_empty() {
+            continue;
+        }
+        let gen_val = pol.grant_generation.max(1);
+        let entry = high_water.entry(id).or_insert(0);
+        if gen_val > *entry {
+            *entry = gen_val;
+        }
+    }
+}
+
+/// Returns only the sorted `(policy_id, max_generation)` entries that are newly added
+/// or strictly increased relative to `persisted`, so saves without policy generation
+/// changes emit zero redundant D1 upserts.
+pub fn diff_policy_grant_high_water(
+    persisted: &HashMap<String, u64>,
+    updated: &HashMap<String, u64>,
+) -> Vec<(String, u64)> {
+    let mut changed = Vec::new();
+    for (policy_id, &raw_gen) in updated {
+        let id = policy_id.trim().to_ascii_lowercase();
+        if id.is_empty() {
+            continue;
+        }
+        let next_gen = raw_gen.max(1);
+        if persisted.get(&id).copied().unwrap_or(0) < next_gen {
+            changed.push((id, next_gen));
+        }
+    }
+    changed.sort_by(|a, b| a.0.cmp(&b.0));
+    changed
+}
+
+/// Folds any `policies[].{id, grant_generation}` entries found in a persisted
+/// `site_settings.document` JSON string into `high_water` (used by unit tests and
+/// legacy JSON helpers).
+#[cfg(test)]
+pub fn fold_policy_generations_from_document_json(
+    raw_json: &str,
+    high_water: &mut HashMap<String, u64>,
+) {
+    let Ok(Value::Object(obj)) = serde_json::from_str::<Value>(raw_json) else {
+        return;
+    };
+    let Some(Value::Array(policies)) = obj.get("policies") else {
+        return;
+    };
+    for item in policies {
+        let Some(id_raw) = item.get("id").and_then(Value::as_str) else {
+            continue;
+        };
+        let id = id_raw.trim().to_ascii_lowercase();
+        if id.is_empty() {
+            continue;
+        }
+        let gen_val = item
+            .get("grant_generation")
+            .and_then(Value::as_u64)
+            .unwrap_or(1)
+            .max(1);
+        let entry = high_water.entry(id).or_insert(0);
+        if gen_val > *entry {
+            *entry = gen_val;
+        }
+    }
 }
 
 /// Converts unknown `post_tag` and `author` names returned by
@@ -420,21 +511,13 @@ pub fn build_catalog_field_errors(
     errors
 }
 
-/// Validates and applies a Policy v3 `/admin/api/safety` update against `prev`:
-/// - Normalizes policy slugs, expressions, and ISO-3166 country exclusions
-/// - Enforces all Policy v3 invariants via [`site_access::validate_policy_set_with_mode`]
-///   (`Block`/`Blur` only, rejects `Block + include_click`, rejects `require_age_18` while
-///   `age_policy == Off`, validates every `tag:<name>` against the 10,861-tag WD-Tagger v3
-///   vocabulary even inside `NOT` and `except_expr`, enforces hundredths `0.01..=1.00`,
-///   16 policies / 32 terms per policy / depth 6 / 128 total terms)
-/// - Computes conservative `grant_generation` (`compute_next_grant_generations`) and
-///   conservative `min_enforce_rev` (`compute_next_min_enforce_rev`)
-/// - Stamps `schema_version = 3`, `vocab_digest = WD_VOCAB_DIGEST`, and canonical `policy_digest`
-/// - Collects all `post_tag:` and `author:` refs via [`search_types::safety::collect_catalog_refs`]
-pub fn prepare_safety_update(
+/// Validates and applies a Policy v3 `/admin/api/safety` update against `prev`
+/// using server-persisted per-slug `grant_generation` high-water marks.
+pub fn prepare_safety_update_with_history(
     prev: &PublicSitePolicy,
     req: &SaveSafetyReq,
     new_revision: u64,
+    existing_high_water: &HashMap<String, u64>,
 ) -> std::result::Result<ValidatedSafetyUpdate, String> {
     // 1. Validate similarity thresholds via search_types helper.
     validate_min_similarity(Some(req.similarity.dinov3_min))
@@ -474,6 +557,8 @@ pub fn prepare_safety_update(
     };
 
     // 4. Normalize policies (slug trim/lowercase, expr trim, country normalization).
+    //    Client-supplied `grant_generation` is deliberately ignored and allocated
+    //    server-side in step 7 via `compute_next_grant_generations_checked`.
     let mut normalized_policies = Vec::with_capacity(req.policies.len());
     for pol in &req.policies {
         let id = pol.id.trim().to_ascii_lowercase();
@@ -498,7 +583,7 @@ pub fn prepare_safety_update(
 
         normalized_policies.push(ContentPolicy {
             id,
-            grant_generation: pol.grant_generation.max(1),
+            grant_generation: 1,
             enabled: pol.enabled,
             priority: pol.priority,
             name,
@@ -543,8 +628,9 @@ pub fn prepare_safety_update(
         enabled_providers,
     };
 
-    // 7. Compute conservative `grant_generation` and `min_enforce_rev`, then stamp digest.
-    compute_next_grant_generations(prev, &mut next_policy);
+    // 7. Server-authoritatively allocate `grant_generation` and conservative `min_enforce_rev`, then stamp digest.
+    let mut grant_high_water = existing_high_water.clone();
+    compute_next_grant_generations_checked(prev, &mut next_policy, &mut grant_high_water)?;
     let (min_enforce_rev, tightened) = compute_next_min_enforce_rev(prev, &next_policy, new_revision);
     next_policy.min_enforce_rev = min_enforce_rev;
     next_policy.refresh_policy_digest();
@@ -602,7 +688,17 @@ pub fn prepare_safety_update(
         all_post_tags: all_post_tags.into_iter().collect(),
         all_authors: all_authors.into_iter().collect(),
         field_refs,
+        grant_high_water,
     })
+}
+
+/// Convenience wrapper for single-step validation without external deletion history.
+pub fn prepare_safety_update(
+    prev: &PublicSitePolicy,
+    req: &SaveSafetyReq,
+    new_revision: u64,
+) -> std::result::Result<ValidatedSafetyUpdate, String> {
+    prepare_safety_update_with_history(prev, req, new_revision, &HashMap::new())
 }
 
 /// Validates provider updates against active [`AgeVerificationPolicy`] (Strict 18+ H7)
@@ -1039,6 +1135,14 @@ pub fn decode_site_settings_document(
     Ok((SiteSettingsDocument { access, public }, Some(notice)))
 }
 
+#[derive(Debug, Clone, Default)]
+pub struct PolicyGrantHighWater {
+    /// Rows currently persisted in D1 `policy_grant_generations` (used to diff minimal writes).
+    pub persisted: HashMap<String, u64>,
+    /// Effective high-water marks combining `persisted` with the currently loaded policies.
+    pub effective: HashMap<String, u64>,
+}
+
 impl LoadedSettings {
     pub async fn load(env: &Env) -> Result<Self> {
         #[derive(Deserialize)]
@@ -1075,6 +1179,82 @@ impl LoadedSettings {
         })
     }
 
+    /// Loads server-authoritative per-slug `grant_generation` high-water marks from
+    /// `policy_grant_generations` (backfilled once by D1 migration 0014) and folds
+    /// `current_policies` in memory as defense-in-depth, avoiding any runtime full-table
+    /// scan of `site_settings`.
+    pub async fn load_policy_grant_high_water(
+        env: &Env,
+        current_policies: &[ContentPolicy],
+    ) -> Result<PolicyGrantHighWater> {
+        #[derive(Deserialize)]
+        struct HwmRow {
+            policy_id: String,
+            max_generation: String,
+        }
+
+        let db = env.d1(D1_BINDING)?;
+        let mut persisted: HashMap<String, u64> = HashMap::new();
+
+        let hwm_res = db
+            .prepare("SELECT policy_id, max_generation FROM policy_grant_generations")
+            .all()
+            .await?;
+        if !hwm_res.success() {
+            return Err(worker::Error::RustError(
+                hwm_res
+                    .error()
+                    .unwrap_or_else(|| "policy_grant_generations query failed".into()),
+            ));
+        }
+        for row in hwm_res.results::<HwmRow>()? {
+            let id = row.policy_id.trim().to_ascii_lowercase();
+            if id.is_empty() {
+                continue;
+            }
+            let parsed = row.max_generation.trim().parse::<u64>().map_err(|e| {
+                worker::Error::RustError(format!(
+                    "corrupt policy_grant_generations value '{}' for '{}': {e}",
+                    row.max_generation, id
+                ))
+            })?;
+            let entry = persisted.entry(id).or_insert(0);
+            if parsed > *entry {
+                *entry = parsed;
+            }
+        }
+
+        let mut effective = persisted.clone();
+        fold_policy_generations_from_policies(current_policies, &mut effective);
+
+        Ok(PolicyGrantHighWater {
+            persisted,
+            effective,
+        })
+    }
+
+    /// Builds atomic D1 statements persisting ONLY newly added or strictly increased
+    /// per-slug `grant_generation` high-water marks in `policy_grant_generations`.
+    pub fn build_policy_grant_high_water_writes(
+        env: &Env,
+        persisted: &HashMap<String, u64>,
+        updated: &HashMap<String, u64>,
+    ) -> Result<Vec<worker::D1PreparedStatement>> {
+        let changed = diff_policy_grant_high_water(persisted, updated);
+        if changed.is_empty() {
+            return Ok(Vec::new());
+        }
+        let db = env.d1(D1_BINDING)?;
+        let mut stmts = Vec::with_capacity(changed.len());
+        for (policy_id, gen_val) in changed {
+            stmts.push(
+                db.prepare(POLICY_GRANT_HIGH_WATER_UPSERT_SQL)
+                    .bind(&[policy_id.as_str().into(), gen_val.to_string().into()])?,
+            );
+        }
+        Ok(stmts)
+    }
+
     /// Phase 1 of Two-Phase Activation:
     /// Atomically commits `doc` at `expected_revision + 1` in D1 with
     /// `activation_status = 'pending_do_ack'` alongside any extra revision-scoped
@@ -1090,7 +1270,9 @@ impl LoadedSettings {
         editor: &str,
         extra_writes: Vec<worker::D1PreparedStatement>,
     ) -> Result<Option<(u64, PublicSitePolicy, String)>> {
-        let new_revision = expected_revision.saturating_add(1);
+        let new_revision = expected_revision
+            .checked_add(1)
+            .ok_or_else(|| worker::Error::RustError("site_settings revision overflow".into()))?;
         let mut to_store = doc.clone();
         to_store.public.schema_version = SITE_POLICY_SCHEMA_VERSION;
         to_store.public.revision = new_revision;
@@ -1192,14 +1374,10 @@ impl LoadedSettings {
     /// `(revision, policy_digest)` acknowledgement from `SitePolicyDO`.
     pub async fn mark_revision_active(env: &Env, revision: u64) -> Result<()> {
         let db = env.d1(D1_BINDING)?;
-        db.prepare(
-            "UPDATE site_settings \
-             SET activation_status = 'active' \
-             WHERE revision = ?",
-        )
-        .bind(&[(revision as f64).into()])?
-        .run()
-        .await?;
+        db.prepare(include_str!("activate_revision.sql"))
+            .bind(&[(revision as f64).into()])?
+            .run()
+            .await?;
         Ok(())
     }
 
@@ -1251,6 +1429,25 @@ impl LoadedSettings {
         }
     }
 
+    /// Two-Phase Activation helper with additional revision-scoped D1 writes
+    /// committed atomically in the same batch as `site_settings`.
+    pub async fn save_and_activate_with_writes(
+        env: &Env,
+        expected_revision: u64,
+        doc: &SiteSettingsDocument,
+        editor: &str,
+        extra_writes: Vec<worker::D1PreparedStatement>,
+    ) -> Result<Option<ActivationOutcome>> {
+        let Some((_new_revision, public, digest)) =
+            Self::save_d1_cas_pending_with_writes(env, expected_revision, doc, editor, extra_writes)
+                .await?
+        else {
+            return Ok(None);
+        };
+        let outcome = Self::activate_saved_revision(env, &public, &digest).await?;
+        Ok(Some(outcome))
+    }
+
     /// Two-Phase Activation helper:
     /// 1. Saves D1 CAS revision with `activation_status = 'pending_do_ack'`
     /// 2. Activates on `SitePolicyDO` and transitions to `'active'` ONLY on exact `(rev, digest)` ACK.
@@ -1260,13 +1457,7 @@ impl LoadedSettings {
         doc: &SiteSettingsDocument,
         editor: &str,
     ) -> Result<Option<ActivationOutcome>> {
-        let Some((_new_revision, public, digest)) =
-            Self::save_d1_cas_pending(env, expected_revision, doc, editor).await?
-        else {
-            return Ok(None);
-        };
-        let outcome = Self::activate_saved_revision(env, &public, &digest).await?;
-        Ok(Some(outcome))
+        Self::save_and_activate_with_writes(env, expected_revision, doc, editor, Vec::new()).await
     }
 
     /// Idempotent retry for an already-loaded Policy v3 revision (`POST /admin/api/policy/retry-activation`).

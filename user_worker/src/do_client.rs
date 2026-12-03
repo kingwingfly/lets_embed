@@ -24,6 +24,8 @@ pub struct SessionIssueReq {
     pub sid: String,
     pub auth_method: String,
     pub identity_key: String,
+    #[serde(default)]
+    pub binding_id: String,
     pub assurance_level: AssuranceLevel,
     pub strict_age_ok: bool,
     pub expires_at: u64,
@@ -84,6 +86,8 @@ pub struct SessionInfoResp {
     pub sid: String,
     pub auth_method: String,
     pub identity_key: String,
+    #[serde(default)]
+    pub binding_id: String,
     pub assurance_level: AssuranceLevel,
     pub strict_age_ok: bool,
     pub created_at: u64,
@@ -115,7 +119,7 @@ pub enum DoPrefsUpdateOutcome {
 pub struct TermsAcceptReq {
     pub terms_version: u32,
     pub terms_digest: String,
-    pub accepted_at: u64,
+    pub accepted_at: Option<u64>,
     #[serde(default)]
     pub self_attestation: Option<bool>,
     #[serde(default)]
@@ -187,6 +191,8 @@ pub struct MergePreviewDoResp {
     pub banned: bool,
     pub suspended: bool,
     pub merged_into: Option<String>,
+    #[serde(default)]
+    pub drained_merge_id: Option<String>,
     pub credits: MergeCreditBreakdown,
 }
 
@@ -202,6 +208,19 @@ pub struct MergeDrainDoResp {
     pub merge_id: String,
     pub credits: MergeCreditBreakdown,
     pub total_views_transferred: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MergeDrainRejectResp {
+    pub error: String,
+    pub permanent: bool,
+}
+
+#[derive(Debug, Clone)]
+pub enum MergeDrainOutcome {
+    Drained(MergeDrainDoResp),
+    PermanentReject(String),
+    TransientErr(String),
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -526,19 +545,27 @@ pub async fn do_merge_preview(
     resp.json().await
 }
 
+pub fn classify_merge_drain_http_error(code: u16, body: &str) -> MergeDrainOutcome {
+    if matches!(code, 403 | 409 | 410)
+        && let Ok(rej) = serde_json::from_str::<MergeDrainRejectResp>(body)
+        && rej.permanent
+    {
+        return MergeDrainOutcome::PermanentReject(rej.error);
+    }
+    MergeDrainOutcome::TransientErr(format!("do merge-drain failed ({code}): {body}"))
+}
+
 pub async fn do_merge_drain(
     env: &Env,
     do_key: &str,
     req: &MergeDrainDoReq,
-) -> Result<MergeDrainDoResp> {
+) -> Result<MergeDrainOutcome> {
     let mut resp = call_do(env, do_key, Method::Post, "/merge-drain", Some(req)).await?;
     match resp.status_code() {
-        200 => resp.json().await,
+        200 => Ok(MergeDrainOutcome::Drained(resp.json().await?)),
         code => {
-            let msg = resp.text().await.unwrap_or_default();
-            Err(worker::Error::RustError(format!(
-                "do merge-drain failed ({code}): {msg}"
-            )))
+            let body = resp.text().await.unwrap_or_default();
+            Ok(classify_merge_drain_http_error(code, &body))
         }
     }
 }

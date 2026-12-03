@@ -23,6 +23,16 @@ struct Ingress {
     policy_aud: String,
 }
 
+#[cfg(feature = "validate-jwt")]
+fn verify_access_assertion(headers: &http::HeaderMap, policy_aud: &str) -> Result<()> {
+    let jwt = headers.get("Cf-Access-Jwt-Assertion").ok_or_else(|| {
+        tracing::info!(reason = "no token", "reject");
+        Error::explain(ErrorType::HTTPStatus(403), "forbidden")
+    })?;
+    jwt::verify(jwt.as_bytes(), policy_aud)
+        .map_err(|e| Error::because(ErrorType::HTTPStatus(403), "forbidden", e))
+}
+
 #[async_trait]
 impl ProxyHttp for Ingress {
     type CTX = ();
@@ -43,17 +53,7 @@ impl ProxyHttp for Ingress {
     where
         Self::CTX: Send + Sync,
     {
-        let Some(jwt) = session
-            .get_header("Cf-Access-Jwt-Assertion")
-            .map(|value| value.as_bytes())
-        else {
-            tracing::info!(reason = "no token", "reject");
-            return Ok(true);
-        };
-
-        jwt::verify(jwt, &self.policy_aud)
-            .map_err(|e| Error::because(ErrorType::HTTPStatus(403), "forbidden", e))?;
-
+        verify_access_assertion(&session.req_header().headers, &self.policy_aud)?;
         Ok(false)
     }
 
@@ -264,6 +264,13 @@ fn main() -> ExitCode {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(feature = "validate-jwt")]
+    #[test]
+    fn missing_access_assertion_returns_http_403() {
+        let err = verify_access_assertion(&http::HeaderMap::new(), "app").unwrap_err();
+        assert_eq!(err.etype(), &ErrorType::HTTPStatus(403));
+    }
 
     fn decide_ok_get(
         path: &str,

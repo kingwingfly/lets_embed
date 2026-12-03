@@ -20,7 +20,7 @@ use axum::{
 use futures::future::join_all;
 use serde::Deserialize;
 use site_access::AuthProviderId;
-use worker::wasm_bindgen::JsValue;
+use worker::{D1Database, wasm_bindgen::JsValue};
 
 use crate::{
     AppState, D1_BINDING,
@@ -34,7 +34,8 @@ use crate::{
     do_client::{self, DoAdminPlanReq, DoCallOutcome, DoCreditReq, DoInspectOutcome},
     handlers::{
         bad_request, conflict, guard_mutation, guard_read, internal_error, not_found,
-        overview::load_accounts_summary,
+        overview::load_accounts_summary, query_rows,
+        reports::{ReportFilter, load_reports},
     },
     security::AdminIdentity,
     settings::{MAX_VALUE, PLAN_IDS},
@@ -245,14 +246,13 @@ async fn lookup_user_key(
 }
 
 async fn load_identities_for_users(
-    env: &worker::Env,
+    db: &D1Database,
     user_ids: &[String],
 ) -> worker::Result<HashMap<String, Vec<IdentitySummary>>> {
     let mut map: HashMap<String, Vec<IdentitySummary>> = HashMap::new();
     if user_ids.is_empty() {
         return Ok(map);
     }
-    let db = env.d1(D1_BINDING)?;
     let placeholders = vec!["?"; user_ids.len()].join(",");
     let sql = format!(
         "SELECT user_id, provider_id, issuer, subject, purpose, label, verified_email, \
@@ -260,12 +260,7 @@ async fn load_identities_for_users(
          FROM user_identities WHERE user_id IN ({placeholders}) ORDER BY created_at ASC"
     );
     let binds: Vec<JsValue> = user_ids.iter().map(|id| id.as_str().into()).collect();
-    let rows = db
-        .prepare(&sql)
-        .bind(&binds)?
-        .all()
-        .await?
-        .results::<IdentityDbRow>()?;
+    let rows = query_rows::<IdentityDbRow>(db, &sql, &binds).await?;
     for r in rows {
         map.entry(r.user_id).or_default().push(IdentitySummary {
             provider_id: r.provider_id,
@@ -348,16 +343,24 @@ pub async fn list_accounts(
         }
     }
     match plan {
-        "paid" => clauses.push("u.plan IS NOT NULL AND u.plan != ''"),
+        "paid" => clauses.push(
+            "u.plan IS NOT NULL AND u.plan != '' AND (u.plan_period_end IS NULL OR u.plan_period_end > unixepoch())",
+        ),
         "pro" => {
-            clauses.push("u.plan = ?");
+            clauses.push(
+                "u.plan = ? AND (u.plan_period_end IS NULL OR u.plan_period_end > unixepoch())",
+            );
             binds.push("pro".to_string());
         }
         "basic" => {
-            clauses.push("u.plan = ?");
+            clauses.push(
+                "u.plan = ? AND (u.plan_period_end IS NULL OR u.plan_period_end > unixepoch())",
+            );
             binds.push("basic".to_string());
         }
-        "none" => clauses.push("(u.plan IS NULL OR u.plan = '')"),
+        "none" => clauses.push(
+            "(u.plan IS NULL OR u.plan = '' OR (u.plan_period_end IS NOT NULL AND u.plan_period_end <= unixepoch()))",
+        ),
         _ => {}
     }
     match status {
@@ -425,7 +428,8 @@ pub async fn list_accounts(
     let list_sql = format!(
         "SELECT \
            u.id, u.account_do_key, u.display_name, u.email, u.created_at, u.last_login, \
-           u.plan, u.banned, u.merged_into, u.terms_version_accepted, u.terms_accepted_at, \
+           CASE WHEN u.plan IS NOT NULL AND u.plan != '' AND (u.plan_period_end IS NULL OR u.plan_period_end > unixepoch()) THEN u.plan ELSE NULL END AS plan, \
+           u.banned, u.merged_into, u.terms_version_accepted, u.terms_accepted_at, \
            COALESCE((SELECT COUNT(*) FROM payments p WHERE p.status = 'credited' AND (p.address = u.id OR p.address = u.account_do_key)), 0) AS topup_count, \
            CAST(COALESCE((SELECT SUM(p.points) FROM payments p WHERE p.status = 'credited' AND (p.address = u.id OR p.address = u.account_do_key)), 0) AS TEXT) AS topup_points, \
            COALESCE((SELECT COUNT(*) FROM likes l WHERE l.address = u.id OR l.address = u.account_do_key), 0) AS like_count \
@@ -508,11 +512,11 @@ pub async fn list_accounts(
     }
 
     let user_ids: Vec<String> = paired.iter().map(|(r, _)| r.id.clone()).collect();
-    let mut identities_map = match load_identities_for_users(&st.env, &user_ids).await {
+    let mut identities_map = match load_identities_for_users(&db, &user_ids).await {
         Ok(m) => m,
         Err(e) => {
             worker::console_error!("identities query failed: {e:?}");
-            HashMap::new()
+            return internal_error();
         }
     };
 
@@ -559,7 +563,13 @@ pub async fn list_accounts(
         if let Some(found) = accounts.iter().find(|a| a.id == target_id) {
             Some(found.clone())
         } else {
-            load_single_account(&st.env, target_id).await.ok().flatten()
+            match load_single_account(&st.env, target_id).await {
+                Ok(account) => account,
+                Err(e) => {
+                    worker::console_error!("selected account query failed: {e:?}");
+                    return internal_error();
+                }
+            }
         }
     } else {
         None
@@ -587,7 +597,8 @@ async fn load_single_account(
         .prepare(
             "SELECT \
                u.id, u.account_do_key, u.display_name, u.email, u.created_at, u.last_login, \
-               u.plan, u.banned, u.merged_into, u.terms_version_accepted, u.terms_accepted_at, \
+               CASE WHEN u.plan IS NOT NULL AND u.plan != '' AND (u.plan_period_end IS NULL OR u.plan_period_end > unixepoch()) THEN u.plan ELSE NULL END AS plan, \
+               u.banned, u.merged_into, u.terms_version_accepted, u.terms_accepted_at, \
                COALESCE((SELECT COUNT(*) FROM payments p WHERE p.status = 'credited' AND (p.address = u.id OR p.address = u.account_do_key)), 0) AS topup_count, \
                CAST(COALESCE((SELECT SUM(p.points) FROM payments p WHERE p.status = 'credited' AND (p.address = u.id OR p.address = u.account_do_key)), 0) AS TEXT) AS topup_points, \
                COALESCE((SELECT COUNT(*) FROM likes l WHERE l.address = u.id OR l.address = u.account_do_key), 0) AS like_count \
@@ -600,9 +611,7 @@ async fn load_single_account(
     let Some(r) = row else {
         return Ok(None);
     };
-    let mut id_map = load_identities_for_users(env, std::slice::from_ref(&r.id))
-        .await
-        .unwrap_or_default();
+    let mut id_map = load_identities_for_users(&db, std::slice::from_ref(&r.id)).await?;
     let live_status = do_client::user_status_readonly(env, &r.account_do_key).await.ok();
     let live_plan = live_status
         .as_ref()
@@ -636,6 +645,51 @@ async fn load_single_account(
     }))
 }
 
+#[derive(Deserialize)]
+struct LikeKindRow {
+    kind: String,
+    cnt: i64,
+}
+
+#[derive(Debug)]
+struct AccountHistory {
+    identities: Vec<IdentitySummary>,
+    likes: LikesBreakdown,
+    payments: Vec<PaymentRecordResp>,
+    merges: Vec<AccountMergeRecord>,
+    reports: Vec<ContentReportItem>,
+}
+
+impl AccountHistory {
+    fn from_reads(
+        user_id: &str,
+        identities: worker::Result<HashMap<String, Vec<IdentitySummary>>>,
+        like_counts: worker::Result<Vec<LikeKindRow>>,
+        payments: worker::Result<Vec<PaymentRecordResp>>,
+        merges: worker::Result<Vec<AccountMergeRecord>>,
+        reports: worker::Result<Vec<ContentReportItem>>,
+    ) -> Result<Self, (&'static str, worker::Error)> {
+        let mut identities = identities.map_err(|e| ("identities", e))?;
+        let mut likes = LikesBreakdown::default();
+        for row in like_counts.map_err(|e| ("likes", e))? {
+            match row.kind.as_str() {
+                "post" => likes.post = row.cnt.max(0),
+                "image" => likes.image = row.cnt.max(0),
+                "video" => likes.video = row.cnt.max(0),
+                _ => {}
+            }
+        }
+        likes.total = likes.post + likes.image + likes.video;
+        Ok(Self {
+            identities: identities.remove(user_id).unwrap_or_default(),
+            likes,
+            payments: payments.map_err(|e| ("payments", e))?,
+            merges: merges.map_err(|e| ("merges", e))?,
+            reports: reports.map_err(|e| ("reports", e))?,
+        })
+    }
+}
+
 #[worker::send]
 pub async fn get_account_detail(
     State(st): State<AppState>,
@@ -663,7 +717,8 @@ pub async fn get_account_detail(
         .prepare(
             "SELECT \
                u.id, u.account_do_key, u.display_name, u.email, u.created_at, u.last_login, \
-               u.plan, u.banned, u.merged_into, u.terms_version_accepted, u.terms_accepted_at, \
+               CASE WHEN u.plan IS NOT NULL AND u.plan != '' AND (u.plan_period_end IS NULL OR u.plan_period_end > unixepoch()) THEN u.plan ELSE NULL END AS plan, \
+               u.banned, u.merged_into, u.terms_version_accepted, u.terms_accepted_at, \
                COALESCE((SELECT COUNT(*) FROM payments p WHERE p.status = 'credited' AND (p.address = u.id OR p.address = u.account_do_key)), 0) AS topup_count, \
                CAST(COALESCE((SELECT SUM(p.points) FROM payments p WHERE p.status = 'credited' AND (p.address = u.id OR p.address = u.account_do_key)), 0) AS TEXT) AS topup_points, \
                COALESCE((SELECT COUNT(*) FROM likes l WHERE l.address = u.id OR l.address = u.account_do_key), 0) AS like_count \
@@ -686,140 +741,58 @@ pub async fn get_account_detail(
         }
     };
 
-    let uid = user_row.id.clone();
-    let do_key = user_row.account_do_key.clone();
-    let env = &st.env;
-
-    #[derive(Deserialize)]
-    struct LikeKindRow {
-        kind: String,
-        cnt: i64,
-    }
-
-    let identities_fut = load_identities_for_users(env, std::slice::from_ref(&uid));
-
-    let likes_fut = async {
-        let Ok(db) = env.d1(D1_BINDING) else {
-            return LikesBreakdown::default();
-        };
-        let Ok(stmt) = db
-            .prepare(
-                "SELECT kind, COUNT(*) AS cnt FROM likes \
-                 WHERE address = ? OR address = ? GROUP BY kind",
-            )
-            .bind(&[uid.as_str().into(), do_key.as_str().into()])
-        else {
-            return LikesBreakdown::default();
-        };
-        let rows = stmt
-            .all()
-            .await
-            .and_then(|r| r.results::<LikeKindRow>())
-            .unwrap_or_default();
-        let mut out = LikesBreakdown::default();
-        for row in rows {
-            match row.kind.as_str() {
-                "post" => out.post = row.cnt.max(0),
-                "image" => out.image = row.cnt.max(0),
-                "video" => out.video = row.cnt.max(0),
-                _ => {}
-            }
-        }
-        out.total = out.post + out.image + out.video;
-        out
-    };
-
-    let payments_fut = async {
-        let Ok(db) = env.d1(D1_BINDING) else {
-            return Vec::new();
-        };
-        let Ok(stmt) = db
-            .prepare(
-                "SELECT p.tx_hash, p.address, u.id AS user_id, u.display_name, \
-                        p.chain, p.token, p.amount, CAST(p.points AS TEXT) AS points, \
-                        p.status, p.created_at \
-                 FROM payments p \
-                 LEFT JOIN users_v2 u ON (u.id = p.address OR u.account_do_key = p.address) \
-                 WHERE p.address = ? OR p.address = ? \
-                 ORDER BY p.created_at DESC LIMIT 50",
-            )
-            .bind(&[uid.as_str().into(), do_key.as_str().into()])
-        else {
-            return Vec::new();
-        };
-        stmt.all()
-            .await
-            .and_then(|r| r.results::<PaymentRecordResp>())
-            .unwrap_or_default()
-    };
-
-    let merges_fut = async {
-        let Ok(db) = env.d1(D1_BINDING) else {
-            return Vec::new();
-        };
-        let Ok(stmt) = db
-            .prepare(
-                "SELECT merge_id, preserved_user_id, abandoned_user_id, \
-                        preserved_do_key, abandoned_do_key, favorites_mode, \
-                        paid_credits_moved, plan_refund_moved, free_credits_forfeited, \
-                        identities_moved, status, created_at, completed_at \
-                 FROM account_merges \
-                 WHERE preserved_user_id = ? OR abandoned_user_id = ? \
-                    OR preserved_do_key = ? OR abandoned_do_key = ? \
-                 ORDER BY created_at DESC LIMIT 25",
-            )
-            .bind(&[
-                uid.as_str().into(),
-                uid.as_str().into(),
-                do_key.as_str().into(),
-                do_key.as_str().into(),
-            ])
-        else {
-            return Vec::new();
-        };
-        stmt.all()
-            .await
-            .and_then(|r| r.results::<AccountMergeRecord>())
-            .unwrap_or_default()
-    };
-
-    let reports_fut = async {
-        let Ok(db) = env.d1(D1_BINDING) else {
-            return Vec::new();
-        };
-        let Ok(stmt) = db
-            .prepare(
-                "SELECT id, reporter_key, reporter_user_id, target_kind, target_id, \
-                        reason, note, status, created_at, resolved_at, resolved_by \
-                 FROM content_reports \
-                 WHERE reporter_user_id = ? OR reporter_user_id = ? \
-                 ORDER BY created_at DESC LIMIT 20",
-            )
-            .bind(&[uid.as_str().into(), do_key.as_str().into()])
-        else {
-            return Vec::new();
-        };
-        stmt.all()
-            .await
-            .and_then(|r| r.results::<ContentReportItem>())
-            .unwrap_or_default()
-    };
-
-    let inspect_fut = do_client::user_admin_inspect(env, &do_key);
-
-    let (identities_res, likes, payments, merges, reports, inspect_res) = futures::join!(
-        identities_fut,
-        likes_fut,
-        payments_fut,
-        merges_fut,
-        reports_fut,
-        inspect_fut
+    let uid = user_row.id.as_str();
+    let do_key = user_row.account_do_key.as_str();
+    let account_keys = [uid.into(), do_key.into()];
+    let merge_keys = [uid.into(), uid.into(), do_key.into(), do_key.into()];
+    let (identities, likes, payments, merges, reports, inspect_res) = futures::join!(
+        load_identities_for_users(&db, std::slice::from_ref(&user_row.id)),
+        query_rows(
+            &db,
+            "SELECT kind, COUNT(*) AS cnt FROM likes \
+             WHERE address = ? OR address = ? GROUP BY kind",
+            &account_keys,
+        ),
+        query_rows(
+            &db,
+            "SELECT p.tx_hash, p.address, u.id AS user_id, u.display_name, \
+                    p.chain, p.token, p.amount, CAST(p.points AS TEXT) AS points, \
+                    p.status, p.created_at \
+             FROM payments p \
+             LEFT JOIN users_v2 u ON (u.id = p.address OR u.account_do_key = p.address) \
+             WHERE p.address = ? OR p.address = ? \
+             ORDER BY p.created_at DESC LIMIT 50",
+            &account_keys,
+        ),
+        query_rows(
+            &db,
+            "SELECT merge_id, preserved_user_id, abandoned_user_id, \
+                    preserved_do_key, abandoned_do_key, favorites_mode, \
+                    paid_credits_moved, plan_refund_moved, free_credits_forfeited, \
+                    identities_moved, status, created_at, completed_at \
+             FROM account_merges \
+             WHERE preserved_user_id = ? OR abandoned_user_id = ? \
+                OR preserved_do_key = ? OR abandoned_do_key = ? \
+             ORDER BY created_at DESC LIMIT 25",
+            &merge_keys,
+        ),
+        load_reports(
+            &db,
+            ReportFilter::Reporter { user_id: uid, do_key },
+            20,
+            0,
+        ),
+        do_client::user_admin_inspect(&st.env, do_key),
     );
 
-    let identities = identities_res
-        .ok()
-        .and_then(|mut m| m.remove(&uid))
-        .unwrap_or_default();
+    let history =
+        match AccountHistory::from_reads(uid, identities, likes, payments, merges, reports) {
+            Ok(history) => history,
+            Err((section, e)) => {
+                worker::console_error!("account detail {section} read failed: {e:?}");
+                return internal_error();
+            }
+        };
 
     let (inspect, live_status, inspect_fallback) = match inspect_res {
         Ok(DoInspectOutcome::Full(ins)) => {
@@ -862,8 +835,8 @@ pub async fn get_account_detail(
         } else {
             user_row.topup_points
         },
-        like_count: likes.total.max(user_row.like_count),
-        identities,
+        like_count: history.likes.total.max(user_row.like_count),
+        identities: history.identities,
         live_status,
     };
 
@@ -871,10 +844,10 @@ pub async fn get_account_detail(
         account,
         inspect,
         inspect_fallback,
-        likes,
-        payments,
-        merges,
-        reports,
+        likes: history.likes,
+        payments: history.payments,
+        merges: history.merges,
+        reports: history.reports,
     })
     .into_response()
 }
@@ -943,12 +916,17 @@ pub async fn set_account_plan(
         .clone()
         .map(Into::into)
         .unwrap_or(JsValue::NULL);
+    let period_end_val: JsValue = if status.plan.is_some() && status.period_end > 0 {
+        (status.period_end as f64).into()
+    } else {
+        JsValue::NULL
+    };
 
     if let Ok(db) = st.env.d1(D1_BINDING) {
         let mut stmts = Vec::new();
         if let Ok(s) = db
-            .prepare("UPDATE users_v2 SET plan = ? WHERE id = ?")
-            .bind(&[plan_val.clone(), user.id.as_str().into()])
+            .prepare("UPDATE users_v2 SET plan = ?, plan_period_end = ? WHERE id = ?")
+            .bind(&[plan_val.clone(), period_end_val, user.id.as_str().into()])
         {
             stmts.push(s);
         }
@@ -1398,4 +1376,52 @@ pub async fn list_payments(
         payments,
     })
     .into_response()
+}
+
+#[cfg(test)]
+mod history_tests {
+    use super::*;
+
+    #[test]
+    fn a_failed_read_in_any_section_rejects_account_history() {
+        fn read<T: Default>(section: &str, failed: &str) -> worker::Result<T> {
+            if section == failed {
+                Err(worker::Error::RustError("D1 read failed".into()))
+            } else {
+                Ok(T::default())
+            }
+        }
+
+        for failed in ["identities", "likes", "payments", "merges", "reports"] {
+            let (section, error) = AccountHistory::from_reads(
+                "u1",
+                read("identities", failed),
+                read("likes", failed),
+                read("payments", failed),
+                read("merges", failed),
+                read("reports", failed),
+            )
+            .unwrap_err();
+            assert_eq!(section, failed);
+            assert_eq!(error.to_string(), "D1 read failed");
+        }
+    }
+
+    #[test]
+    fn successful_reads_can_return_empty_history() {
+        let history = AccountHistory::from_reads(
+            "u1",
+            Ok(HashMap::new()),
+            Ok(vec![]),
+            Ok(vec![]),
+            Ok(vec![]),
+            Ok(vec![]),
+        )
+        .unwrap();
+        assert!(history.identities.is_empty());
+        assert_eq!(history.likes.total, 0);
+        assert!(history.payments.is_empty());
+        assert!(history.merges.is_empty());
+        assert!(history.reports.is_empty());
+    }
 }

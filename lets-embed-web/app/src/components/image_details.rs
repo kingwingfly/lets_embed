@@ -1706,43 +1706,10 @@ async fn fetch_image_details(id: Option<String>) -> Result<ProjectedImageDetails
         ServerFnError::Response("Failed to load media details".to_string())
     }
 
-    let details = engine.image_details(id).await.map_err(to_err)?;
-    let outcomes = engine
-        .evaluate_images(&[id], &ctx.policy, &ctx.caller)
+    engine
+        .projected_image_details(id, &ctx.policy, &ctx.caller, &ctx.signer)
         .await
-        .map_err(to_err)?;
-    let outcome = outcomes.get(&id).cloned().unwrap_or_else(|| {
-        ctx.policy
-            .evaluate_image(&search_engine::ImageFacts::default(), &ctx.caller)
-    });
-    let projected = ctx
-        .policy
-        .project_image(&details.image, outcome.clone(), &ctx.caller, &ctx.signer);
-    let is_clear = projected.is_clear();
-    let public_safe_clear = is_clear && outcome.is_public_safe_clear();
-    let is_indexable_metadata = outcome.is_user_bypassable_or_clear();
-    // Non-bypassable restrictions (e.g. Extreme / Gore & Illegal, staff-only, or
-    // pending unclassified) are ALWAYS `noindex, nofollow` with title/authors withheld.
-    // Bypassable restrictions (e.g. NSFW / Sensitive with Switcher or Click-to-Reveal)
-    // keep post title & authors visible and indexable unless `noindex_restricted` is ON,
-    // while still withholding media URLs, `og:image`, and WD tags until unlocked.
-    let noindex =
-        !is_indexable_metadata || (!public_safe_clear && ctx.policy.policy.legal.noindex_restricted);
-    let show_post_meta = is_indexable_metadata;
-
-    Ok(ProjectedImageDetails {
-        image: projected,
-        post: if show_post_meta { details.post } else { None },
-        authors: if show_post_meta {
-            details.authors
-        } else {
-            Vec::new()
-        },
-        // Withhold restricted WD-tags & per-tag scores whenever image is not Clear (Placeholder or Blurred).
-        tags: if is_clear { details.tags } else { Vec::new() },
-        og_image_allowed: public_safe_clear,
-        noindex,
-    })
+        .map_err(to_err)
 }
 
 #[server(endpoint = "list_post_images")]

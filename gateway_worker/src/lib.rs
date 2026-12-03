@@ -936,6 +936,43 @@ fn log_backend_error(context: &str, err: &BackendError) {
     let _ = (context, err.0.as_str());
 }
 
+async fn settle_metered_response(
+    backend: &impl GatewayBackend,
+    account_key: &str,
+    guest: bool,
+    hold_id: String,
+    response: Response,
+) -> Response {
+    let commit = response.status().is_success() || response.status() == StatusCode::NOT_MODIFIED;
+    let operation = match (guest, commit) {
+        (false, true) => "commit",
+        (true, true) => "commit-guest",
+        (false, false) => "release",
+        (true, false) => "release-guest",
+    };
+    let payload = serde_json::to_value(HoldReq { hold_id }).expect("serialize HoldReq");
+    // A lost reply can be retried with the same lease. The DO alarm handles failed releases.
+    let attempts = if commit { 3 } else { 1 };
+    for _ in 0..attempts {
+        let err = match backend
+            .account_call(account_key, operation, payload.clone())
+            .await
+        {
+            Ok(200) => return response,
+            Ok(status) => BackendError(format!("HTTP {status}")),
+            Err(err) => err,
+        };
+        log_backend_error(operation, &err);
+    }
+    if commit {
+        private_no_store(
+            (StatusCode::SERVICE_UNAVAILABLE, "Unable to confirm billing").into_response(),
+        )
+    } else {
+        response
+    }
+}
+
 fn log_health_probe_issue(context: &str, detail: &str) {
     #[cfg(target_arch = "wasm32")]
     worker::console_error!("{context}: {detail}");
@@ -1844,36 +1881,23 @@ async fn handle_media_route(
         }
     };
 
-    if let Some((account_key, is_guest, hold_id)) = media_hold {
-        let succeeded = matches!(
-            response.status(),
-            StatusCode::OK | StatusCode::PARTIAL_CONTENT | StatusCode::NOT_MODIFIED
-        );
-        let op = match (is_guest, succeeded) {
-            (false, true) => "commit",
-            (false, false) => "release",
-            (true, true) => "commit-guest",
-            (true, false) => "release-guest",
-        };
-        match backend
-            .account_call(
-                &account_key,
-                op,
-                serde_json::to_value(&HoldReq { hold_id }).expect("serialize HoldReq"),
+    let response = if let Some((account_key, is_guest, hold_id)) = media_hold {
+        // Clear media delivers 200, 206 or a conditional 304. Release any other upstream result.
+        let response = if response.status().is_success()
+            && !matches!(
+                response.status(),
+                StatusCode::OK | StatusCode::PARTIAL_CONTENT
+            ) {
+            private_no_store(
+                (StatusCode::BAD_GATEWAY, "Unexpected upstream media status").into_response(),
             )
-            .await
-        {
-            Ok(200) => {}
-            Err(err) => log_backend_error(&format!("media hold {op} failed"), &err),
-            Ok(status) => {
-                log_backend_error(
-                    &format!("media hold {op} failed"),
-                    &BackendError(format!("HTTP {status}")),
-                );
-            }
-        }
-    }
-
+        } else {
+            response
+        };
+        settle_metered_response(backend, &account_key, is_guest, hold_id, response).await
+    } else {
+        response
+    };
     maybe_clear_session_cookie(response, clear_cookie)
 }
 
@@ -2481,31 +2505,10 @@ async fn handle_gateway_request(
                     );
                 }
                 if let Some(hold_id) = hold_id {
-                    let op = match (guest, response.status().is_success()) {
-                        (false, true) => "commit",
-                        (false, false) => "release",
-                        (true, true) => "commit-guest",
-                        (true, false) => "release-guest",
-                    };
-                    match backend
-                        .account_call(
-                            &account_key,
-                            op,
-                            serde_json::to_value(&HoldReq { hold_id }).expect("serialize HoldReq"),
-                        )
-                        .await
-                    {
-                        Ok(200) => {}
-                        Err(err) => log_backend_error(&format!("hold {op} failed"), &err),
-                        Ok(status) => {
-                            log_backend_error(
-                                &format!("hold {op} failed"),
-                                &BackendError(format!("HTTP {status}")),
-                            );
-                        }
-                    }
+                    settle_metered_response(backend, &account_key, guest, hold_id, response).await
+                } else {
+                    response
                 }
-                response
             }
             Ok((401, _)) => login_response(&uri, &method),
             Ok((402, _)) => payment_required(&headers, guest),
@@ -2604,7 +2607,7 @@ async fn handle_gateway_request(
 #[cfg(test)]
 mod tests {
     use std::cell::{Cell, RefCell};
-    use std::collections::HashMap;
+    use std::collections::{HashMap, VecDeque};
     use std::future::Future;
     use std::pin::pin;
     use std::task::{Context as TaskContext, Poll, Waker};
@@ -2766,6 +2769,7 @@ mod tests {
         policy_envelope: std::result::Result<String, String>,
         session_contexts: HashMap<String, SessionContext>,
         account_statuses: HashMap<String, u16>,
+        account_replies: RefCell<VecDeque<std::result::Result<u16, BackendError>>>,
         default_account_status: u16,
         reserve_hold_id: Option<String>,
         facts_rev_responses: HashMap<String, std::result::Result<(u16, String), String>>,
@@ -2809,6 +2813,7 @@ mod tests {
                 policy_envelope: Ok(env_json),
                 session_contexts: HashMap::new(),
                 account_statuses: HashMap::new(),
+                account_replies: RefCell::default(),
                 default_account_status: 200,
                 reserve_hold_id: Some("hold-1".to_string()),
                 facts_rev_responses: HashMap::new(),
@@ -2902,6 +2907,9 @@ mod tests {
                 operation: operation.to_string(),
                 payload,
             });
+            if let Some(reply) = self.account_replies.borrow_mut().pop_front() {
+                return reply;
+            }
             Ok(*self
                 .account_statuses
                 .get(operation)
@@ -4513,6 +4521,102 @@ mod tests {
     }
 
     #[test]
+    fn metered_search_retries_the_same_commit_without_refetching() {
+        let cfg = test_cfg();
+        let mut backend = MockBackend::with_policy(sample_safety_policy());
+        let do_key = "usr:550e8400-e29b-41d4-a716-446655440000";
+        backend.session_contexts.insert(
+            do_key.into(),
+            SessionContext {
+                active: true,
+                sid_valid: true,
+                ..SessionContext::default()
+            },
+        );
+        backend.account_replies.get_mut().extend([
+            Err(BackendError("connection lost".into())),
+            Ok(503),
+            Ok(200),
+        ]);
+        let mut headers = form_headers();
+        headers.insert("origin", "https://gallery.test".parse().unwrap());
+        headers.insert(
+            "cookie",
+            make_v2_cookie(&cfg, "user-42", do_key, "sid-1")
+                .parse()
+                .unwrap(),
+        );
+        let response = dispatch(
+            &backend,
+            &cfg,
+            Method::POST,
+            "https://gallery.test/api/search_by_desc",
+            headers,
+            Bytes::from_static(b"q=ocean"),
+        );
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(
+            block_on(axum::body::to_bytes(response.into_body(), 1024)).unwrap(),
+            backend.upstream_body
+        );
+        let calls = backend.account_calls.borrow();
+        assert_eq!(calls.len(), 4);
+        assert_eq!(calls[0].operation, "reserve");
+        for call in &calls[1..] {
+            assert_eq!(call.do_key, do_key);
+            assert_eq!(call.operation, "commit");
+            assert_eq!(call.payload["hold_id"], "hold-1");
+        }
+        assert_eq!(backend.upstream_calls.borrow().len(), 1);
+    }
+
+    #[test]
+    fn metered_media_withholds_the_body_after_persistent_guest_commit_failure() {
+        let cfg = test_cfg();
+        let policy = sample_safety_policy();
+        let cap = MediaCapability {
+            v: MEDIA_CAP_VERSION,
+            aud: MEDIA_CAP_AUDIENCE.into(),
+            kind: MediaCapKind::Image,
+            asset_id: 42,
+            immutable_locator: "2026/01/pic_42.webp".into(),
+            facts_rev: 7,
+            policy_rev: policy.revision,
+            actor_binding: ActorBinding::Anon,
+            matched_blocks: vec![],
+            matched_blurs: vec![],
+            revealed_refs: vec![],
+            exp: TEST_NOW + 300,
+        };
+        let token = sign_media_capability(&cap, &cfg.media_cap_secret).unwrap();
+        let mut backend = MockBackend::with_policy(policy);
+        backend.upstream_status = StatusCode::PARTIAL_CONTENT;
+        backend.account_statuses.insert("commit-guest".into(), 503);
+        let response = dispatch(
+            &backend,
+            &cfg,
+            Method::GET,
+            &format!("/media/image/42?cap={token}"),
+            HeaderMap::new(),
+            Bytes::new(),
+        );
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(response.headers()["cache-control"], "private, no-store");
+        assert_eq!(
+            block_on(axum::body::to_bytes(response.into_body(), 1024)).unwrap(),
+            "Unable to confirm billing"
+        );
+        let calls = backend.account_calls.borrow();
+        assert_eq!(calls.len(), 4);
+        assert_eq!(calls[0].operation, "reserve-guest");
+        for call in &calls[1..] {
+            assert_eq!(call.do_key, calls[0].do_key);
+            assert_eq!(call.operation, "commit-guest");
+            assert_eq!(call.payload["hold_id"], "hold-1");
+        }
+    }
+
+    #[test]
     fn metered_post_search_reserves_commits_on_2xx_and_releases_on_error() {
         let policy = sample_safety_policy();
         let mut backend = MockBackend::with_policy(policy);
@@ -4554,8 +4658,24 @@ mod tests {
             assert_eq!(calls[1].operation, "commit");
         }
 
+        backend.account_statuses.insert("commit".into(), 409);
+        let unconfirmed = dispatch(
+            &backend,
+            &cfg,
+            Method::POST,
+            "https://gallery.test/api/search_by_desc",
+            h.clone(),
+            Bytes::from_static(b"q=ocean"),
+        );
+        assert_eq!(unconfirmed.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(
+            block_on(axum::body::to_bytes(unconfirmed.into_body(), 1024)).unwrap(),
+            "Unable to confirm billing"
+        );
+
         backend.account_calls.borrow_mut().clear();
         backend.upstream_status = StatusCode::INTERNAL_SERVER_ERROR;
+        backend.account_statuses.insert("release".into(), 503);
         let err = dispatch(
             &backend,
             &cfg,
@@ -5063,7 +5183,7 @@ mod tests {
     }
 
     #[test]
-    fn clear_media_passes_through_304_not_modified_and_still_rejects_302_redirect() {
+    fn clear_media_commits_304_and_releases_unexpected_upstream_responses() {
         let policy = sample_safety_policy();
         let cfg = test_cfg();
         let cap = MediaCapability {
@@ -5096,17 +5216,21 @@ mod tests {
         );
         assert_eq!(resp_304.status(), StatusCode::NOT_MODIFIED);
 
-        let mut backend_302 = MockBackend::with_policy(policy);
-        backend_302.upstream_status = StatusCode::FOUND;
-        let resp_302 = dispatch(
-            &backend_302,
-            &cfg,
-            Method::GET,
-            &format!("/media/image/99?cap={cap_tok}"),
-            cond_hdrs,
-            Bytes::new(),
-        );
-        assert_eq!(resp_302.status(), StatusCode::BAD_GATEWAY);
+        assert_eq!(backend_304.account_calls.borrow()[1].operation, "commit-guest");
+        for status in [StatusCode::FOUND, StatusCode::NON_AUTHORITATIVE_INFORMATION] {
+            let mut backend = MockBackend::with_policy(policy.clone());
+            backend.upstream_status = status;
+            let response = dispatch(
+                &backend,
+                &cfg,
+                Method::GET,
+                &format!("/media/image/99?cap={cap_tok}"),
+                cond_hdrs.clone(),
+                Bytes::new(),
+            );
+            assert_eq!(response.status(), StatusCode::BAD_GATEWAY);
+            assert_eq!(backend.account_calls.borrow()[1].operation, "release-guest");
+        }
     }
 
     #[test]

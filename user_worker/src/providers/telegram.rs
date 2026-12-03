@@ -275,19 +275,18 @@ pub async fn verify(
         if let Err(r) = identity::require_recent_auth(&st, &active).await {
             return r;
         }
-        if let Err(r) = identity::link_identity_atomic(
+        let binding_id = match identity::link_identity_atomic(
             &st,
             &active.user_id,
             &ident,
             "login",
             active.sid.as_deref(),
-        )
-        .await
-        {
-            return r;
-        }
+        ).await {
+                Ok(binding) => binding,
+                Err(r) => return r,
+            };
         if let Err(r) =
-            identity::rotate_session_on_identity_link(&st, &cookies, &active, &ident).await
+            identity::rotate_session_on_identity_link(&st, &cookies, &active, &ident, binding_id).await
         {
             return r;
         }
@@ -298,7 +297,7 @@ pub async fn verify(
         .into_response();
     }
 
-    let account = match identity::resolve_or_create_login_account(&st, &policy, &ident).await {
+    let (account, binding_id) = match identity::resolve_or_create_login_account(&st, &policy, &ident).await {
         Ok(a) => a,
         Err(r) => return r,
     };
@@ -308,6 +307,7 @@ pub async fn verify(
         &account,
         AuthProviderId::Telegram.as_str(),
         &ident.identity_key(),
+        &binding_id,
         AssuranceLevel::None,
         false,
     )
@@ -607,7 +607,7 @@ pub async fn callback(
         assurance_expires_at: None,
     };
 
-    let account = match identity::resolve_or_create_login_account(&st, &policy, &ident).await {
+    let (account, binding_id) = match identity::resolve_or_create_login_account(&st, &policy, &ident).await {
         Ok(a) => a,
         Err(_) => return telegram_error_redirect("Could not sign in with Telegram."),
     };
@@ -617,6 +617,7 @@ pub async fn callback(
         &account,
         AuthProviderId::Telegram.as_str(),
         &ident.identity_key(),
+        &binding_id,
         AssuranceLevel::None,
         false,
     )

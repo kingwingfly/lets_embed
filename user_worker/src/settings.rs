@@ -232,6 +232,18 @@ pub struct Published {
     pub revision: u32,
     pub policy: Policy,
 }
+const AT_BLOCK_SQL: &str = "SELECT revision, document, COALESCE(activated_at, updated_at) AS effective_at FROM site_settings \
+     WHERE activation_status = 'active' AND COALESCE(activated_at, updated_at) <= ? \
+     ORDER BY revision DESC LIMIT 1";
+const FORWARD_GRACE_SQL: &str =
+    "SELECT revision, document, effective_at FROM effective_settings_revisions
+     WHERE effective_at > ? AND effective_at <= ? ORDER BY revision ASC LIMIT 5";
+const BACKWARD_GRACE_SQL: &str =
+    "SELECT revision, document, effective_at FROM effective_settings_revisions
+     WHERE revision < ? AND (effective_at >= ? OR revision = (
+         SELECT MAX(revision) FROM effective_settings_revisions WHERE effective_at < ?
+     )) ORDER BY revision DESC LIMIT 5";
+
 impl Published {
     pub async fn load(env: &Env) -> Result<Self> {
         let query = env.d1(crate::D1_BINDING)?.prepare(
@@ -245,11 +257,7 @@ impl Published {
     pub async fn at_block(env: &Env, timestamp: u64) -> Result<Policy> {
         let query = env
             .d1(crate::D1_BINDING)?
-            .prepare(
-                "SELECT revision, document FROM site_settings \
-                 WHERE activation_status = 'active' AND updated_at <= ? \
-                 ORDER BY revision DESC LIMIT 1",
-            )
+            .prepare(AT_BLOCK_SQL)
             .bind(&[(timestamp as f64).into()])?;
         Ok(Self::read(env, query).await?.policy)
     }
@@ -265,7 +273,7 @@ impl Published {
         struct Row {
             revision: u32,
             document: String,
-            updated_at: i64,
+            effective_at: i64,
         }
         let decode = |row: &Row| -> Result<Policy> {
             if row.revision == 0 && row.document == "{}" {
@@ -277,11 +285,7 @@ impl Published {
 
         let db = env.d1(crate::D1_BINDING)?;
         let active: Row = db
-            .prepare(
-                "SELECT revision, document, updated_at FROM site_settings \
-                 WHERE activation_status = 'active' AND updated_at <= ? \
-                 ORDER BY revision DESC LIMIT 1",
-            )
+            .prepare(AT_BLOCK_SQL)
             .bind(&[(timestamp as f64).into()])?
             .first(None)
             .await?
@@ -293,11 +297,7 @@ impl Published {
         // Forward clock-skew grace: revisions published up to 2 minutes after block timestamp.
         let skew_ceiling = timestamp.saturating_add(120);
         let forward: Vec<Row> = db
-            .prepare(
-                "SELECT revision, document, updated_at FROM site_settings \
-                 WHERE activation_status = 'active' AND updated_at > ? AND updated_at <= ? \
-                 ORDER BY revision ASC LIMIT 5",
-            )
+            .prepare(FORWARD_GRACE_SQL)
             .bind(&[(timestamp as f64).into(), (skew_ceiling as f64).into()])?
             .all()
             .await?
@@ -313,14 +313,9 @@ impl Published {
         // before `timestamp`, include revisions that were active during that window
         // (plus the immediately preceding revision).
         let grace_floor = timestamp.saturating_sub(900);
-        if (active.updated_at.max(0) as u64) >= grace_floor && active.revision > 0 {
+        if (active.effective_at.max(0) as u64) >= grace_floor && active.revision > 0 {
             let backward: Vec<Row> = db
-                .prepare(
-                    "SELECT revision, document, updated_at FROM site_settings \
-                     WHERE activation_status = 'active' AND revision < ? AND (updated_at >= ? OR revision = (\
-                         SELECT MAX(revision) FROM site_settings WHERE activation_status = 'active' AND updated_at < ?\
-                     )) ORDER BY revision DESC LIMIT 5",
-                )
+                .prepare(BACKWARD_GRACE_SQL)
                 .bind(&[
                     f64::from(active.revision).into(),
                     (grace_floor as f64).into(),
@@ -394,7 +389,7 @@ impl Published {
             );
         }
         writes.push(db.prepare(
-            "INSERT INTO site_settings (revision,document,updated_at,updated_by) SELECT revision+1, ?, unixepoch(), ? FROM site_settings WHERE revision=? AND revision=(SELECT MAX(revision) FROM site_settings)"
+            "INSERT INTO site_settings (revision,document,updated_at,activated_at,updated_by) SELECT revision+1, ?, unixepoch(), unixepoch(), ? FROM site_settings WHERE revision=? AND revision=(SELECT MAX(revision) FROM site_settings)"
         ).bind(&[serde_json::to_string(policy)?.into(), editor.into(), f64::from(revision).into()])?);
         let results = db.batch(writes).await?;
         Ok(results
@@ -414,6 +409,124 @@ pub async fn load(env: &Env) -> Result<Policy> {
 mod tests {
     use super::*;
     use site_access::ChargeReq;
+
+    #[tokio::test]
+    async fn historical_topup_terms_and_grace_use_the_first_acknowledgement() {
+        use sqlx::Row;
+        let mut db = crate::test_db::existing_d1().await;
+        sqlx::raw_sql(r#"
+            INSERT INTO site_settings VALUES(1,'{"points_per_usd":50,"minimum_topup":10}',1000,NULL,'active');
+            INSERT INTO site_settings VALUES(2,'{"points_per_usd":5,"minimum_topup":40}',2000,NULL,'pending_do_ack');
+        "#).execute(&mut db).await.unwrap();
+        sqlx::raw_sql(crate::test_db::ACTIVATION_MIGRATION)
+            .execute(&mut db)
+            .await
+            .unwrap();
+        let ack = include_str!("../../admin_dashboard_worker/src/activate_revision.sql");
+        sqlx::query(ack).bind(2).execute(&mut db).await.unwrap();
+        let activated: i64 =
+            sqlx::query_scalar("SELECT activated_at FROM site_settings WHERE revision=2")
+                .fetch_one(&mut db)
+                .await
+                .unwrap();
+        let block = 2100;
+        let terms_at = |time| sqlx::query(AT_BLOCK_SQL).bind(time);
+        let old = terms_at(block).fetch_one(&mut db).await.unwrap();
+        let policy: Policy = serde_json::from_str(old.get("document")).unwrap();
+        assert_eq!((policy.points_per_usd, policy.minimum_topup), (50, 10));
+        assert_eq!(old.get::<i64, _>("effective_at"), 1000);
+        assert_eq!(
+            terms_at(activated - 1)
+                .fetch_one(&mut db)
+                .await
+                .unwrap()
+                .get::<i64, _>("revision"),
+            1
+        );
+        assert_eq!(
+            terms_at(activated)
+                .fetch_one(&mut db)
+                .await
+                .unwrap()
+                .get::<i64, _>("revision"),
+            2
+        );
+
+        let forward = |t| {
+            sqlx::query_scalar::<_, i64>(FORWARD_GRACE_SQL)
+                .bind(t)
+                .bind(t + 120)
+        };
+        assert!(forward(block).fetch_all(&mut db).await.unwrap().is_empty());
+        assert_eq!(
+            forward(activated - 120).fetch_all(&mut db).await.unwrap(),
+            [2]
+        );
+        let floor = activated + 899 - 900;
+        assert_eq!(
+            sqlx::query_scalar::<_, i64>(BACKWARD_GRACE_SQL)
+                .bind(2)
+                .bind(floor)
+                .bind(floor)
+                .fetch_all(&mut db)
+                .await
+                .unwrap(),
+            [1]
+        );
+        sqlx::query("INSERT INTO site_settings(revision,document,updated_at,activation_status) VALUES(3,'{}',2000,'pending_do_ack')")
+            .execute(&mut db).await.unwrap();
+        sqlx::query("UPDATE site_settings SET activation_status='active' WHERE revision=3")
+            .execute(&mut db)
+            .await
+            .unwrap();
+        let rolling_ack: i64 =
+            sqlx::query_scalar("SELECT activated_at FROM site_settings WHERE revision=3")
+                .fetch_one(&mut db)
+                .await
+                .unwrap();
+        assert!(rolling_ack >= activated);
+        // An ACK replay for a previously active (including backfilled) revision leaves history intact.
+        sqlx::query(ack).bind(1).execute(&mut db).await.unwrap();
+        assert_eq!(
+            terms_at(block)
+                .fetch_one(&mut db)
+                .await
+                .unwrap()
+                .get::<i64, _>("effective_at"),
+            1000
+        );
+    }
+
+    #[tokio::test]
+    async fn late_ack_for_superseded_revision_never_enters_deposit_address_grace() {
+        let mut db = crate::test_db::migrated_d1().await;
+        sqlx::raw_sql(
+            "INSERT INTO site_settings(revision,document,updated_at,activated_at) VALUES
+                        (1,'{}',500,500), (2,'{}',600,2500), (3,'{}',700,2000)",
+        )
+        .execute(&mut db)
+        .await
+        .unwrap();
+        assert!(
+            sqlx::query_scalar::<_, i64>(FORWARD_GRACE_SQL)
+                .bind(2400)
+                .bind(2520)
+                .fetch_all(&mut db)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(
+            sqlx::query_scalar::<_, i64>(BACKWARD_GRACE_SQL)
+                .bind(3)
+                .bind(1200)
+                .bind(1200)
+                .fetch_all(&mut db)
+                .await
+                .unwrap(),
+            [1]
+        );
+    }
 
     #[test]
     fn legacy_settings_and_decoded_folder_names() {

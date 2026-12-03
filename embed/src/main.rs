@@ -21,27 +21,32 @@ async fn main() -> Result<()> {
     let cancel = CancellationToken::new();
     let task = cli.run(cancel.clone());
     tokio::pin!(task);
-    tokio::select! {
+    let run_res: Result<()> = tokio::select! {
         res = &mut task => {
-            if let Err(e) = res {
+            if let Err(ref e) = res {
                 tracing::error!(err = %e, "Exit");
             }
+            res
         },
         _ = tokio::signal::ctrl_c() => {
             cancel.cancel();
             status("Ctrl-C received: finishing in-flight images, ctrl-c again to force quit...");
             tokio::select! {
                 res = &mut task => {
-                    if let Err(e) = res {
+                    if let Err(ref e) = res {
                         tracing::error!(err = %e, "Cancelled");
                     }
+                    res
                 },
                 // a drain can hang on a stuck download or write; images still in flight stay
                 // `processing` until another run reclaims them
-                _ = tokio::signal::ctrl_c() => status("drain cancelled, force quitting"),
+                _ = tokio::signal::ctrl_c() => {
+                    status("drain cancelled, force quitting");
+                    Err(anyhow::anyhow!("embed interrupted: drain cancelled by second Ctrl-C"))
+                },
             }
         },
-    }
+    };
     status("embed service exited");
 
     status("syncing otel, press ctrl-c again to force quit");
@@ -50,5 +55,5 @@ async fn main() -> Result<()> {
         _ = tokio::signal::ctrl_c() => status("otel syncing cancelled, force quited"),
     }
 
-    Ok(())
+    run_res
 }

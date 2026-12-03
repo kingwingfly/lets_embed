@@ -8,6 +8,7 @@ repository.workspace = true
 documentation.workspace = true
 
 [dependencies]
+model_output = { path = "../model_output" }
 anyhow.workspace = true
 tokenizers.workspace = true
 image.workspace = true

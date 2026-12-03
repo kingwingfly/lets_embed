@@ -1,6 +1,10 @@
 use borrow_key::BorrowKey;
 use serde::{Deserialize, Serialize};
-use sqlx::{Acquire, Database, Postgres, postgres::PgQueryResult, prelude::*};
+use sqlx::{
+    Acquire, Database, Postgres,
+    postgres::{PgQueryResult, PgRow},
+    prelude::*,
+};
 
 #[derive(Debug, Clone, Serialize, Deserialize, Type)]
 #[sqlx(type_name = "translation")]
@@ -39,6 +43,9 @@ pub struct Image {
     pub name: String,
     pub width: i32,
     pub height: i32,
+    /// Version of the published WebP. Older metadata files omit this field.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub content_version: Option<String>,
 }
 
 #[derive(Debug, Default, Clone, sqlx::Type, BorrowKey, Serialize, Deserialize)]
@@ -51,18 +58,81 @@ pub struct Meta {
     pub images: Vec<Image>,
 }
 
-pub async fn upsert_metas<'a, A>(metas: &[Meta], conn: A) -> sqlx::Result<PgQueryResult>
-where
-    A: Acquire<'a, Database = Postgres>,
-{
-    if metas.is_empty() {
-        return Ok(PgQueryResult::default());
-    }
+const PRELOCK_AFFECTED_POSTS: &str = r#"
+            WITH input AS (
+                SELECT * FROM unnest($1::meta[])
+                AS _(title, authors, tags, images)
+            ),
+            target_titles AS (
+                SELECT DISTINCT title
+                FROM input
+                WHERE trim(title) != ''
+            ),
+            target_image_names AS (
+                SELECT DISTINCT img.name
+                FROM input i
+                CROSS JOIN LATERAL unnest(i.images::image[])
+                    AS img(name, width, height, content_version)
+                WHERE trim(img.name) != ''
+            ),
+            affected_posts AS (
+                SELECT p.id
+                FROM posts p
+                JOIN target_titles t ON t.title = p.title
+                UNION
+                SELECT pi.post_id AS id
+                FROM post_images pi
+                JOIN images img ON img.id = pi.image_id
+                JOIN target_image_names n ON n.name = img.name
+            )
+            SELECT p.id
+            FROM posts p
+            JOIN affected_posts ap ON ap.id = p.id
+            ORDER BY p.id
+            FOR NO KEY UPDATE OF p
+        "#;
 
-    let mut tx = conn.begin().await?;
+const PRELOCK_SIBLING_VIDEOS: &str = r#"
+            SELECT v.id
+            FROM videos v
+            WHERE v.id IN (
+                SELECT pv.video_id
+                FROM post_videos pv
+                WHERE pv.post_id = ANY($1::BIGINT[])
+            )
+            ORDER BY v.id
+            FOR NO KEY UPDATE OF v
+        "#;
 
-    sqlx::query!(
-        r#"
+const PRELOCK_AFFECTED_IMAGES: &str = r#"
+            WITH input AS (
+                SELECT * FROM unnest($1::meta[])
+                AS _(title, authors, tags, images)
+            ),
+            target_image_names AS (
+                SELECT DISTINCT img.name
+                FROM input i
+                CROSS JOIN LATERAL unnest(i.images::image[])
+                    AS img(name, width, height, content_version)
+                WHERE trim(img.name) != ''
+            ),
+            affected_images AS (
+                SELECT img.id
+                FROM images img
+                JOIN target_image_names n ON n.name = img.name
+                UNION
+                SELECT pi.image_id AS id
+                FROM post_images pi
+                WHERE pi.post_id = ANY($2::BIGINT[])
+            )
+            SELECT img.id
+            FROM images img
+            JOIN affected_images ai ON ai.id = img.id
+            ORDER BY img.id
+            FOR NO KEY UPDATE OF img
+        "#;
+
+const UPSERT_META_OBJECTS: &str = r#"
             WITH input AS (
                 SELECT * FROM unnest($1::meta[]) WITH ORDINALITY
                 AS _(title, authors, tags, images, meta_ord)
@@ -75,18 +145,28 @@ where
                 ON CONFLICT (title) DO NOTHING
             ),
             ins_images AS (
-                INSERT INTO images (name, width, height)
-                SELECT DISTINCT ON (img.name) img.name, img.width, img.height
+                INSERT INTO images (name, width, height, content_version)
+                SELECT DISTINCT ON (img.name) img.name, img.width, img.height, NULLIF(btrim(img.content_version), '')
                 FROM input i
                 CROSS JOIN LATERAL unnest(i.images::image[]) WITH ORDINALITY
-                    AS img(name, width, height, img_ord)
+                    AS img(name, width, height, content_version, img_ord)
                 WHERE trim(img.name) != ''
                 ORDER BY img.name, i.meta_ord DESC, img.img_ord DESC
                 ON CONFLICT (name) DO UPDATE
                 SET width = EXCLUDED.width,
-                    height = EXCLUDED.height
-                WHERE images.width IS DISTINCT FROM EXCLUDED.width
+                    height = EXCLUDED.height,
+                    content_version = EXCLUDED.content_version,
+                    status = 'pending', attempt = 0, claimed_at = NULL,
+                    lease_gen = images.lease_gen + 1,
+                    wd_min_persisted_score = NULL, wd_vocab_digest = NULL,
+                    dinov3_embedding = NULL, clip_embedding = NULL,
+                    facts_rev = images.facts_rev + 1
+                -- A legacy import without a version cannot confirm the screened bytes.
+                WHERE EXCLUDED.content_version IS NULL
+                   OR images.content_version IS DISTINCT FROM EXCLUDED.content_version
+                   OR images.width IS DISTINCT FROM EXCLUDED.width
                    OR images.height IS DISTINCT FROM EXCLUDED.height
+                RETURNING id
             ),
             ins_authors AS (
                 INSERT INTO authors (name)
@@ -96,22 +176,22 @@ where
                 WHERE trim(name) != ''
                 ORDER BY name
                 ON CONFLICT (name) DO NOTHING
+            ),
+            ins_tags AS (
+                INSERT INTO tags (name)
+                SELECT DISTINCT name
+                FROM input i
+                CROSS JOIN LATERAL unnest(i.tags::VARCHAR[]) AS _(name)
+                WHERE trim(name) != ''
+                ORDER BY name
+                ON CONFLICT (name) DO NOTHING
             )
-            INSERT INTO tags (name)
-            SELECT DISTINCT name
-            FROM input i
-            CROSS JOIN LATERAL unnest(i.tags::VARCHAR[]) AS _(name)
-            WHERE trim(name) != ''
-            ORDER BY name
-            ON CONFLICT (name) DO NOTHING
-        "#,
-        metas as _
-    )
-    .execute(&mut *tx)
-    .await?;
+            SELECT id FROM ins_images
+        "#;
 
-    let res = sqlx::query!(
-        r#"
+const CLEAR_IMAGE_TAGS: &str = "DELETE FROM wd_tag_images WHERE image_id = ANY($1)";
+
+const UPSERT_META_LINKS: &str = r#"
             WITH input AS (
                 SELECT * FROM unnest($1::meta[])
                 AS _(title, authors, tags, images)
@@ -121,7 +201,8 @@ where
                 SELECT DISTINCT p.id, img.id
                 FROM input i
                 JOIN posts p ON p.title = i.title
-                CROSS JOIN LATERAL unnest(i.images::image[]) AS u(name, width, height)
+                CROSS JOIN LATERAL unnest(i.images::image[])
+                    AS u(name, width, height, content_version)
                 JOIN images img ON img.name = u.name
                 WHERE trim(i.title) != '' AND trim(u.name) != ''
                 ORDER BY p.id, img.id
@@ -147,12 +228,62 @@ where
             WHERE trim(i.title) != '' AND trim(u.name) != ''
             ORDER BY t.id, p.id
             ON CONFLICT (tag_id, post_id) DO NOTHING
-        "#,
-        metas as _
-    )
-    .execute(&mut *tx)
-    .await?;
+        "#;
+
+pub async fn upsert_metas<'a, A>(metas: &[Meta], conn: A) -> sqlx::Result<PgQueryResult>
+where
+    A: Acquire<'a, Database = Postgres>,
+{
+    if metas.is_empty() {
+        return Ok(PgQueryResult::default());
+    }
+
+    let mut tx = conn.begin().await?;
+
+    // Pre-lock affected rows in canonical ascending `posts -> videos -> images`
+    // order before mutating `images`, `wd_tag_images`, or link tables so
+    // trigger-driven Policy v3 `facts_rev` updates cannot deadlock against
+    // `embed` workers or concurrent `upsert_metas` batches.
+    let locked_post_ids: Vec<i64> = sqlx::query(PRELOCK_AFFECTED_POSTS)
+        .bind(metas)
+        .try_map(|row: PgRow| row.try_get("id"))
+        .fetch_all(&mut *tx)
+        .await?;
+
+    if !locked_post_ids.is_empty() {
+        sqlx::query(PRELOCK_SIBLING_VIDEOS)
+            .bind(&locked_post_ids)
+            .execute(&mut *tx)
+            .await?;
+    }
+
+    sqlx::query(PRELOCK_AFFECTED_IMAGES)
+        .bind(metas)
+        .bind(&locked_post_ids)
+        .execute(&mut *tx)
+        .await?;
+
+    let touched_images: Vec<i64> = sqlx::query(UPSERT_META_OBJECTS)
+        .bind(metas)
+        .try_map(|row: PgRow| row.try_get("id"))
+        .fetch_all(&mut *tx)
+        .await?;
+
+    if !touched_images.is_empty() {
+        sqlx::query(CLEAR_IMAGE_TAGS)
+            .bind(&touched_images)
+            .execute(&mut *tx)
+            .await?;
+    }
+
+    let res = sqlx::query(UPSERT_META_LINKS)
+        .bind(metas)
+        .execute(&mut *tx)
+        .await?;
 
     tx.commit().await?;
     Ok(res)
 }
+
+#[cfg(test)]
+mod tests;

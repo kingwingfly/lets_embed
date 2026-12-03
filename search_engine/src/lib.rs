@@ -14,9 +14,7 @@ pub use safety::{
 use std::{
     borrow::Borrow,
     collections::HashMap,
-    fmt,
-    future::ready,
-    hash::{DefaultHasher, Hash, Hasher},
+    fmt::{self, Write as _},
     io::{Cursor, Read, Seek},
     path::Path,
     simd::f32x16,
@@ -24,14 +22,14 @@ use std::{
     time::Duration,
 };
 
-use anyhow::{anyhow, bail};
+use anyhow::{anyhow, bail, ensure};
 use futures::{Stream, StreamExt as _};
 use moka::future::Cache;
 use ort::session::Session;
 use pgvector::HalfVector;
 use search_types::{
-    Author, Image, ImageDetails, Post, PostMeta, ProjectedImage, ProjectedVideo, Tag, Video,
-    VideoDetails, validate_min_similarity,
+    Author, Image, ImageDetails, Post, PostMeta, ProjectedImage, ProjectedImageDetails,
+    ProjectedVideo, Tag, Video, VideoDetails, validate_min_similarity,
 };
 use site_access::PublicSitePolicy;
 use sqlx::{Executor as _, PgPool, Postgres, QueryBuilder, Row as _, postgres::PgPoolOptions};
@@ -144,42 +142,315 @@ fn mix64(mut z: u64) -> u64 {
     z ^ (z >> 31)
 }
 
+/// Compute a single counter-based random ID in `[min, max]` without `i64` overflow.
+fn random_id_at(seed: i64, min: i64, max: i64, index: i64) -> i64 {
+    debug_assert!(min <= max);
+    // Span is in `1..=(1u128 << 64)`, avoiding `(max - min + 1)` overflow in `i64`.
+    let span = (i128::from(max) - i128::from(min) + 1) as u128;
+    let hash = u128::from(mix64((seed as u64) ^ mix64(index as u64)));
+    let delta = hash % span;
+    (i128::from(min) + delta as i128) as i64
+}
+
 /// Counter-based RNG: map sequence indices `[offset, offset+limit)` to ids in
 /// `[min, max]`. Being counter-based (each index hashed independently) means any
 /// offset costs O(1) to reach and the whole stream is reproducible from `seed`
 /// alone. Ids are sampled with replacement, so we de-duplicate within the page
-/// (order preserved) to avoid showing the same row twice; the caller drops ids
-/// that don't resolve to a row. Requires `min <= max`.
+/// (order preserved) to avoid showing the same row twice.
 fn random_ids(seed: i64, min: i64, max: i64, limit: i64, offset: i64) -> Vec<i64> {
-    let span = (max - min + 1) as u64;
-    let seed = seed as u64;
+    if limit <= 0 || min > max {
+        return Vec::new();
+    }
     let mut seen = std::collections::HashSet::new();
-    (offset..offset.saturating_add(limit))
-        .map(|i| min + (mix64(seed ^ mix64(i as u64)) % span) as i64)
+    (0..limit)
+        .map(|step| random_id_at(seed, min, max, offset.wrapping_add(step)))
         .filter(|id| seen.insert(*id))
         .collect()
 }
 
+/// Trigger the indexed seek+wraparound fallback when a fast random probe misses
+/// completely or hits fewer than 25% of probes on a sparse table.
+fn should_use_sparse_random_fallback(probe_count: usize, hit_count: usize) -> bool {
+    probe_count > 0 && (hit_count == 0 || hit_count.saturating_mul(4) < probe_count)
+}
+
+/// Collision-resistant SHA-256 key for an ordered batch of raw byte buffers.
+/// Each item is hashed individually and combined with count + delimiters so
+/// boundary shifts like `[b"ab", b"c"]` vs `[b"a", b"bc"]` never collide.
+fn sha256_bytes_batch_key(items: &[Vec<u8>]) -> String {
+    let mut manifest = String::with_capacity(16 + items.len() * 65);
+    let _ = write!(&mut manifest, "{}:", items.len());
+    for buf in items {
+        manifest.push_str(&site_access::sha256_hex(buf));
+        manifest.push(':');
+    }
+    site_access::sha256_hex(manifest.as_bytes())
+}
+
+const RANDOM_POSTS_SPARSE_FALLBACK_SQL: &str = r#"
+WITH probes AS (
+    SELECT c.target, c.ord
+    FROM UNNEST($1::BIGINT[]) WITH ORDINALITY AS c(target, ord)
+),
+matched_ids AS (
+    SELECT
+        COALESCE(
+            (SELECT p.id FROM posts p WHERE p.id >= probes.target ORDER BY p.id ASC LIMIT 1),
+            (SELECT p.id FROM posts p ORDER BY p.id ASC LIMIT 1)
+        ) AS id,
+        probes.ord
+    FROM probes
+),
+deduped AS (
+    SELECT id, MIN(ord) AS first_ord
+    FROM matched_ids
+    WHERE id IS NOT NULL
+    GROUP BY id
+),
+anchor AS (
+    SELECT id AS start_id
+    FROM deduped
+    ORDER BY first_ord ASC
+    LIMIT 1
+),
+upper_fill AS (
+    SELECT p.id
+    FROM posts p
+    WHERE p.id > (SELECT start_id FROM anchor)
+    ORDER BY p.id ASC
+    LIMIT $2
+),
+lower_fill AS (
+    SELECT p.id
+    FROM posts p
+    WHERE p.id < (SELECT start_id FROM anchor)
+    ORDER BY p.id ASC
+    LIMIT $2
+),
+combined AS (
+    SELECT id, 0 AS tier, first_ord AS sort_key FROM deduped
+    UNION ALL
+    SELECT id, 1 AS tier, id AS sort_key FROM upper_fill
+    UNION ALL
+    SELECT id, 2 AS tier, id AS sort_key FROM lower_fill
+),
+final_ids AS (
+    SELECT DISTINCT ON (id) id, tier, sort_key
+    FROM combined
+    ORDER BY id, tier ASC, sort_key ASC
+)
+SELECT p.id, p.title::TEXT AS title
+FROM final_ids f
+JOIN posts p ON p.id = f.id
+ORDER BY f.tier ASC, f.sort_key ASC
+LIMIT $2
+"#;
+
+const RANDOM_IMAGES_SPARSE_FALLBACK_SQL: &str = r#"
+WITH probes AS (
+    SELECT c.target, c.ord
+    FROM UNNEST($1::BIGINT[]) WITH ORDINALITY AS c(target, ord)
+),
+matched_ids AS (
+    SELECT
+        COALESCE(
+            (SELECT i.id FROM images i WHERE i.id >= probes.target ORDER BY i.id ASC LIMIT 1),
+            (SELECT i.id FROM images i ORDER BY i.id ASC LIMIT 1)
+        ) AS id,
+        probes.ord
+    FROM probes
+),
+deduped AS (
+    SELECT id, MIN(ord) AS first_ord
+    FROM matched_ids
+    WHERE id IS NOT NULL
+    GROUP BY id
+),
+anchor AS (
+    SELECT id AS start_id
+    FROM deduped
+    ORDER BY first_ord ASC
+    LIMIT 1
+),
+upper_fill AS (
+    SELECT i.id
+    FROM images i
+    WHERE i.id > (SELECT start_id FROM anchor)
+    ORDER BY i.id ASC
+    LIMIT $2
+),
+lower_fill AS (
+    SELECT i.id
+    FROM images i
+    WHERE i.id < (SELECT start_id FROM anchor)
+    ORDER BY i.id ASC
+    LIMIT $2
+),
+combined AS (
+    SELECT id, 0 AS tier, first_ord AS sort_key FROM deduped
+    UNION ALL
+    SELECT id, 1 AS tier, id AS sort_key FROM upper_fill
+    UNION ALL
+    SELECT id, 2 AS tier, id AS sort_key FROM lower_fill
+),
+final_ids AS (
+    SELECT DISTINCT ON (id) id, tier, sort_key
+    FROM combined
+    ORDER BY id, tier ASC, sort_key ASC
+)
+SELECT i.id, i.name::TEXT AS name, i.width, i.height
+FROM final_ids f
+JOIN images i ON i.id = f.id
+ORDER BY f.tier ASC, f.sort_key ASC
+LIMIT $2
+"#;
+
 #[derive(Debug)]
-struct Inner {
-    session: Option<Arc<Mutex<Session>>>,
+struct LazyInner<T> {
+    session: Option<Arc<Mutex<T>>>,
     last_used: Instant,
+}
+
+struct ReaperGuard {
+    cancel: Arc<tokio::sync::Notify>,
+    handle: tokio::task::AbortHandle,
+}
+
+impl Drop for ReaperGuard {
+    fn drop(&mut self) {
+        self.cancel.notify_one();
+        self.handle.abort();
+    }
+}
+
+struct LazySlot<T> {
+    name: &'static str,
+    loader: Arc<dyn Fn() -> ort::Result<T> + Send + Sync>,
+    inner: Arc<Mutex<LazyInner<T>>>,
+    idle_timeout: Option<Duration>,
+    reaper: Option<Arc<ReaperGuard>>,
+}
+
+impl<T> Clone for LazySlot<T> {
+    fn clone(&self) -> Self {
+        Self {
+            name: self.name,
+            loader: Arc::clone(&self.loader),
+            inner: Arc::clone(&self.inner),
+            idle_timeout: self.idle_timeout,
+            reaper: self.reaper.clone(),
+        }
+    }
+}
+
+impl<T: Send + 'static> LazySlot<T> {
+    fn new(
+        name: &'static str,
+        loader: impl Fn() -> ort::Result<T> + Send + Sync + 'static,
+        idle_timeout: Option<Duration>,
+    ) -> Self {
+        let inner = Arc::new(Mutex::new(LazyInner {
+            session: None,
+            last_used: Instant::now(),
+        }));
+        let reaper = idle_timeout.map(|timeout| Self::spawn_reaper(name, &inner, timeout));
+        Self {
+            name,
+            loader: Arc::new(loader),
+            inner,
+            idle_timeout,
+            reaper,
+        }
+    }
+
+    async fn session(&self) -> anyhow::Result<Arc<Mutex<T>>> {
+        let mut guard = self.inner.lock().await;
+
+        if guard.session.is_none() {
+            let loader = Arc::clone(&self.loader);
+            let session = tokio::task::spawn_blocking(move || (loader)())
+                .await
+                .map_err(|e| anyhow!("model loader task panicked: {e}"))??;
+            tracing::info!(model = self.name, "model session ready");
+            guard.session = Some(Arc::new(Mutex::new(session)));
+        }
+
+        guard.last_used = Instant::now();
+        Ok(Arc::clone(
+            guard.session.as_ref().expect("session initialized above"),
+        ))
+    }
+
+    fn spawn_reaper(
+        name: &'static str,
+        inner: &Arc<Mutex<LazyInner<T>>>,
+        idle_timeout: Duration,
+    ) -> Arc<ReaperGuard> {
+        let weak = Arc::downgrade(inner);
+        let cancel = Arc::new(tokio::sync::Notify::new());
+        let cancel_task = Arc::clone(&cancel);
+        let min_sleep = idle_timeout
+            .min(Duration::from_secs(1))
+            .max(Duration::from_millis(1));
+
+        let handle = tokio::spawn(async move {
+            loop {
+                let wait = {
+                    let Some(inner) = weak.upgrade() else {
+                        break;
+                    };
+                    let mut guard = inner.lock().await;
+                    match &guard.session {
+                        Some(sess) => {
+                            if Arc::strong_count(sess) > 1 {
+                                guard.last_used = Instant::now();
+                                idle_timeout.max(min_sleep)
+                            } else {
+                                let elapsed = guard.last_used.elapsed();
+                                if elapsed >= idle_timeout {
+                                    guard.session = None;
+                                    tracing::info!(model = name, "model session unloaded (idle)");
+                                    idle_timeout.max(min_sleep)
+                                } else {
+                                    (idle_timeout - elapsed).max(min_sleep)
+                                }
+                            }
+                        }
+                        None => idle_timeout.max(min_sleep),
+                    }
+                };
+
+                tokio::select! {
+                    biased;
+                    _ = cancel_task.notified() => break,
+                    _ = tokio::time::sleep(wait) => {}
+                }
+            }
+        });
+
+        Arc::new(ReaperGuard {
+            cancel,
+            handle: handle.abort_handle(),
+        })
+    }
+
+    #[cfg(test)]
+    fn reaper_abort_handle(&self) -> Option<tokio::task::AbortHandle> {
+        self.reaper.as_ref().map(|r| r.handle.clone())
+    }
 }
 
 #[derive(Clone)]
 pub struct LazyModel {
-    name: &'static str,
-    model: &'static (dyn Fn() -> ort::Result<Session> + Send + Sync + 'static),
-    inner: Arc<Mutex<Inner>>,
-    idle_timeout: Option<Duration>,
+    slot: LazySlot<Session>,
 }
 
 impl fmt::Debug for LazyModel {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("LazyModel")
-            .field("name", &self.name)
-            .field("inner", &self.inner)
-            .field("idle_timeout", &self.idle_timeout)
+            .field("name", &self.slot.name)
+            .field("inner", &self.slot.inner)
+            .field("idle_timeout", &self.slot.idle_timeout)
             .finish()
     }
 }
@@ -190,60 +461,13 @@ impl LazyModel {
         model: impl Fn() -> ort::Result<Session> + Send + Sync + 'static,
         idle_timeout: Option<Duration>,
     ) -> Self {
-        let me = Self {
-            name,
-            model: Box::leak(Box::new(model)),
-            inner: Arc::new(Mutex::new(Inner {
-                session: None,
-                last_used: Instant::now(),
-            })),
-            idle_timeout,
-        };
-        me.spawn_reaper();
-        me
+        Self {
+            slot: LazySlot::new(name, model, idle_timeout),
+        }
     }
 
     pub async fn session(&self) -> anyhow::Result<Arc<Mutex<Session>>> {
-        let mut guard = self.inner.lock().await;
-
-        if guard.session.is_none() {
-            let session = tokio::task::spawn_blocking(self.model).await.unwrap()?;
-            tracing::info!(model = self.name, "model session ready");
-            guard.session = Some(Arc::new(Mutex::new(session)));
-        }
-
-        guard.last_used = Instant::now();
-        Ok(guard.session.clone().unwrap())
-    }
-
-    fn spawn_reaper(&self) {
-        let Some(idle_timeout) = self.idle_timeout else {
-            return;
-        };
-        let inner = self.inner.clone();
-        let name = self.name;
-
-        tokio::spawn(async move {
-            loop {
-                let wait = {
-                    let mut guard = inner.lock().await;
-                    match &guard.session {
-                        Some(_) => {
-                            let elapsed = guard.last_used.elapsed();
-                            if elapsed >= idle_timeout {
-                                guard.session = None;
-                                tracing::info!(model = name, "model session unloaded (idle)");
-                                idle_timeout
-                            } else {
-                                (idle_timeout - elapsed).max(Duration::from_secs(1))
-                            }
-                        }
-                        None => idle_timeout,
-                    }
-                };
-                tokio::time::sleep(wait).await;
-            }
-        });
+        self.slot.session().await
     }
 }
 
@@ -268,8 +492,34 @@ pub struct Engine {
     tokenizer: Option<Arc<Tokenizer>>,
     dinov3_session: Option<LazyModel>,
     inference_sem: Arc<tokio::sync::Semaphore>,
+    clip_search_cache: Cache<Vec<String>, Arc<HalfVector>>,
+    dinov3_search_cache: Cache<String, Arc<HalfVector>>,
+    clip_text_cache: Cache<String, Arc<Vec<f32>>>,
+    dinov3_upload_cache: Cache<String, Arc<Vec<f32>>>,
     sitemap_count_cache: Cache<String, i64>,
     sitemap_entries_cache: Cache<(String, i64, i64), Vec<SitemapPostEntry>>,
+}
+
+fn mean_embedding<const DIM: usize>(embeddings: Vec<Vec<f32>>) -> anyhow::Result<HalfVector> {
+    const { assert!(DIM.is_multiple_of(16)) };
+    ensure!(!embeddings.is_empty(), "model returned no embeddings");
+    let scale = f32x16::splat(1.0 / embeddings.len() as f32);
+    let mut sum = [0.0; DIM];
+    let (chunks, _) = sum.as_chunks_mut::<16>();
+    for row in embeddings {
+        ensure!(
+            row.len() == DIM,
+            "model returned embedding width {}, expected {DIM}",
+            row.len()
+        );
+        for (chunk, values) in chunks.iter_mut().zip(row.as_chunks::<16>().0) {
+            *chunk = (f32x16::from_array(*chunk) + f32x16::from_array(*values)).to_array();
+        }
+    }
+    for chunk in chunks {
+        *chunk = (f32x16::from_array(*chunk) * scale).to_array();
+    }
+    Ok(HalfVector::from_f32_slice(&sum))
 }
 
 impl Engine {
@@ -339,6 +589,10 @@ impl Engine {
             inference_sem: Arc::new(tokio::sync::Semaphore::new(
                 DEFAULT_MAX_CONCURRENT_INFERENCE,
             )),
+            clip_search_cache: Cache::new(2 << 14),
+            dinov3_search_cache: Cache::new(2 << 14),
+            clip_text_cache: Cache::new(2 << 13),
+            dinov3_upload_cache: Cache::new(2 << 12),
             sitemap_count_cache: Cache::builder()
                 .max_capacity(16)
                 .time_to_live(SITEMAP_CACHE_TTL)
@@ -368,6 +622,10 @@ impl Engine {
             inference_sem: Arc::new(tokio::sync::Semaphore::new(
                 DEFAULT_MAX_CONCURRENT_INFERENCE,
             )),
+            clip_search_cache: Cache::new(2 << 14),
+            dinov3_search_cache: Cache::new(2 << 14),
+            clip_text_cache: Cache::new(2 << 13),
+            dinov3_upload_cache: Cache::new(2 << 12),
             sitemap_count_cache: Cache::builder()
                 .max_capacity(16)
                 .time_to_live(SITEMAP_CACHE_TTL)
@@ -728,7 +986,7 @@ impl Engine {
         &'a self,
         limit: i64,
         offset: i64,
-    ) -> anyhow::Result<impl Stream<Item = Post> + Send + 'a> {
+    ) -> anyhow::Result<impl Stream<Item = anyhow::Result<Post>> + Send + 'a> {
         if limit < 0 || offset < 0 {
             bail!("both limit and offset should >= 0")
         }
@@ -745,7 +1003,7 @@ impl Engine {
             offset
         )
         .fetch(&self.pool)
-        .filter_map(|res| ready(res.ok()));
+        .map(|res| res.map_err(anyhow::Error::from));
 
         Ok(res)
     }
@@ -753,40 +1011,16 @@ impl Engine {
     /// Deterministic random posts for a given `seed`. Page `[offset, offset+limit)`
     /// indexes a counter-based RNG (see [`random_ids`]), so any offset is reached in
     /// O(1) — the random state lives entirely in `seed` and can be carried in a URL.
-    /// Ids that no longer exist are silently dropped, so a page may hold < `limit`
-    /// rows; if the row set changes the sample is allowed to change with it.
+    /// Dense tables resolve directly via primary-key probe; sparse tables fall back
+    /// to an indexed seek+wraparound query so non-empty tables never return empty.
     pub async fn random_posts<'a>(
         &'a self,
         seed: i64,
         limit: i64,
         offset: i64,
-    ) -> anyhow::Result<impl Stream<Item = Post> + Send + 'a> {
-        if limit < 0 || offset < 0 {
-            bail!("both limit and offset should >= 0")
-        }
-
-        let bounds = sqlx::query!(r#"SELECT MIN(id) AS min_id, MAX(id) AS max_id FROM posts"#)
-            .fetch_one(&self.pool)
-            .await?;
-        let ids = match (bounds.min_id, bounds.max_id) {
-            (Some(min), Some(max)) => random_ids(seed, min, max, limit, offset),
-            _ => vec![],
-        };
-
-        let res = sqlx::query_as!(
-            Post,
-            r#"
-            SELECT p.id, p.title
-            FROM UNNEST($1::BIGINT[]) WITH ORDINALITY AS c(id, ord)
-            JOIN posts p ON p.id = c.id
-            ORDER BY c.ord
-            "#,
-            &ids,
-        )
-        .fetch(&self.pool)
-        .filter_map(|res| ready(res.ok()));
-
-        Ok(res)
+    ) -> anyhow::Result<impl Stream<Item = anyhow::Result<Post>> + Send + 'a> {
+        let posts = self.random_posts_vec(seed, limit, offset).await?;
+        Ok(futures::stream::iter(posts.into_iter().map(Ok)))
     }
 
     /// Deterministic random images for a given `seed`; see [`Engine::random_posts`].
@@ -795,33 +1029,9 @@ impl Engine {
         seed: i64,
         limit: i64,
         offset: i64,
-    ) -> anyhow::Result<impl Stream<Item = Image> + Send + 'a> {
-        if limit < 0 || offset < 0 {
-            bail!("both limit and offset should >= 0")
-        }
-
-        let bounds = sqlx::query!(r#"SELECT MIN(id) AS min_id, MAX(id) AS max_id FROM images"#)
-            .fetch_one(&self.pool)
-            .await?;
-        let ids = match (bounds.min_id, bounds.max_id) {
-            (Some(min), Some(max)) => random_ids(seed, min, max, limit, offset),
-            _ => vec![],
-        };
-
-        let res = sqlx::query_as!(
-            Image,
-            r#"
-            SELECT i.id, i.name, i.width, i.height
-            FROM UNNEST($1::BIGINT[]) WITH ORDINALITY AS c(id, ord)
-            JOIN images i ON i.id = c.id
-            ORDER BY c.ord
-            "#,
-            &ids,
-        )
-        .fetch(&self.pool)
-        .filter_map(|res| ready(res.ok()));
-
-        Ok(res)
+    ) -> anyhow::Result<impl Stream<Item = anyhow::Result<Image>> + Send + 'a> {
+        let images = self.random_images_vec(seed, limit, offset).await?;
+        Ok(futures::stream::iter(images.into_iter().map(Ok)))
     }
 
     pub async fn search_posts_by_title<'a>(
@@ -829,7 +1039,7 @@ impl Engine {
         title: impl AsRef<str>,
         limit: i64,
         offset: i64,
-    ) -> anyhow::Result<impl Stream<Item = Post> + Send + 'a> {
+    ) -> anyhow::Result<impl Stream<Item = anyhow::Result<Post>> + Send + 'a> {
         if limit < 0 || offset < 0 {
             bail!("both limit and offset should >= 0")
         }
@@ -853,7 +1063,7 @@ impl Engine {
             offset
         )
         .fetch(&self.pool)
-        .filter_map(|res| ready(res.ok()));
+        .map(|res| res.map_err(anyhow::Error::from));
 
         Ok(posts)
     }
@@ -863,7 +1073,7 @@ impl Engine {
         author: impl AsRef<str>,
         limit: i64,
         offset: i64,
-    ) -> anyhow::Result<impl Stream<Item = Post> + Send + 'a> {
+    ) -> anyhow::Result<impl Stream<Item = anyhow::Result<Post>> + Send + 'a> {
         if limit < 0 || offset < 0 {
             bail!("both limit and offset should >= 0")
         }
@@ -889,7 +1099,7 @@ impl Engine {
             offset
         )
         .fetch(&self.pool)
-        .filter_map(|res| ready(res.ok()));
+        .map(|res| res.map_err(anyhow::Error::from));
 
         Ok(posts)
     }
@@ -899,7 +1109,7 @@ impl Engine {
         tag: impl AsRef<str>,
         limit: i64,
         offset: i64,
-    ) -> anyhow::Result<impl Stream<Item = Post> + Send + 'a> {
+    ) -> anyhow::Result<impl Stream<Item = anyhow::Result<Post>> + Send + 'a> {
         if limit < 0 || offset < 0 {
             bail!("both limit and offset should >= 0")
         }
@@ -925,7 +1135,7 @@ impl Engine {
             offset
         )
         .fetch(&self.pool)
-        .filter_map(|res| ready(res.ok()));
+        .map(|res| res.map_err(anyhow::Error::from));
 
         Ok(posts)
     }
@@ -935,7 +1145,7 @@ impl Engine {
         tag: impl AsRef<str>,
         limit: i64,
         offset: i64,
-    ) -> anyhow::Result<impl Stream<Item = Image> + Send + 'a> {
+    ) -> anyhow::Result<impl Stream<Item = anyhow::Result<Image>> + Send + 'a> {
         if limit < 0 || offset < 0 {
             bail!("both limit and offset should >= 0")
         }
@@ -979,15 +1189,14 @@ impl Engine {
         .bind(limit)
         .bind(offset)
         .fetch(&self.pool)
-        .filter_map(|res| {
-            ready(res.ok().and_then(|r| {
-                Some(Image {
-                    id: r.try_get("id").ok()?,
-                    name: r.try_get("name").ok()?,
-                    width: r.try_get("width").ok()?,
-                    height: r.try_get("height").ok()?,
-                })
-            }))
+        .map(|res| {
+            let r = res?;
+            Ok(Image {
+                id: r.try_get("id")?,
+                name: r.try_get("name")?,
+                width: r.try_get("width")?,
+                height: r.try_get("height")?,
+            })
         });
 
         Ok(images)
@@ -1017,27 +1226,8 @@ impl Engine {
         tokio::task::spawn_blocking(move || {
             let _permit = permit;
             let mut clip_text_session = clip_text_session.blocking_lock();
-            let embeddings = siglip2::infer_text(&tokenizer, &mut clip_text_session, describes)?
-                .into_iter()
-                .collect::<Vec<_>>();
-            let div = f32x16::splat(1.0 / embeddings.len() as f32);
-            let mut embedding = embeddings
-                .into_iter()
-                .map(|v| <[f32; siglip2::EMBED_DIM]>::try_from(v).unwrap())
-                .fold(
-                    [f32x16::splat(0.0); siglip2::EMBED_DIM / 16],
-                    |mut acc, v| {
-                        for (c, x) in acc.iter_mut().zip(v.as_chunks::<16>().0) {
-                            *c += f32x16::from_slice(x);
-                        }
-                        acc
-                    },
-                );
-            embedding.iter_mut().for_each(|c| *c *= div);
-            let embedding = HalfVector::from_f32_slice(unsafe {
-                &*(embedding.as_ptr() as *const [f32; siglip2::EMBED_DIM])
-            });
-            anyhow::Ok(embedding)
+            let embeddings = siglip2::infer_text(&tokenizer, &mut clip_text_session, describes)?;
+            mean_embedding::<{ siglip2::EMBED_DIM }>(embeddings)
         })
         .await
         .map_err(|e| anyhow!("clip inference task panicked: {e}"))?
@@ -1048,7 +1238,7 @@ impl Engine {
         embedding: impl Borrow<HalfVector>,
         limit: i64,
         offset: i64,
-    ) -> anyhow::Result<impl Stream<Item = Image> + Send + 'a> {
+    ) -> anyhow::Result<impl Stream<Item = anyhow::Result<Image>> + Send + 'a> {
         if limit < 0 || offset < 0 {
             bail!("both limit and offset should >= 0")
         }
@@ -1065,7 +1255,7 @@ impl Engine {
             offset
         )
         .fetch(&self.pool)
-        .filter_map(|res| ready(res.ok()));
+        .map(|res| res.map_err(anyhow::Error::from));
 
         Ok(res)
     }
@@ -1075,7 +1265,7 @@ impl Engine {
         describes: impl IntoIterator<Item = I> + Send + 'static,
         limit: i64,
         offset: i64,
-    ) -> anyhow::Result<impl Stream<Item = Image> + Send + 'a>
+    ) -> anyhow::Result<impl Stream<Item = anyhow::Result<Image>> + Send + 'a>
     where
         I: Into<EncodeInput<'s>> + Send + 's,
     {
@@ -1088,21 +1278,19 @@ impl Engine {
         describes: impl IntoIterator<Item = I> + Send + 'static,
         limit: i64,
         offset: i64,
-    ) -> anyhow::Result<impl Stream<Item = Image> + Send + 'a>
+    ) -> anyhow::Result<impl Stream<Item = anyhow::Result<Image>> + Send + 'a>
     where
         I: Into<EncodeInput<'s>> + Send + 's,
         I: AsRef<str>,
     {
-        static CACHE: LazyLock<Cache<u64, Arc<HalfVector>>> = LazyLock::new(|| Cache::new(2 << 14));
         let describes = describes
             .into_iter()
             .map(|s| s.as_ref().to_owned())
             .collect::<Vec<_>>();
-        let mut hasher = DefaultHasher::default();
-        describes.hash(&mut hasher);
-        let hash = hasher.finish();
-        let embedding = CACHE
-            .try_get_with(hash, async move {
+        let cache_key = describes.clone();
+        let embedding = self
+            .clip_search_cache
+            .try_get_with(cache_key, async move {
                 self.clip_embedding(describes).await.map(Arc::new)
             })
             .await
@@ -1150,24 +1338,7 @@ impl Engine {
             let mut dinov3_session = dinov3_session.blocking_lock();
             let embeddings = dinov3::infer_vision(&mut dinov3_session, converted)?;
             drop(dinov3_session);
-            let div = f32x16::splat(1.0 / embeddings.len() as f32);
-            let mut embedding = embeddings
-                .into_iter()
-                .map(|v| <[f32; dinov3::EMBED_DIM]>::try_from(v).unwrap())
-                .fold(
-                    [f32x16::splat(0.0); dinov3::EMBED_DIM / 16],
-                    |mut acc, v| {
-                        for (c, x) in acc.iter_mut().zip(v.as_chunks::<16>().0) {
-                            *c += f32x16::from_slice(x);
-                        }
-                        acc
-                    },
-                );
-            embedding.iter_mut().for_each(|c| *c *= div);
-            let embedding = HalfVector::from_f32_slice(unsafe {
-                &*(embedding.as_ptr() as *const [f32; dinov3::EMBED_DIM])
-            });
-            anyhow::Ok(embedding)
+            mean_embedding::<{ dinov3::EMBED_DIM }>(embeddings)
         })
         .await
         .map_err(|e| anyhow!("dinov3 task panicked: {e}"))?
@@ -1178,7 +1349,7 @@ impl Engine {
         embedding: impl Borrow<HalfVector>,
         limit: i64,
         offset: i64,
-    ) -> anyhow::Result<impl Stream<Item = Image> + Send + 'a> {
+    ) -> anyhow::Result<impl Stream<Item = anyhow::Result<Image>> + Send + 'a> {
         if limit < 0 || offset < 0 {
             bail!("both limit and offset should >= 0")
         }
@@ -1196,7 +1367,7 @@ impl Engine {
             offset
         )
         .fetch(&self.pool)
-        .filter_map(|res| ready(res.ok()));
+        .map(|res| res.map_err(anyhow::Error::from));
         Ok(res)
     }
 
@@ -1205,7 +1376,7 @@ impl Engine {
         images: impl IntoIterator<Item = R> + Send + 'static,
         limit: i64,
         offset: i64,
-    ) -> anyhow::Result<impl Stream<Item = Image> + Send + 'a>
+    ) -> anyhow::Result<impl Stream<Item = anyhow::Result<Image>> + Send + 'a>
     where
         R: Read + Seek,
     {
@@ -1218,11 +1389,10 @@ impl Engine {
         images: impl IntoIterator<Item = R> + Send + 'static,
         limit: i64,
         offset: i64,
-    ) -> anyhow::Result<impl Stream<Item = Image> + Send + 'a>
+    ) -> anyhow::Result<impl Stream<Item = anyhow::Result<Image>> + Send + 'a>
     where
         R: Read + Seek,
     {
-        static CACHE: LazyLock<Cache<u64, Arc<HalfVector>>> = LazyLock::new(|| Cache::new(2 << 14));
         let images = images
             .into_iter()
             .map(|mut i| {
@@ -1231,11 +1401,10 @@ impl Engine {
                 anyhow::Ok(buf)
             })
             .try_collect::<Vec<_>>()?;
-        let mut hasher = DefaultHasher::default();
-        images.hash(&mut hasher);
-        let hash = hasher.finish();
-        let embedding = CACHE
-            .try_get_with(hash, async move {
+        let cache_key = sha256_bytes_batch_key(&images);
+        let embedding = self
+            .dinov3_search_cache
+            .try_get_with(cache_key, async move {
                 self.dinov3_embedding(images.into_iter().map(Cursor::new))
                     .await
                     .map(Arc::new)
@@ -1250,7 +1419,7 @@ impl Engine {
         image_ids: impl IntoIterator<Item = i64> + Send + 'static,
         limit: i64,
         offset: i64,
-    ) -> anyhow::Result<impl Stream<Item = Image> + Send + 'a> {
+    ) -> anyhow::Result<impl Stream<Item = anyhow::Result<Image>> + Send + 'a> {
         if limit < 0 || offset < 0 {
             bail!("both limit and offset should >= 0")
         }
@@ -1276,7 +1445,7 @@ impl Engine {
             offset
         )
         .fetch(&self.pool)
-        .filter_map(|res| ready(res.ok()));
+        .map(|res| res.map_err(anyhow::Error::from));
 
         Ok(res)
     }
@@ -1299,21 +1468,45 @@ impl Engine {
     }
 
     pub async fn image_details(&self, id: i64) -> anyhow::Result<ImageDetails> {
-        let image = sqlx::query_as!(
-            Image,
-            r#"
-            SELECT id, name, width, height
-            FROM images
-            WHERE id=$1
-            LIMIT 1
-            "#,
-            id
-        )
-        .fetch_one(&self.pool)
-        .await?;
+        let mut tx = safety::begin_repeatable_read_tx(&self.pool).await?;
+        let details = Self::image_details_in_tx(&mut tx, id).await?;
+        tx.commit().await?;
+        Ok(details)
+    }
 
-        let post = sqlx::query_as!(
-            Post,
+    /// Load the image, its parent metadata, tags and authorizing facts in one read-only snapshot.
+    pub async fn projected_image_details(
+        &self,
+        id: i64,
+        policy: &CompiledPolicy,
+        caller: &CallerContext,
+        signer: &MediaSigner,
+    ) -> anyhow::Result<ProjectedImageDetails> {
+        let mut tx = safety::begin_repeatable_read_tx(&self.pool).await?;
+        let details = Self::image_details_in_tx(&mut tx, id).await?;
+        let facts = safety::load_image_facts_in_tx(&mut tx, &[id], policy).await?;
+        let projected = project_image_details(details, &facts, policy, caller, signer)?;
+        tx.commit().await?;
+        Ok(projected)
+    }
+
+    async fn image_details_in_tx(
+        tx: &mut sqlx::Transaction<'_, Postgres>,
+        id: i64,
+    ) -> anyhow::Result<ImageDetails> {
+        let (id, name, width, height) =
+            sqlx::query_as("SELECT id, name, width, height FROM images WHERE id = $1")
+                .bind(id)
+                .fetch_one(&mut **tx)
+                .await?;
+        let image = Image {
+            id,
+            name,
+            width,
+            height,
+        };
+
+        let post = sqlx::query_as(
             r#"
             SELECT p.id, p.title
             FROM posts p
@@ -1321,25 +1514,28 @@ impl Engine {
             WHERE pi.image_id=$1
             LIMIT 1
             "#,
-            id
         )
-        .fetch_optional(&self.pool)
-        .await?;
+        .bind(id)
+        .fetch_optional(&mut **tx)
+        .await?
+        .map(|(id, title)| Post { id, title });
 
         let authors = match post.as_ref() {
             Some(post) => {
-                sqlx::query_as!(
-                    Author,
+                sqlx::query_as(
                     r#"
-                    SELECT id, name
+                    SELECT a.id, a.name
                     FROM authors a
                     JOIN author_posts ap ON a.id=ap.author_id
                     WHERE ap.post_id=$1
                     "#,
-                    &post.id
                 )
-                .fetch_all(&self.pool)
+                .bind(post.id)
+                .fetch_all(&mut **tx)
                 .await?
+                .into_iter()
+                .map(|(id, name)| Author { id, name })
+                .collect()
             }
             None => vec![],
         };
@@ -1364,7 +1560,7 @@ impl Engine {
             "#,
         )
         .bind(id)
-        .fetch_all(&self.pool)
+        .fetch_all(&mut **tx)
         .await?
         .into_iter()
         .map(|row| -> sqlx::Result<Tag> {
@@ -2228,6 +2424,9 @@ impl Engine {
         if limit < 0 || offset < 0 {
             bail!("both limit and offset should >= 0")
         }
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
         let bounds = sqlx::query("SELECT MIN(id) AS min_id, MAX(id) AS max_id FROM posts")
             .fetch_one(&self.pool)
             .await?;
@@ -2252,6 +2451,15 @@ impl Engine {
         .fetch_all(&self.pool)
         .await?;
 
+        if should_use_sparse_random_fallback(ids.len(), rows.len()) {
+            let fallback_rows = sqlx::query(RANDOM_POSTS_SPARSE_FALLBACK_SQL)
+                .bind(&ids)
+                .bind(limit)
+                .fetch_all(&self.pool)
+                .await?;
+            return advanced::map_post_rows(fallback_rows);
+        }
+
         advanced::map_post_rows(rows)
     }
 
@@ -2263,6 +2471,9 @@ impl Engine {
     ) -> anyhow::Result<Vec<Image>> {
         if limit < 0 || offset < 0 {
             bail!("both limit and offset should >= 0")
+        }
+        if limit == 0 {
+            return Ok(Vec::new());
         }
         let bounds = sqlx::query("SELECT MIN(id) AS min_id, MAX(id) AS max_id FROM images")
             .fetch_one(&self.pool)
@@ -2287,6 +2498,15 @@ impl Engine {
         .bind(&ids)
         .fetch_all(&self.pool)
         .await?;
+
+        if should_use_sparse_random_fallback(ids.len(), rows.len()) {
+            let fallback_rows = sqlx::query(RANDOM_IMAGES_SPARSE_FALLBACK_SQL)
+                .bind(&ids)
+                .bind(limit)
+                .fetch_all(&self.pool)
+                .await?;
+            return advanced::map_image_rows(fallback_rows);
+        }
 
         advanced::map_image_rows(rows)
     }
@@ -3253,6 +3473,45 @@ impl Engine {
     }
 }
 
+fn project_image_details(
+    details: ImageDetails,
+    facts: &HashMap<i64, ImageFacts>,
+    policy: &CompiledPolicy,
+    caller: &CallerContext,
+    signer: &MediaSigner,
+) -> anyhow::Result<ProjectedImageDetails> {
+    let facts = facts
+        .get(&details.image.id)
+        .ok_or(sqlx::Error::RowNotFound)?;
+    if let Some(post) = &details.post {
+        ensure!(
+            facts
+                .parent_posts
+                .iter()
+                .any(|parent| parent.post_id == post.id),
+            "image details parent is absent from its safety facts"
+        );
+    }
+    let outcome = policy.evaluate_image(facts, caller);
+    let show_post = outcome.is_user_bypassable_or_clear();
+    let public_safe = outcome.is_public_safe_clear();
+    let image = policy.project_image(&details.image, outcome, caller, signer);
+    let clear = image.is_clear();
+    let og_image_allowed = clear && public_safe;
+    Ok(ProjectedImageDetails {
+        image,
+        post: if show_post { details.post } else { None },
+        authors: if show_post {
+            details.authors
+        } else {
+            Vec::new()
+        },
+        tags: if clear { details.tags } else { Vec::new() },
+        og_image_allowed,
+        noindex: !show_post || (!og_image_allowed && policy.policy.legal.noindex_restricted),
+    })
+}
+
 /// Pure gate matching `projected_post_album` / `previews.rs`: post authors are exposed
 /// strictly when safety is disabled or at least one image or video evaluates `MediaOutcome::Clear`
 /// (blur-only, locked/placeholder, hard-blocked, and pending posts MUST return empty authors).
@@ -3268,9 +3527,131 @@ pub fn post_meta_allows_authors(
 
 #[cfg(test)]
 mod tests {
-    use super::{autocomplete_like_pattern, escape_like, post_meta_allows_authors};
+    use super::{
+        CallerContext, CompiledPolicy, Engine, ImageFacts, ImageParentPostFacts, LazySlot,
+        MediaSigner, RANDOM_IMAGES_SPARSE_FALLBACK_SQL, RANDOM_POSTS_SPARSE_FALLBACK_SQL,
+        autocomplete_like_pattern, escape_like, mean_embedding, post_meta_allows_authors,
+        project_image_details, random_ids, sha256_bytes_batch_key,
+        should_use_sparse_random_fallback,
+    };
     use crate::safety::MediaOutcome;
-    use search_types::PlaceholderPreset;
+    use futures::TryStreamExt as _;
+    use pgvector::HalfVector;
+    use search_types::{Author, Image, ImageDetails, PlaceholderPreset, Post, ProjectedImage, Tag};
+    use std::{
+        collections::{BTreeSet, HashMap},
+        io::Cursor,
+        sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        },
+        time::Duration,
+    };
+
+    #[test]
+    fn embedding_mean_requires_nonempty_complete_rows() {
+        assert!(mean_embedding::<16>(Vec::new()).is_err());
+        for width in [15, 17] {
+            assert!(mean_embedding::<16>(vec![vec![1.0; 16], vec![2.0; width]]).is_err());
+        }
+        let mean = mean_embedding::<16>(vec![vec![1.0; 16], vec![2.0; 16]]).unwrap();
+        assert_eq!(mean, pgvector::HalfVector::from_f32_slice(&[1.5; 16]));
+    }
+
+    #[test]
+    fn image_details_authorize_parent_metadata_and_tags_from_the_same_snapshot() {
+        use site_access::{ContentPolicy, PolicyAction, PolicyBypass, PublicSitePolicy};
+
+        let mut config = PublicSitePolicy {
+            revision: 1,
+            safety_enabled: true,
+            policies: vec![ContentPolicy {
+                id: "private_parent".into(),
+                name: "Private parent".into(),
+                match_expr: "author:private_artist".into(),
+                action: PolicyAction::Block,
+                bypass: PolicyBypass::default(),
+                enabled: true,
+                priority: 1,
+                grant_generation: 1,
+                preset: PlaceholderPreset::Custom,
+                except_expr: None,
+                default_tag_min: 0.45,
+            }],
+            ..PublicSitePolicy::default()
+        };
+        config.refresh_policy_digest();
+        let policy = CompiledPolicy::compile(config).unwrap();
+        let details = ImageDetails {
+            image: Image {
+                id: 9,
+                name: "photo".into(),
+                ..Default::default()
+            },
+            post: Some(Post {
+                id: 7,
+                title: "Parent title".into(),
+            }),
+            authors: vec![Author {
+                id: 3,
+                name: "private_artist".into(),
+            }],
+            tags: vec![Tag {
+                name: "old tag".into(),
+                ..Default::default()
+            }],
+        };
+        let parent = ImageParentPostFacts {
+            post_id: 7,
+            authors: ["private_artist".into()].into(),
+            ..Default::default()
+        };
+        let mut facts = ImageFacts {
+            image_id: 9,
+            parent_posts: vec![parent],
+            ..ImageFacts::completed_with_floor(Some(0.05), HashMap::new())
+        };
+        let project = |details, facts: &ImageFacts| {
+            project_image_details(
+                details,
+                &HashMap::from([(facts.image_id, facts.clone())]),
+                &policy,
+                &CallerContext::anonymous(),
+                &MediaSigner::Standalone,
+            )
+        };
+
+        let blocked = project(details.clone(), &facts).unwrap();
+        assert!(matches!(blocked.image, ProjectedImage::Placeholder { .. }));
+        assert!(blocked.post.is_none() && blocked.authors.is_empty() && blocked.tags.is_empty());
+        assert!(blocked.noindex && !blocked.og_image_allowed);
+
+        let mut allowed_details = details.clone();
+        allowed_details.authors[0].name = "public_artist".into();
+        facts.parent_posts[0].authors = ["public_artist".into()].into();
+        let allowed = project(allowed_details.clone(), &facts).unwrap();
+        assert!(allowed.image.is_clear());
+        assert_eq!(allowed.post, allowed_details.post);
+        assert_eq!(allowed.authors, allowed_details.authors);
+        assert_eq!(allowed.tags, allowed_details.tags);
+
+        facts.parent_posts.clear();
+        assert!(project(details.clone(), &facts).is_err());
+        let new_tag = Tag {
+            name: "current tag".into(),
+            ..Default::default()
+        };
+        let detached = ImageDetails {
+            image: details.image,
+            tags: vec![new_tag.clone()],
+            ..Default::default()
+        };
+        let clear = project(detached, &facts).unwrap();
+        assert!(clear.image.is_clear());
+        assert!(clear.post.is_none() && clear.authors.is_empty());
+        assert_eq!(clear.tags, vec![new_tag]);
+        assert!(!clear.noindex && clear.og_image_allowed);
+    }
 
     #[test]
     fn escapes_like_wildcards() {
@@ -3332,5 +3713,460 @@ mod tests {
         // Any Clear image or Clear video allows authors.
         assert!(post_meta_allows_authors(true, &[blurred.clone(), clear.clone()], &[]));
         assert!(post_meta_allows_authors(true, &[blurred], &[clear]));
+    }
+
+    #[tokio::test]
+    async fn streaming_methods_propagate_db_errors_instead_of_dropping_them() {
+        let engine = Engine::connect_lazy_without_models("postgres://user:pass@127.0.0.1:1/db")
+            .expect("create lazy engine");
+        let vec = HalfVector::from_f32_slice(&[1.0, 0.0, 0.0, 0.0]);
+
+        assert!(
+            engine
+                .newest_posts(10, 0)
+                .await
+                .expect("stream constructed")
+                .try_collect::<Vec<_>>()
+                .await
+                .is_err(),
+            "newest_posts must propagate SQL/connection errors"
+        );
+        assert!(
+            engine
+                .search_posts_by_title("sky", 10, 0)
+                .await
+                .expect("stream constructed")
+                .try_collect::<Vec<_>>()
+                .await
+                .is_err(),
+            "search_posts_by_title must propagate errors"
+        );
+        assert!(
+            engine
+                .search_posts_by_author("alice", 10, 0)
+                .await
+                .expect("stream constructed")
+                .try_collect::<Vec<_>>()
+                .await
+                .is_err(),
+            "search_posts_by_author must propagate errors"
+        );
+        assert!(
+            engine
+                .search_posts_by_tag("cat", 10, 0)
+                .await
+                .expect("stream constructed")
+                .try_collect::<Vec<_>>()
+                .await
+                .is_err(),
+            "search_posts_by_tag must propagate errors"
+        );
+        assert!(
+            engine
+                .search_images_by_tag("cat", 10, 0)
+                .await
+                .expect("stream constructed")
+                .try_collect::<Vec<_>>()
+                .await
+                .is_err(),
+            "search_images_by_tag must propagate errors"
+        );
+        assert!(
+            engine
+                .search_clip_inner(&vec, 10, 0)
+                .await
+                .expect("stream constructed")
+                .try_collect::<Vec<_>>()
+                .await
+                .is_err(),
+            "search_clip_inner must propagate errors"
+        );
+        assert!(
+            engine
+                .search_dinov3_inner(&vec, 10, 0)
+                .await
+                .expect("stream constructed")
+                .try_collect::<Vec<_>>()
+                .await
+                .is_err(),
+            "search_dinov3_inner must propagate errors"
+        );
+        assert!(
+            engine
+                .search_dinov3_by_id([1, 2], 10, 0)
+                .await
+                .expect("stream constructed")
+                .try_collect::<Vec<_>>()
+                .await
+                .is_err(),
+            "search_dinov3_by_id must propagate errors"
+        );
+        assert!(
+            engine.random_posts(7, 10, 0).await.is_err(),
+            "random_posts must propagate errors"
+        );
+        assert!(
+            engine.random_images(7, 10, 0).await.is_err(),
+            "random_images must propagate errors"
+        );
+    }
+
+    #[tokio::test]
+    async fn lazy_slot_drops_loader_and_cancels_reaper_when_last_clone_drops() {
+        struct DropCounter(Arc<AtomicUsize>);
+        impl Drop for DropCounter {
+            fn drop(&mut self) {
+                self.0.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+
+        let loader_drops = Arc::new(AtomicUsize::new(0));
+        let session_drops = Arc::new(AtomicUsize::new(0));
+
+        let loader_guard = DropCounter(Arc::clone(&loader_drops));
+        let session_drops_for_loader = Arc::clone(&session_drops);
+        let slot = LazySlot::new(
+            "test_drop",
+            move || {
+                let _ = &loader_guard;
+                Ok(DropCounter(Arc::clone(&session_drops_for_loader)))
+            },
+            Some(Duration::from_secs(60)),
+        );
+
+        let reaper_handle = slot.reaper_abort_handle().expect("reaper spawned");
+        let s = slot.session().await.expect("load session");
+        drop(s);
+
+        let slot_clone = slot.clone();
+        drop(slot_clone);
+        tokio::task::yield_now().await;
+        assert_eq!(loader_drops.load(Ordering::SeqCst), 0);
+        assert_eq!(session_drops.load(Ordering::SeqCst), 0);
+        assert!(
+            !reaper_handle.is_finished(),
+            "dropping one clone must not stop reaper while another clone exists"
+        );
+
+        drop(slot);
+        for _ in 0..50 {
+            if reaper_handle.is_finished()
+                && loader_drops.load(Ordering::SeqCst) == 1
+                && session_drops.load(Ordering::SeqCst) == 1
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(
+            reaper_handle.is_finished(),
+            "reaper task must terminate when last LazySlot drops"
+        );
+        assert_eq!(
+            loader_drops.load(Ordering::SeqCst),
+            1,
+            "loader closure must be dropped instead of leaked"
+        );
+        assert_eq!(
+            session_drops.load(Ordering::SeqCst),
+            1,
+            "cached session must be dropped when last LazySlot drops"
+        );
+    }
+
+    #[tokio::test]
+    async fn lazy_slot_skips_eviction_while_borrowed_then_evicts_when_idle() {
+        struct DropCounter(Arc<AtomicUsize>);
+        impl Drop for DropCounter {
+            fn drop(&mut self) {
+                self.0.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+
+        let loads = Arc::new(AtomicUsize::new(0));
+        let session_drops = Arc::new(AtomicUsize::new(0));
+        let loads_c = Arc::clone(&loads);
+        let drops_c = Arc::clone(&session_drops);
+
+        let slot = LazySlot::new(
+            "test_borrow",
+            move || {
+                loads_c.fetch_add(1, Ordering::SeqCst);
+                Ok(DropCounter(Arc::clone(&drops_c)))
+            },
+            Some(Duration::from_millis(25)),
+        );
+
+        let borrowed = slot.session().await.expect("initial load");
+        assert_eq!(loads.load(Ordering::SeqCst), 1);
+
+        // Hold active borrow well past idle_timeout: reaper must NOT evict it.
+        tokio::time::sleep(Duration::from_millis(90)).await;
+        assert_eq!(
+            session_drops.load(Ordering::SeqCst),
+            0,
+            "reaper must not evict session while caller holds Arc"
+        );
+        let second = slot.session().await.expect("reuse active session");
+        assert!(Arc::ptr_eq(&borrowed, &second));
+        assert_eq!(loads.load(Ordering::SeqCst), 1);
+
+        // Release all caller borrows: reaper must now evict once idle.
+        drop(second);
+        drop(borrowed);
+        for _ in 0..80 {
+            if session_drops.load(Ordering::SeqCst) == 1 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+        assert_eq!(
+            session_drops.load(Ordering::SeqCst),
+            1,
+            "reaper must evict session once unborrowed and idle"
+        );
+
+        let reloaded = slot.session().await.expect("reload after idle eviction");
+        assert_eq!(loads.load(Ordering::SeqCst), 2);
+        drop(reloaded);
+    }
+
+    #[tokio::test]
+    async fn embedding_caches_are_isolated_per_engine_instance() {
+        let engine_a = Engine::connect_lazy_without_models("postgres://user:pass@127.0.0.1:1/db")
+            .expect("engine a");
+        let engine_b = Engine::connect_lazy_without_models("postgres://user:pass@127.0.0.1:1/db")
+            .expect("engine b");
+        let engine_c = Engine::connect_lazy_without_models("postgres://user:pass@127.0.0.1:1/db")
+            .expect("engine c");
+
+        // 1. clip_text_cache (advanced.rs)
+        engine_a
+            .clip_text_cache
+            .insert("sunset".to_string(), Arc::new(vec![1.0, 0.0]))
+            .await;
+        engine_b
+            .clip_text_cache
+            .insert("sunset".to_string(), Arc::new(vec![0.0, 1.0]))
+            .await;
+        assert_eq!(
+            *engine_a.clip_text_vec_cached("sunset").await.unwrap(),
+            vec![1.0, 0.0]
+        );
+        assert_eq!(
+            *engine_b.clip_text_vec_cached("sunset").await.unwrap(),
+            vec![0.0, 1.0]
+        );
+        assert!(
+            engine_c.clip_text_vec_cached("sunset").await.is_err(),
+            "fresh engine must not read another engine's clip_text_cache"
+        );
+
+        // 2. dinov3_upload_cache (advanced.rs)
+        let img_bytes = b"identical-image-payload".to_vec();
+        let img_key = site_access::sha256_hex(&img_bytes);
+        engine_a
+            .dinov3_upload_cache
+            .insert(img_key.clone(), Arc::new(vec![2.0, 0.0]))
+            .await;
+        engine_b
+            .dinov3_upload_cache
+            .insert(img_key, Arc::new(vec![0.0, 3.0]))
+            .await;
+        assert_eq!(
+            *engine_a
+                .dinov3_upload_vec_cached(img_bytes.clone())
+                .await
+                .unwrap(),
+            vec![2.0, 0.0]
+        );
+        assert_eq!(
+            *engine_b
+                .dinov3_upload_vec_cached(img_bytes.clone())
+                .await
+                .unwrap(),
+            vec![0.0, 3.0]
+        );
+        assert!(
+            engine_c.dinov3_upload_vec_cached(img_bytes.clone()).await.is_err(),
+            "fresh engine must not read another engine's dinov3_upload_cache"
+        );
+
+        // 3. clip_search_cache (search_clip_cached)
+        let hv = Arc::new(HalfVector::from_f32_slice(&[1.0, 0.0, 0.0, 0.0]));
+        engine_a
+            .clip_search_cache
+            .insert(vec!["sunset".to_string()], Arc::clone(&hv))
+            .await;
+        assert!(
+            engine_a.search_clip_cached(["sunset"], 5, 0).await.is_ok(),
+            "engine_a should hit its own clip_search_cache without needing a tokenizer"
+        );
+        assert!(
+            engine_c.search_clip_cached(["sunset"], 5, 0).await.is_err(),
+            "engine_c must not inherit engine_a's clip_search_cache"
+        );
+
+        // 4. dinov3_search_cache (search_dinov3_cached)
+        let batch_key = sha256_bytes_batch_key(std::slice::from_ref(&img_bytes));
+        engine_a
+            .dinov3_search_cache
+            .insert(batch_key, hv)
+            .await;
+        assert!(
+            engine_a
+                .search_dinov3_cached([Cursor::new(img_bytes.clone())], 5, 0)
+                .await
+                .is_ok(),
+            "engine_a should hit its own dinov3_search_cache without needing dinov3_session"
+        );
+        assert!(
+            engine_c
+                .search_dinov3_cached([Cursor::new(img_bytes)], 5, 0)
+                .await
+                .is_err(),
+            "engine_c must not inherit engine_a's dinov3_search_cache"
+        );
+    }
+
+    #[test]
+    fn sha256_bytes_batch_key_avoids_boundary_and_order_collisions() {
+        let k_ab_c = sha256_bytes_batch_key(&[b"ab".to_vec(), b"c".to_vec()]);
+        let k_a_bc = sha256_bytes_batch_key(&[b"a".to_vec(), b"bc".to_vec()]);
+        let k_abc = sha256_bytes_batch_key(&[b"abc".to_vec()]);
+        let k_c_ab = sha256_bytes_batch_key(&[b"c".to_vec(), b"ab".to_vec()]);
+
+        assert_ne!(k_ab_c, k_a_bc);
+        assert_ne!(k_ab_c, k_abc);
+        assert_ne!(k_a_bc, k_abc);
+        assert_ne!(k_ab_c, k_c_ab);
+        assert_eq!(
+            k_ab_c,
+            sha256_bytes_batch_key(&[b"ab".to_vec(), b"c".to_vec()])
+        );
+    }
+
+    #[test]
+    fn random_ids_handles_extreme_i64_bounds_without_overflow() {
+        // Previously `(max - min + 1)` overflowed `i64` for full-range and near-MAX spans.
+        for (min, max) in [
+            (i64::MIN, i64::MAX),
+            (0, i64::MAX),
+            (i64::MIN, 0),
+            (i64::MAX - 3, i64::MAX),
+            (i64::MIN, i64::MIN + 3),
+            (42, 42),
+        ] {
+            let ids = random_ids(12345, min, max, 50, 0);
+            assert!(!ids.is_empty(), "non-empty range [{min}, {max}] must yield ids");
+            assert!(
+                ids.iter().all(|&id| id >= min && id <= max),
+                "all ids must stay within [{min}, {max}]"
+            );
+            let unique: BTreeSet<i64> = ids.iter().copied().collect();
+            assert_eq!(unique.len(), ids.len(), "page ids must be deduplicated");
+            assert_eq!(ids, random_ids(12345, min, max, 50, 0));
+        }
+
+        assert_eq!(random_ids(7, 42, 42, 50, 0), vec![42]);
+        assert!(random_ids(7, 10, 5, 50, 0).is_empty());
+        assert!(random_ids(7, 1, 100, 0, 0).is_empty());
+        assert!(random_ids(7, 1, 100, -5, 0).is_empty());
+    }
+
+    #[test]
+    fn sparse_random_fallback_trigger_and_seek_wraparound_contract() {
+        // Dense tables stay on the fast direct probe path.
+        assert!(!should_use_sparse_random_fallback(0, 0));
+        assert!(!should_use_sparse_random_fallback(50, 50));
+        assert!(!should_use_sparse_random_fallback(50, 13));
+        assert!(!should_use_sparse_random_fallback(3, 3));
+
+        // Empty or sparse (<25%) probe hits trigger indexed seek+wraparound fallback.
+        assert!(should_use_sparse_random_fallback(50, 0));
+        assert!(should_use_sparse_random_fallback(50, 12));
+        assert!(should_use_sparse_random_fallback(1, 0));
+
+        // Verify both fallback SQL statements use PK-indexed seek + wraparound (never ORDER BY RANDOM()).
+        for (label, sql, alias) in [
+            ("posts", RANDOM_POSTS_SPARSE_FALLBACK_SQL, "p"),
+            ("images", RANDOM_IMAGES_SPARSE_FALLBACK_SQL, "i"),
+        ] {
+            assert!(
+                !sql.to_ascii_uppercase().contains("RANDOM()"),
+                "{label} fallback must not full-scan with RANDOM()"
+            );
+            assert!(
+                sql.contains(&format!("WHERE {alias}.id >= probes.target ORDER BY {alias}.id ASC LIMIT 1")),
+                "{label} fallback must perform indexed >= seek"
+            );
+            assert!(
+                sql.contains(&format!("ORDER BY {alias}.id ASC LIMIT 1")),
+                "{label} fallback must wrap around to MIN(id)"
+            );
+            assert!(
+                sql.contains("upper_fill") && sql.contains("lower_fill") && sql.contains("DISTINCT ON (id)"),
+                "{label} fallback must include wraparound fill and deduplication"
+            );
+        }
+
+        // Reference simulation of RANDOM_*_SPARSE_FALLBACK_SQL over sparse tables:
+        // guarantees non-empty, deduplicated, deterministic results for any non-empty ID set.
+        let simulate_fallback = |existing: &[i64], probes: &[i64], limit: usize| -> Vec<i64> {
+            let set: BTreeSet<i64> = existing.iter().copied().collect();
+            if set.is_empty() || limit == 0 {
+                return Vec::new();
+            }
+            let min_existing = *set.first().unwrap();
+            let mut deduped: Vec<i64> = Vec::new();
+            for &target in probes {
+                let hit = set.range(target..).next().copied().unwrap_or(min_existing);
+                if !deduped.contains(&hit) {
+                    deduped.push(hit);
+                }
+            }
+            let start = deduped[0];
+            for id in set.range((std::ops::Bound::Excluded(start), std::ops::Bound::Unbounded)) {
+                if deduped.len() >= limit {
+                    break;
+                }
+                if !deduped.contains(id) {
+                    deduped.push(*id);
+                }
+            }
+            for id in set.range(..start) {
+                if deduped.len() >= limit {
+                    break;
+                }
+                if !deduped.contains(id) {
+                    deduped.push(*id);
+                }
+            }
+            deduped.truncate(limit);
+            deduped
+        };
+
+        // Extremely sparse IDs where direct random_ids hits 0 rows.
+        let sparse_ids = [1_i64, 500_000, 1_000_000, 5_000_000, 10_000_000];
+        let probes = random_ids(99, 1, 10_000_000, 50, 0);
+        let direct_hits: Vec<i64> = probes
+            .iter()
+            .copied()
+            .filter(|id| sparse_ids.contains(id))
+            .collect();
+        assert!(should_use_sparse_random_fallback(probes.len(), direct_hits.len()));
+        let resolved = simulate_fallback(&sparse_ids, &probes, 50);
+        assert_eq!(resolved.len(), sparse_ids.len());
+        assert_eq!(
+            resolved.iter().copied().collect::<BTreeSet<_>>(),
+            sparse_ids.into_iter().collect::<BTreeSet<_>>()
+        );
+
+        // Pathologically skewed sparse IDs: 9 clustered rows + 1 huge outlier.
+        let skewed_ids = [1_i64, 2, 3, 4, 5, 6, 7, 8, 9, 1_000_000_000];
+        let skewed_probes = random_ids(42, 1, 1_000_000_000, 50, 0);
+        let skewed_resolved = simulate_fallback(&skewed_ids, &skewed_probes, 50);
+        assert_eq!(skewed_resolved.len(), skewed_ids.len());
+        assert!(simulate_fallback(&[], &skewed_probes, 50).is_empty());
     }
 }

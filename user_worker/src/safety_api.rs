@@ -782,7 +782,7 @@ pub async fn accept_terms(
         &TermsAcceptReq {
             terms_version: policy.legal.terms_version,
             terms_digest: policy.legal.terms_digest.clone(),
-            accepted_at: now,
+            accepted_at: Some(now),
             self_attestation: Some(self_attested),
             sid: active.sid.clone(),
         },
@@ -1155,30 +1155,13 @@ pub async fn identity_link_wallet(
                     "SIWE statement must exactly match the wallet-link account and purpose",
                 );
             }
-            let now = session::now_secs();
-            let Some(iat) = siwe::parse_rfc3339_epoch(&msg.issued_at) else {
-                return auth::api_error(StatusCode::UNAUTHORIZED, "invalid issued-at timestamp");
-            };
-            if now.abs_diff(iat) > config::SIWE_MAX_AGE_SECS {
-                return auth::api_error(StatusCode::UNAUTHORIZED, "message issued-at out of range");
-            }
-            if let Some(exp_str) = &msg.expiration_time {
-                let Some(exp) = siwe::parse_rfc3339_epoch(exp_str) else {
-                    return auth::api_error(
-                        StatusCode::UNAUTHORIZED,
-                        "invalid expiration timestamp",
-                    );
-                };
-                if exp <= now {
-                    return auth::api_error(StatusCode::UNAUTHORIZED, "message expired");
-                }
-            }
-            match challenge_do::consume_nonce(&st.env, &msg.nonce, nonce_purpose).await {
-                Ok(true) => {}
-                Ok(false) => {
-                    return auth::api_error(StatusCode::UNAUTHORIZED, "unknown or expired nonce");
-                }
-                Err(_) => return auth::internal_error(),
+            let now_ms = worker::Date::now().as_millis();
+            if let Err(r) = auth::consume_siwe_nonce(&msg, now_ms, async |nonce| {
+                challenge_do::consume_nonce(&st.env, nonce, nonce_purpose).await
+            })
+            .await
+            {
+                return r;
             }
             let addr = match siwe::recover_address(raw_msg, &req.signature) {
                 Ok(a) => a,
@@ -1205,20 +1188,19 @@ pub async fn identity_link_wallet(
                 assurance_verified_at: None,
                 assurance_expires_at: None,
             };
-            if let Err(r) = identity::link_identity_atomic(
+            let binding_id = match identity::link_identity_atomic(
                 &st,
                 &active.user_id,
                 &ident,
                 purpose,
                 active.sid.as_deref(),
-            )
-            .await
-            {
-                return r;
-            }
+            ).await {
+                Ok(binding) => binding,
+                Err(r) => return r,
+            };
             if purpose == "login"
                 && let Err(r) =
-                    identity::rotate_session_on_identity_link(&st, &cookies, &active, &ident).await
+                    identity::rotate_session_on_identity_link(&st, &cookies, &active, &ident, binding_id).await
             {
                 return r;
             }
@@ -1276,20 +1258,19 @@ pub async fn identity_link_wallet(
                 assurance_verified_at: None,
                 assurance_expires_at: None,
             };
-            if let Err(r) = identity::link_identity_atomic(
+            let binding_id = match identity::link_identity_atomic(
                 &st,
                 &active.user_id,
                 &ident,
                 purpose,
                 active.sid.as_deref(),
-            )
-            .await
-            {
-                return r;
-            }
+            ).await {
+                Ok(binding) => binding,
+                Err(r) => return r,
+            };
             if purpose == "login"
                 && let Err(r) =
-                    identity::rotate_session_on_identity_link(&st, &cookies, &active, &ident).await
+                    identity::rotate_session_on_identity_link(&st, &cookies, &active, &ident, binding_id).await
             {
                 return r;
             }

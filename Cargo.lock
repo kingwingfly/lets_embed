@@ -1534,6 +1534,7 @@ dependencies = [
  "serde_json",
  "sqlx",
  "struson",
+ "tempfile",
  "tokio",
  "tokio-stream",
 ]
@@ -1671,6 +1672,7 @@ dependencies = [
  "anyhow",
  "fast_image_resize",
  "image",
+ "model_output",
  "ort",
 ]
 
@@ -1840,6 +1842,7 @@ dependencies = [
  "dinov3",
  "dotenvy",
  "futures",
+ "model_output",
  "nvml-wrapper",
  "opendal",
  "opentelemetry",
@@ -1853,6 +1856,7 @@ dependencies = [
  "sqlx",
  "starve-not",
  "sysinfo",
+ "tempfile",
  "tokio",
  "tokio-stream",
  "tokio-util",
@@ -2872,7 +2876,11 @@ dependencies = [
  "db",
  "dotenvy",
  "futures",
+ "http",
+ "http-body-util",
  "httpdate",
+ "hyper",
+ "hyper-util",
  "imagesize",
  "libvips",
  "mime_guess",
@@ -2881,6 +2889,7 @@ dependencies = [
  "reqwest",
  "serde",
  "serde_json",
+ "sha2 0.10.9",
  "tokio",
  "tokio-util",
  "tracing",
@@ -3676,6 +3685,7 @@ version = "0.37.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "b1f111c8c41e7c61a49cd34e44c7619462967221a6443b0ec299e0ac30cfb9b1"
 dependencies = [
+ "cc",
  "pkg-config",
  "vcpkg",
 ]
@@ -3957,6 +3967,13 @@ dependencies = [
  "libc",
  "wasi",
  "windows-sys 0.61.2",
+]
+
+[[package]]
+name = "model_output"
+version = "0.1.0"
+dependencies = [
+ "ort",
 ]
 
 [[package]]
@@ -6514,6 +6531,7 @@ dependencies = [
  "anyhow",
  "fast_image_resize",
  "image",
+ "model_output",
  "ort",
  "tokenizers",
 ]
@@ -8114,7 +8132,10 @@ dependencies = [
  "solana-transaction",
  "spl-associated-token-account-interface",
  "spl-token-interface",
+ "sqlx",
  "subtle",
+ "time",
+ "tokio",
  "tower-cookies",
  "tower-service",
  "url",
@@ -8351,6 +8372,7 @@ dependencies = [
  "fast_image_resize",
  "futures",
  "image",
+ "model_output",
  "ort",
  "reqwest",
  "scraper",
