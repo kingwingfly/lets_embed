@@ -3,7 +3,7 @@ use lets_embed_ui::{
     Density, GalleryCard, GalleryCardKind, GalleryMask, GalleryMaskPreset, GalleryMedia,
     GalleryMediaKind, ReportTargetKind, ViewerItem,
 };
-pub use search_types::ProjectedImageDetails;
+pub use search_types::{ProjectedImageDetails, RandomBounds};
 use search_types::{MaskMetadata, PlaceholderPreset, ProjectedImage, ProjectedVideo};
 use serde::{Deserialize, Serialize};
 use site_access::{AgeGateTrigger, AgeVerificationPolicy};
@@ -29,6 +29,21 @@ pub fn parse_url_limit(raw: Option<&str>) -> i64 {
 pub fn parse_url_min_similarity(raw: Option<&str>) -> Option<f32> {
     raw.and_then(|s| s.trim().parse::<f32>().ok())
         .filter(|v| v.is_finite() && (0.0..=1.0).contains(v))
+}
+
+/// Parse optional URL `total` (and optional `min`) query parameters for pinned
+/// `Mode::Random` snapshots. Returns `None` if `total` is missing/non-positive,
+/// `min` is non-empty and unparseable, or `min + total - 1` overflows `i64::MAX`.
+pub fn parse_url_random_bounds(
+    total_raw: Option<&str>,
+    min_raw: Option<&str>,
+) -> Option<RandomBounds> {
+    let total = total_raw.and_then(|s| s.trim().parse::<i64>().ok())?;
+    let min = match min_raw.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(raw) => Some(raw.parse::<i64>().ok()?),
+        None => None,
+    };
+    RandomBounds::from_total_and_min(total, min)
 }
 
 /// Pending client-side single-image search payload bound to the URL nonce that triggered it,
@@ -329,6 +344,11 @@ pub struct SearchResponse {
     pub posts: Vec<PostItem>,
     pub images: Vec<ProjectedImage>,
     pub has_more: bool,
+    /// Snapshot ID bounds resolved for `Mode::Random` so the client can record
+    /// `total` (plus `min` when != 1) in the URL and reuse the same snapshot
+    /// across infinite scroll pages and shared links.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub random_bounds: Option<RandomBounds>,
 }
 
 // ---------------------------------------------------------------------------
@@ -681,10 +701,10 @@ pub fn navigate_external(href: &str) {
 #[cfg(test)]
 mod tests {
     use super::{
-        DEFAULT_SEARCH_LIMIT, MASK_NO_UNLOCK_MARKER, MAX_SEARCH_LIMIT, image_card_label,
-        image_card_tooltip, image_display_name, image_full_name, mask_to_ui, parse_url_limit,
-        parse_url_min_similarity, projected_image_to_card, projected_image_to_viewer_item,
-        unlock_href_for_mask,
+        DEFAULT_SEARCH_LIMIT, MASK_NO_UNLOCK_MARKER, MAX_SEARCH_LIMIT, RandomBounds,
+        image_card_label, image_card_tooltip, image_display_name, image_full_name, mask_to_ui,
+        parse_url_limit, parse_url_min_similarity, parse_url_random_bounds,
+        projected_image_to_card, projected_image_to_viewer_item, unlock_href_for_mask,
     };
     use search_types::{MaskMetadata, PlaceholderPreset, ProjectedImage};
 
@@ -709,6 +729,36 @@ mod tests {
         assert_eq!(parse_url_min_similarity(Some("-0.1")), None);
         assert_eq!(parse_url_min_similarity(Some("1.2")), None);
         assert_eq!(parse_url_min_similarity(Some("NaN")), None);
+    }
+
+    #[test]
+    fn parse_url_random_bounds_validates_total_and_optional_min() {
+        assert_eq!(parse_url_random_bounds(None, None), None);
+        assert_eq!(parse_url_random_bounds(None, Some("10")), None);
+        assert_eq!(parse_url_random_bounds(Some("0"), None), None);
+        assert_eq!(parse_url_random_bounds(Some("-5"), None), None);
+        assert_eq!(parse_url_random_bounds(Some("abc"), None), None);
+        assert_eq!(parse_url_random_bounds(Some("5000"), Some("bad")), None);
+        assert_eq!(
+            parse_url_random_bounds(Some("2"), Some(&i64::MAX.to_string())),
+            None
+        );
+
+        assert_eq!(
+            parse_url_random_bounds(Some("5000"), None),
+            Some(RandomBounds { min: 1, max: 5000 })
+        );
+        assert_eq!(
+            parse_url_random_bounds(Some("5000"), Some("")),
+            Some(RandomBounds { min: 1, max: 5000 })
+        );
+        assert_eq!(
+            parse_url_random_bounds(Some("4001"), Some("1000")),
+            Some(RandomBounds {
+                min: 1000,
+                max: 5000
+            })
+        );
     }
 
     #[test]
