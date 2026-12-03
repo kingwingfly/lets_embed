@@ -204,6 +204,13 @@ npm ci
      --substitutions=_REPO="us-central1-docker.pkg.dev/<PROJECT_ID>/images" .
    ```
 
+   For CPU-only builds (`embed:cpu`, `lets-embed-web:cpu`, and `img2webp:latest`, skipping all CUDA images), use [`cloudbuild-cpu.yaml`](cloudbuild-cpu.yaml):
+
+   ```sh
+   gcloud builds submit --config=cloudbuild-cpu.yaml \
+     --substitutions=_REPO="us-central1-docker.pkg.dev/<PROJECT_ID>/images" .
+   ```
+
    To build only a single target (for example, `lets-embed-web-cpu`) without building the CUDA and utility images:
 
    ```sh
