@@ -242,7 +242,7 @@ async fn main() -> anyhow::Result<()> {
         .with(tracing_subscriber::fmt::layer())
         .with(
             EnvFilter::try_from_default_env()
-                .unwrap_or("lets_embed_web=info,search_engine=info".into()),
+                .unwrap_or("lets_embed_web=info,app=info,search_engine=info".into()),
         )
         .init();
 

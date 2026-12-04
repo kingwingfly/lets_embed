@@ -291,6 +291,17 @@ impl CompiledExpr {
         }
     }
 
+    pub fn references_image_state(&self) -> bool {
+        match self {
+            Self::Predicate(CompiledPredicate::WdTag { .. } | CompiledPredicate::Unclassified) => {
+                true
+            }
+            Self::Predicate(_) => false,
+            Self::Not(inner) => inner.references_image_state(),
+            Self::And(items) | Self::Or(items) => items.iter().any(Self::references_image_state),
+        }
+    }
+
     /// Lowest `min_score` threshold across all `WdTag` leaves in this expression, if any.
     pub fn min_wd_tag_threshold(&self) -> Option<f32> {
         match self {
@@ -470,6 +481,16 @@ impl CompiledPolicyItem {
                 .not(),
             ),
         }
+    }
+
+    /// Returns `true` if either `match_expr` or `except_expr` depends on per-image state
+    /// (`WdTag` or `Unclassified`), rather than purely post-level metadata (`PostTag` / `Author`).
+    pub fn references_image_state(&self) -> bool {
+        self.match_expr.references_image_state()
+            || self
+                .except_expr
+                .as_ref()
+                .is_some_and(CompiledExpr::references_image_state)
     }
 
     /// Lowest `min_score` threshold across all `WdTag` leaves in `match_expr` and `except_expr`.
@@ -1303,6 +1324,18 @@ impl CompiledPolicy {
         qb: &mut QueryBuilder<Postgres>,
         img_alias: &'static str,
     ) -> bool {
+        self.push_caller_bypassable_or_clear_image_sql(qb, &CallerContext::anonymous(), img_alias)
+    }
+
+    /// Caller-aware counterpart to [`Self::push_indexable_image_sql`]: keeps images that
+    /// evaluate either `Clear` OR restricted only by user-bypassable / caller-granted
+    /// policies (`MediaOutcome::is_user_bypassable_or_clear()`).
+    pub fn push_caller_bypassable_or_clear_image_sql(
+        &self,
+        qb: &mut QueryBuilder<Postgres>,
+        caller: &CallerContext,
+        img_alias: &'static str,
+    ) -> bool {
         if !self.is_enabled() {
             return false;
         }
@@ -1317,15 +1350,16 @@ impl CompiledPolicy {
         let allow_unknown = self.policy.unclassified_mode == UnclassifiedMode::Continue;
         let expected_vocab = self.policy.vocab_digest.as_str();
         for item in &self.policies {
-            let bypassable = policy_has_user_unlock_path(item, &self.policy);
+            let bypassable = caller.has_direct_grant(&item.policy_ref)
+                || policy_has_user_unlock_path(item, &self.policy);
             if !bypassable {
-                // Non-bypassable policy (zero user unlock path) MUST evaluate strictly to FALSE
+                // Non-bypassable unsatisfied policy MUST evaluate strictly to FALSE
                 // (or NOT TRUE when UnclassifiedMode::Continue waives indeterminate coverage).
                 qb.push(" AND ");
                 push_policy_strictly_false_sql(qb, item, img_alias, expected_vocab, allow_unknown);
                 emitted = true;
             } else if item.references_wd_tags && !allow_unknown {
-                // Bypassable WD-tag policy may match (TRUE) or not match (FALSE),
+                // Granted or bypassable WD-tag policy may match (TRUE) or not match (FALSE),
                 // but indeterminate coverage (NULL / Unknown) fails closed under Placeholder mode.
                 qb.push(" AND ");
                 push_policy_not_unknown_sql(qb, item, img_alias, expected_vocab);
@@ -1334,6 +1368,68 @@ impl CompiledPolicy {
         }
 
         emitted
+    }
+
+    /// Check whether post-level-only rules (`post_tag:` / `author:` with no image-state
+    /// predicates) already disqualify EVERY image in this post from being `Clear`
+    /// (`cannot_be_clear`) or even user-bypassable (`cannot_be_bypassable`).
+    pub(crate) fn post_level_only_restrictions(
+        &self,
+        post_tags: &HashSet<String>,
+        authors: &HashSet<String>,
+        caller: &CallerContext,
+    ) -> (bool, bool) {
+        if !self.is_enabled() {
+            return (false, false);
+        }
+        let empty_wd = HashMap::new();
+        let mut cannot_be_clear = false;
+        let mut cannot_be_bypassable = false;
+        for item in &self.policies {
+            if item.references_image_state() || caller.has_direct_grant(&item.policy_ref) {
+                continue;
+            }
+            if item.eval_context(true, true, Some(0.0), &empty_wd, post_tags, authors)
+                == TriBool::True
+            {
+                cannot_be_clear = true;
+                if !policy_has_user_unlock_path(item, &self.policy) {
+                    cannot_be_bypassable = true;
+                }
+            }
+        }
+        (cannot_be_clear, cannot_be_bypassable)
+    }
+
+    /// Build a bounded `LATERAL (... LIMIT 1)` query finding, for each `(post_id, after_image_id)`
+    /// pair, the earliest `image_id > after_image_id` in `post_images` that satisfies either:
+    /// - `clear_only == true`: strictly `Clear` for `(self, caller)`
+    /// - `clear_only == false`: `Clear` or user-bypassable for `(self, caller)`
+    ///
+    /// Used by progressive cover selection in `Engine::projected_post_gallery_covers` so mixed
+    /// or large albums never eagerly hydrate `ImageFacts` for thousands of non-cover images.
+    pub fn build_post_first_matching_image_query(
+        &self,
+        post_ids: &[i64],
+        after_image_ids: &[i64],
+        caller: &CallerContext,
+        clear_only: bool,
+    ) -> QueryBuilder<Postgres> {
+        debug_assert_eq!(post_ids.len(), after_image_ids.len());
+        let mut qb = QueryBuilder::<Postgres>::new(
+            "SELECT u.post_id, found.image_id FROM UNNEST(",
+        );
+        qb.push_bind(post_ids.to_vec());
+        qb.push("::BIGINT[], ");
+        qb.push_bind(after_image_ids.to_vec());
+        qb.push("::BIGINT[]) AS u(post_id, after_image_id) CROSS JOIN LATERAL (SELECT pi.image_id FROM post_images pi JOIN images i ON i.id = pi.image_id WHERE pi.post_id = u.post_id AND pi.image_id > u.after_image_id");
+        if clear_only {
+            self.push_caller_allowed_image_sql(&mut qb, caller, "i");
+        } else {
+            self.push_caller_bypassable_or_clear_image_sql(&mut qb, caller, "i");
+        }
+        qb.push(" ORDER BY pi.image_id ASC LIMIT 1) found");
+        qb
     }
 
     /// Build a complete, `MATERIALIZED`-CTE-backed Postgres query for anonymous XML sitemap
@@ -1389,6 +1485,80 @@ impl CompiledPolicy {
         qb.push_bind(limit);
         qb.push(" OFFSET ");
         qb.push_bind(offset);
+        qb
+    }
+
+    /// Build a scoped, zero-`OFFSET` Postgres query for anonymous XML sitemap post covers
+    /// strictly inside an inclusive `posts.id` range `[min_id, max_id]`.
+    ///
+    /// Unlike [`Self::build_sitemap_entries_query`], this NEVER scans `posts` before `min_id`
+    /// and NEVER materializes `_sm_blocked_images` across the entire `wd_tag_images` table:
+    /// `_sm_blocked_images` probes `wd_tag_images_pkey(wd_tag_id, image_id)` strictly for the
+    /// distinct cover IDs within `[min_id, max_id]` in ascending `image_id` order.
+    pub fn build_sitemap_entries_in_range_query(
+        &self,
+        min_id: i64,
+        max_id: i64,
+    ) -> QueryBuilder<Postgres> {
+        let part = self.sitemap_policy_partition();
+        let blocked_tags = &part.blocked_tags;
+        let allow_unknown = self.policy.unclassified_mode == UnclassifiedMode::Continue;
+        let mut qb = QueryBuilder::<Postgres>::new("");
+
+        if blocked_tags.is_empty() {
+            qb.push(
+                "SELECT c.image_id AS cover_id, to_char(p.created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD') AS lastmod FROM posts p CROSS JOIN LATERAL (SELECT pi.image_id FROM post_images pi WHERE pi.post_id = p.id ORDER BY pi.image_id ASC LIMIT 1) c JOIN images i ON i.id = c.image_id WHERE p.id >= ",
+            );
+            qb.push_bind(min_id);
+            qb.push(" AND p.id <= ");
+            qb.push_bind(max_id);
+            self.push_sitemap_where_clauses(&mut qb);
+            qb.push(" ORDER BY p.id DESC");
+            return qb;
+        }
+
+        let min_s = blocked_tags
+            .iter()
+            .map(|(_, s)| *s)
+            .fold(f32::INFINITY, f32::min);
+        let uniform = blocked_tags.iter().all(|(_, s)| *s == min_s);
+        let names: Vec<String> = blocked_tags.iter().map(|(n, _)| n.clone()).collect();
+
+        if uniform {
+            qb.push("WITH _sm_blocked_tags AS MATERIALIZED (SELECT id FROM wd_tags WHERE name = ANY(");
+            qb.push_bind(names);
+            qb.push("::TEXT[])), ");
+        } else {
+            let mins: Vec<f32> = blocked_tags.iter().map(|(_, s)| *s).collect();
+            qb.push("WITH _sm_blocked_tags AS MATERIALIZED (SELECT wt.id, req.min_score FROM wd_tags wt JOIN UNNEST(");
+            qb.push_bind(names);
+            qb.push("::TEXT[], ");
+            qb.push_bind(mins);
+            qb.push("::REAL[]) AS req(tag_name, min_score) ON wt.name = req.tag_name), ");
+        }
+
+        qb.push(
+            "_sm_bucket_covers AS MATERIALIZED (SELECT p.id AS post_id, c.image_id AS cover_id, to_char(p.created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD') AS lastmod FROM posts p CROSS JOIN LATERAL (SELECT pi.image_id FROM post_images pi WHERE pi.post_id = p.id ORDER BY pi.image_id ASC LIMIT 1) c WHERE p.id >= ",
+        );
+        qb.push_bind(min_id);
+        qb.push(" AND p.id <= ");
+        qb.push_bind(max_id);
+        qb.push(
+            "), _sm_cover_ids AS MATERIALIZED (SELECT DISTINCT cover_id FROM _sm_bucket_covers ORDER BY cover_id ASC), _sm_blocked_images AS MATERIALIZED (SELECT ci.cover_id AS image_id FROM _sm_cover_ids ci WHERE EXISTS (SELECT 1 FROM _sm_blocked_tags bt JOIN wd_tag_images wti ON wti.wd_tag_id = bt.id AND wti.image_id = ci.cover_id WHERE wti.score >= ",
+        );
+        if uniform {
+            qb.push_bind(min_s);
+        } else {
+            qb.push("bt.min_score");
+        }
+        qb.push(")) SELECT bc.cover_id, bc.lastmod FROM _sm_bucket_covers bc JOIN images i ON i.id = bc.cover_id LEFT JOIN _sm_blocked_images _smb ON _smb.image_id = i.id WHERE ");
+        if allow_unknown {
+            qb.push("(_smb.image_id IS NULL OR i.status <> 'completed'::process_status)");
+        } else {
+            qb.push("_smb.image_id IS NULL");
+        }
+        self.push_sitemap_where_clauses(&mut qb);
+        qb.push(" ORDER BY bc.post_id DESC");
         qb
     }
 
@@ -2442,19 +2612,47 @@ pub(crate) async fn load_image_facts_in_tx(
 
     if policy.is_enabled() {
         if !policy.referenced_wd_tags.is_empty() {
-            let wd_rows = sqlx::query(
+            // Materialize the small safety tag set once. For normal safety policies (<= 32 tags),
+            // probe `wd_tag_images_pkey(wd_tag_id, image_id)` in ascending `image_id` order so
+            // Postgres never scans `idx_image_wd_tags_image_id` and fetches all ~50 unrelated
+            // tags per image from the heap on cold cache.
+            let wd_sql = if policy.referenced_wd_tags.len() <= 32 {
                 r#"
-                SELECT wti.image_id, wt.name::TEXT AS name, wti.score
+                WITH target_tags AS MATERIALIZED (
+                    SELECT id, name::TEXT AS name
+                    FROM wd_tags
+                    WHERE name = ANY($2::TEXT[])
+                ),
+                target_images AS MATERIALIZED (
+                    SELECT DISTINCT image_id
+                    FROM UNNEST($1::BIGINT[]) AS u(image_id)
+                    ORDER BY image_id ASC
+                )
+                SELECT wti.image_id, tt.name, wti.score
+                FROM target_tags tt
+                CROSS JOIN target_images ti
+                JOIN wd_tag_images wti
+                  ON wti.wd_tag_id = tt.id
+                 AND wti.image_id = ti.image_id
+                "#
+            } else {
+                r#"
+                WITH target_tags AS MATERIALIZED (
+                    SELECT id, name::TEXT AS name
+                    FROM wd_tags
+                    WHERE name = ANY($2::TEXT[])
+                )
+                SELECT wti.image_id, tt.name, wti.score
                 FROM wd_tag_images wti
-                JOIN wd_tags wt ON wt.id = wti.wd_tag_id
+                JOIN target_tags tt ON tt.id = wti.wd_tag_id
                 WHERE wti.image_id = ANY($1::BIGINT[])
-                  AND wt.name = ANY($2::TEXT[])
-                "#,
-            )
-            .bind(image_ids)
-            .bind(&policy.referenced_wd_tags)
-            .fetch_all(&mut **tx)
-            .await?;
+                "#
+            };
+            let wd_rows = sqlx::query(wd_sql)
+                .bind(image_ids)
+                .bind(&policy.referenced_wd_tags)
+                .fetch_all(&mut **tx)
+                .await?;
 
             for row in wd_rows {
                 let image_id: i64 = row.try_get("image_id")?;
@@ -4077,6 +4275,106 @@ mod tests {
         assert!(entries_sql.as_str().contains("_sm_blocked_images AS MATERIALIZED"));
         assert!(entries_sql.as_str().contains("CROSS JOIN LATERAL"));
         assert!(entries_sql.as_str().contains("ORDER BY p.id DESC LIMIT"));
+
+        // 7d. Scoped ID-range bucket sitemap query never uses OFFSET and scopes
+        //     `_sm_blocked_images` strictly to `_sm_cover_ids` in `[min_id, max_id]`.
+        let mut range_qb = compiled.build_sitemap_entries_in_range_query(5001, 10_000);
+        let range_built = range_qb.build();
+        let range_sql = range_built.sql();
+        assert!(range_sql.as_str().contains("_sm_bucket_covers AS MATERIALIZED"));
+        assert!(range_sql.as_str().contains("_sm_cover_ids AS MATERIALIZED"));
+        assert!(range_sql.as_str().contains("_sm_blocked_images AS MATERIALIZED"));
+        assert!(range_sql.as_str().contains("WHERE p.id >= "));
+        assert!(range_sql.as_str().contains("AND p.id <= "));
+        assert!(range_sql.as_str().contains("AND wti.image_id = ci.cover_id"));
+        assert!(!range_sql.as_str().contains(" OFFSET "));
+
+        // 7e. Progressive Wave-2 gallery cover fallback queries use `LATERAL (... LIMIT 1)`
+        //     for both strict-Clear and caller-aware bypassable-or-Clear matching.
+        let mut clear_qb =
+            compiled.build_post_first_matching_image_query(&[10, 20], &[100, 200], &anon, true);
+        let clear_built = clear_qb.build();
+        let clear_sql = clear_built.sql();
+        assert!(clear_sql.as_str().contains("CROSS JOIN LATERAL"));
+        assert!(clear_sql.as_str().contains("AND pi.image_id > u.after_image_id"));
+        assert!(clear_sql.as_str().contains("ORDER BY pi.image_id ASC LIMIT 1"));
+
+        let mut bypass_qb =
+            compiled.build_post_first_matching_image_query(&[10], &[100], &anon, false);
+        let bypass_built = bypass_qb.build();
+        let bypass_sql = bypass_built.sql();
+        assert!(bypass_sql.as_str().contains("CROSS JOIN LATERAL"));
+        assert!(bypass_sql.as_str().contains("ORDER BY pi.image_id ASC LIMIT 1"));
+        assert_ne!(
+            bypass_sql.as_str(),
+            clear_sql.as_str(),
+            "bypassable fallback SQL should differ from strict-Clear SQL when bypassable rules exist"
+        );
+
+        // 7f. Post-level-only rule short-circuit detects posts where no image can be Clear/bypassable.
+        let mut post_rule_pol = PublicSitePolicy {
+            revision: 1,
+            min_enforce_rev: 1,
+            safety_enabled: true,
+            policies: vec![
+                ContentPolicy {
+                    id: "banned_author".into(),
+                    grant_generation: 1,
+                    enabled: true,
+                    priority: 1,
+                    name: "Banned Author".into(),
+                    preset: PlaceholderPreset::Custom,
+                    match_expr: "author:blocked_artist".into(),
+                    except_expr: None,
+                    default_tag_min: 0.5,
+                    action: PolicyAction::Block,
+                    bypass: PolicyBypass::default(),
+                },
+                ContentPolicy {
+                    id: "nsfw_post_tag".into(),
+                    grant_generation: 1,
+                    enabled: true,
+                    priority: 2,
+                    name: "NSFW Post Tag".into(),
+                    preset: PlaceholderPreset::R18,
+                    match_expr: "post_tag:r18_album".into(),
+                    except_expr: None,
+                    default_tag_min: 0.5,
+                    action: PolicyAction::Block,
+                    bypass: PolicyBypass {
+                        include_switcher: true,
+                        ..PolicyBypass::default()
+                    },
+                },
+            ],
+            ..PublicSitePolicy::default()
+        };
+        post_rule_pol.refresh_policy_digest();
+        let post_rule_compiled = CompiledPolicy::compile(post_rule_pol).unwrap();
+        assert_eq!(
+            post_rule_compiled.post_level_only_restrictions(
+                &HashSet::new(),
+                &HashSet::from(["blocked_artist".to_string()]),
+                &anon,
+            ),
+            (true, true)
+        );
+        assert_eq!(
+            post_rule_compiled.post_level_only_restrictions(
+                &HashSet::from(["r18_album".to_string()]),
+                &HashSet::new(),
+                &anon,
+            ),
+            (true, false)
+        );
+        assert_eq!(
+            post_rule_compiled.post_level_only_restrictions(
+                &HashSet::new(),
+                &HashSet::new(),
+                &anon,
+            ),
+            (false, false)
+        );
 
         // 8. Non-bypassable Blur rule with fixed_blur_enabled=true marks MASK_NO_UNLOCK_MARKER
         let mut hard_blur_pol = PublicSitePolicy {

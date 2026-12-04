@@ -83,14 +83,14 @@ fn render_urlset(
     xml
 }
 
-fn render_sitemap_index(origin: &str, total_pages: u32) -> String {
+fn render_sitemap_index_for_buckets(origin: &str, buckets: &[u32]) -> String {
     let base = xml_escape(origin);
-    let mut xml = String::with_capacity(256 + (total_pages as usize) * 80);
+    let mut xml = String::with_capacity(256 + buckets.len() * 80);
     xml.push_str("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n");
     xml.push_str("<sitemapindex xmlns=\"http://www.sitemaps.org/schemas/sitemap/0.9\">\n");
-    for page in 1..=total_pages {
+    for &bucket in buckets {
         xml.push_str("  <sitemap>\n");
-        xml.push_str(&format!("    <loc>{base}/sitemap/{page}.xml</loc>\n"));
+        xml.push_str(&format!("    <loc>{base}/sitemap/{bucket}.xml</loc>\n"));
         xml.push_str("  </sitemap>\n");
     }
     xml.push_str("</sitemapindex>\n");
@@ -121,7 +121,8 @@ pub async fn robots_txt(State(state): State<AppState>, headers: HeaderMap) -> Re
 }
 
 /// `GET /sitemap.xml` — serves a single `<urlset>` when the catalog fits in one
-/// chunk, or a `<sitemapindex>` referencing `/sitemap/1.xml` .. `/sitemap/{n}.xml`.
+/// `posts.id` bucket, or a `<sitemapindex>` referencing non-empty ID-range buckets
+/// `/sitemap/{bucket}.xml` (newest first).
 pub async fn sitemap_root(
     State(state): State<AppState>,
     ctx_ext: Option<Extension<RequestSafetyContext>>,
@@ -143,32 +144,38 @@ pub async fn sitemap_root(
         return (StatusCode::BAD_REQUEST, "Unable to determine site origin").into_response();
     };
     let engine: Arc<search_engine::Engine> = state.engine.clone();
-    // Large catalogs (> 5,000 posts) serve `<sitemapindex>` in ONE cached query without
-    // fetching and discarding 5,001 entries first; smaller catalogs render `<urlset>` directly.
-    let total = match engine.sitemap_post_count_with_policy(&policy).await {
-        Ok(n) => n.max(0),
+    // Discover non-empty `posts.id` buckets via an O(num_buckets) index-only jump-scan
+    // on `posts_pkey` (zero `post_images`/`images`/`wd_tag_images` full-table scan).
+    let mut buckets = match engine.sitemap_buckets(SITEMAP_PAGE_SIZE).await {
+        Ok(list) => list,
         Err(e) => {
-            tracing::error!("sitemap_post_count failed: {e}");
+            tracing::error!("sitemap_buckets failed: {e}");
             return (StatusCode::INTERNAL_SERVER_ERROR, "Sitemap unavailable").into_response();
         }
     };
 
-    let xml = if total <= SITEMAP_PAGE_SIZE {
+    let xml = if buckets.is_empty() {
+        render_urlset(&origin, true, &[])
+    } else if buckets.len() == 1 {
         let entries = match engine
-            .sitemap_post_entries_with_policy(&policy, SITEMAP_PAGE_SIZE, 0)
+            .sitemap_post_entries_for_bucket_with_policy(&policy, buckets[0], SITEMAP_PAGE_SIZE)
             .await
         {
-            Ok(list) => list,
+            Ok(Some(list)) => list,
+            Ok(None) => Vec::new(),
             Err(e) => {
-                tracing::error!("sitemap_post_entries failed: {e}");
+                tracing::error!("sitemap_post_entries_for_bucket failed: {e}");
                 return (StatusCode::INTERNAL_SERVER_ERROR, "Sitemap unavailable").into_response();
             }
         };
         render_urlset(&origin, true, &entries)
     } else {
-        let pages = ((total + SITEMAP_PAGE_SIZE - 1) / SITEMAP_PAGE_SIZE)
-            .clamp(1, i64::from(u32::MAX)) as u32;
-        render_sitemap_index(&origin, pages)
+        // Ensure `/sitemap/1.xml` (which carries the homepage `<loc>{origin}/</loc>`) is
+        // always listed even if all rows in the first ID bucket were later deleted.
+        if buckets.last() != Some(&1) {
+            buckets.push(1);
+        }
+        render_sitemap_index_for_buckets(&origin, &buckets)
     };
 
     let etag = format!(
@@ -234,22 +241,17 @@ pub async fn sitemap_page(
         return (StatusCode::BAD_REQUEST, "Unable to determine site origin").into_response();
     };
     let engine: Arc<search_engine::Engine> = state.engine.clone();
-    let Some(offset) = i64::from(page - 1).checked_mul(SITEMAP_PAGE_SIZE) else {
-        return (StatusCode::NOT_FOUND, "Not Found").into_response();
-    };
     let entries = match engine
-        .sitemap_post_entries_with_policy(&policy, SITEMAP_PAGE_SIZE, offset)
+        .sitemap_post_entries_for_bucket_with_policy(&policy, page, SITEMAP_PAGE_SIZE)
         .await
     {
-        Ok(list) => list,
+        Ok(Some(list)) => list,
+        Ok(None) => return (StatusCode::NOT_FOUND, "Not Found").into_response(),
         Err(e) => {
-            tracing::error!("sitemap_post_entries failed: {e}");
+            tracing::error!("sitemap_post_entries_for_bucket failed: {e}");
             return (StatusCode::INTERNAL_SERVER_ERROR, "Sitemap unavailable").into_response();
         }
     };
-    if page > 1 && entries.is_empty() {
-        return (StatusCode::NOT_FOUND, "Not Found").into_response();
-    }
     let xml = render_urlset(&origin, page == 1, &entries);
     let etag = format!(
         "\"{}\"",
@@ -278,7 +280,9 @@ pub async fn sitemap_page(
 
 #[cfg(test)]
 mod tests {
-    use super::{if_none_match_matches, parse_sitemap_page, render_sitemap_index, render_urlset};
+    use super::{
+        if_none_match_matches, parse_sitemap_page, render_sitemap_index_for_buckets, render_urlset,
+    };
     use axum::http::{HeaderMap, header};
     use search_engine::SitemapPostEntry;
 
@@ -316,8 +320,13 @@ mod tests {
         assert!(xml.contains("<loc>https://lets-embed.louisfly.icu/details/42</loc>"));
         assert!(xml.contains("<lastmod>2026-11-22</lastmod>"));
 
-        let index = render_sitemap_index("https://lets-embed.louisfly.icu", 2);
-        assert!(index.contains("<loc>https://lets-embed.louisfly.icu/sitemap/1.xml</loc>"));
-        assert!(index.contains("<loc>https://lets-embed.louisfly.icu/sitemap/2.xml</loc>"));
+        let index = render_sitemap_index_for_buckets("https://lets-embed.louisfly.icu", &[2, 1]);
+        let pos2 = index
+            .find("<loc>https://lets-embed.louisfly.icu/sitemap/2.xml</loc>")
+            .expect("bucket 2");
+        let pos1 = index
+            .find("<loc>https://lets-embed.louisfly.icu/sitemap/1.xml</loc>")
+            .expect("bucket 1");
+        assert!(pos2 < pos1, "newest bucket should be listed first");
     }
 }

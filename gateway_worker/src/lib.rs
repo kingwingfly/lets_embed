@@ -166,14 +166,27 @@ struct AppState {
     cfg: GatewayConfig,
 }
 
-/// Edge TTL (seconds) for policy-digest-keyed anonymous XML sitemaps in Cloudflare
-/// Workers' `caches.default` (aligned with `search_engine`'s 5-minute `SITEMAP_CACHE_TTL`).
-const SITEMAP_EDGE_CACHE_TTL_SECS: u32 = 300;
+/// Edge TTL (seconds) for policy-digest-keyed `/sitemap.xml` index in Cloudflare
+/// Workers' `caches.default` (1 hour; policy changes still invalidate immediately via `?pd=`).
+const SITEMAP_ROOT_EDGE_CACHE_TTL_SECS: u32 = 3_600;
+/// Edge TTL (seconds) for policy-digest-keyed ID-bucketed `/sitemap/{page}.xml` chunks
+/// in Cloudflare Workers' `caches.default` (6 hours; historical buckets are stable).
+const SITEMAP_PAGE_EDGE_CACHE_TTL_SECS: u32 = 21_600;
+/// Diagnostic response header indicating whether the Workers sitemap edge cache served the response.
+const SITEMAP_CACHE_STATUS_HEADER: &str = "x-sitemap-cache";
 /// Maximum buffered sitemap XML size eligible for Workers edge caching (16 MiB).
 const MAX_CACHED_SITEMAP_BYTES: usize = 16 * 1024 * 1024;
 /// Internal header preserving the origin's client-facing `Cache-Control` while the
-/// Workers Cache API stores the entry with `public, max-age=300` for edge TTL.
+/// Workers Cache API stores the entry with `public, max-age=<ttl>` for edge TTL.
 const SITEMAP_CACHE_CLIENT_CC_HEADER: &str = "x-gw-client-cache-control";
+
+fn sitemap_edge_cache_ttl_secs(path: &str) -> u32 {
+    if path == "/sitemap.xml" {
+        SITEMAP_ROOT_EDGE_CACHE_TTL_SECS
+    } else {
+        SITEMAP_PAGE_EDGE_CACHE_TTL_SECS
+    }
+}
 /// Maximum edge wait budget (ms) before serving the 503 waking interstitial to
 /// interactive browser HTML navigations while GCP Cloud Run cold-starts.
 const COLD_START_TIMEOUT_MS: u64 = 2_000;
@@ -313,7 +326,7 @@ trait GatewayBackend {
         &self,
         cache_key: &str,
     ) -> std::result::Result<Option<CachedSitemapEntry>, BackendError>;
-    fn put_sitemap_cache(&self, cache_key: &str, entry: CachedSitemapEntry);
+    fn put_sitemap_cache(&self, cache_key: &str, entry: CachedSitemapEntry, ttl_secs: u32);
 }
 
 // ---------------------------------------------------------------------------
@@ -712,16 +725,13 @@ impl GatewayBackend for WorkerBackend<'_> {
         }))
     }
 
-    fn put_sitemap_cache(&self, cache_key: &str, entry: CachedSitemapEntry) {
+    fn put_sitemap_cache(&self, cache_key: &str, entry: CachedSitemapEntry, ttl_secs: u32) {
         let key = cache_key.to_string();
         self.ctx.wait_until(async move {
             let cache = worker::Cache::default();
             let headers = worker::Headers::new();
             let _ = headers.set("content-type", &entry.content_type);
-            let _ = headers.set(
-                "cache-control",
-                &format!("public, max-age={SITEMAP_EDGE_CACHE_TTL_SECS}"),
-            );
+            let _ = headers.set("cache-control", &format!("public, max-age={ttl_secs}"));
             let _ = headers.set(SITEMAP_CACHE_CLIENT_CC_HEADER, &entry.client_cache_control);
             if let Some(etag) = entry.etag.as_deref() {
                 let _ = headers.set("etag", etag);
@@ -1905,6 +1915,7 @@ fn sitemap_response_from_cache(
     entry: &CachedSitemapEntry,
     method: &worker::Method,
     req_headers: &HeaderMap,
+    allow_public_cache: bool,
 ) -> Response {
     if let Some(etag) = entry.etag.as_deref()
         && if_none_match_matches(req_headers, etag)
@@ -1913,10 +1924,17 @@ fn sitemap_response_from_cache(
         if let Ok(val) = HeaderValue::from_str(etag) {
             resp.headers_mut().insert(header::ETAG, val);
         }
-        if let Ok(val) = HeaderValue::from_str(&entry.client_cache_control) {
-            resp.headers_mut().insert(header::CACHE_CONTROL, val);
+        resp.headers_mut().insert(
+            SITEMAP_CACHE_STATUS_HEADER,
+            HeaderValue::from_static("HIT"),
+        );
+        if allow_public_cache {
+            if let Ok(val) = HeaderValue::from_str(&entry.client_cache_control) {
+                resp.headers_mut().insert(header::CACHE_CONTROL, val);
+            }
+            return resp;
         }
-        return resp;
+        return private_no_store(resp);
     }
 
     let body = if *method == worker::Method::Head {
@@ -1936,10 +1954,18 @@ fn sitemap_response_from_cache(
     {
         resp.headers_mut().insert(header::ETAG, val);
     }
-    if let Ok(val) = HeaderValue::from_str(&entry.client_cache_control) {
-        resp.headers_mut().insert(header::CACHE_CONTROL, val);
+    resp.headers_mut().insert(
+        SITEMAP_CACHE_STATUS_HEADER,
+        HeaderValue::from_static("HIT"),
+    );
+    if allow_public_cache {
+        if let Ok(val) = HeaderValue::from_str(&entry.client_cache_control) {
+            resp.headers_mut().insert(header::CACHE_CONTROL, val);
+        }
+        resp
+    } else {
+        private_no_store(resp)
     }
-    resp
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1988,10 +2014,12 @@ async fn forward_gallery_request(
         minted_guest_cookie = Some(guest_session_set_cookie_header(&signed_guest));
     }
 
-    // Anonymous public sitemaps (already authorized past Step 0 geo + `login_required` gate):
-    // serve from a policy-digest-keyed Workers Cache API entry (`caches.default`, 5 min TTL)
-    // so crawlers get instant edge HITs without waking Cloud Run or risking stale policy leaks.
-    let use_sitemap_edge_cache = allow_public_cache
+    // Policy-digest-keyed Workers Cache API (`caches.default`) for XML sitemaps:
+    // already authorized past Step 0 geo + auth/`login_required` gates, and always
+    // rendered strictly as `ActorBinding::Anon`, so both anonymous crawlers and
+    // signed-in/admin callers share the edge cache without waking Cloud Run.
+    // Signed-in/admin responses still emit `Cache-Control: private, no-store` to clients.
+    let use_sitemap_edge_cache = actor.is_anon()
         && !is_reveal_route
         && !clear_cookie
         && minted_guest_cookie.is_none()
@@ -2006,7 +2034,12 @@ async fn forward_gallery_request(
     if let Some(ref cache_key) = sitemap_cache_key {
         match backend.get_sitemap_cache(cache_key).await {
             Ok(Some(entry)) => {
-                return sitemap_response_from_cache(&entry, &worker_method, headers);
+                return sitemap_response_from_cache(
+                    &entry,
+                    &worker_method,
+                    headers,
+                    allow_public_cache,
+                );
             }
             Ok(None) => {}
             Err(err) => {
@@ -2022,6 +2055,8 @@ async fn forward_gallery_request(
     let allow_waking_interstitial = worker_method == worker::Method::Get
         && should_serve_waking_interstitial(&Method::GET, uri.path(), headers);
 
+    let upstream_allow_public_cache =
+        (allow_public_cache || use_sitemap_edge_cache) && minted_guest_cookie.is_none();
     let mut resp = proxy_to_api(
         backend,
         cfg,
@@ -2030,79 +2065,88 @@ async fn forward_gallery_request(
         headers,
         body,
         &signed_assertion,
-        allow_public_cache && minted_guest_cookie.is_none(),
+        upstream_allow_public_cache,
         allow_waking_interstitial,
         started_at_ms,
     )
     .await;
 
-    if let Some(ref cache_key) = sitemap_cache_key
-        && worker_method == worker::Method::Get
-        && resp.status() == StatusCode::OK
-        && !resp.headers().contains_key(header::SET_COOKIE)
-        && cache_control_allows_edge_cache(resp.headers())
-    {
-        let content_len_ok = resp
-            .headers()
-            .get(header::CONTENT_LENGTH)
-            .and_then(|v| v.to_str().ok())
-            .and_then(|s| s.trim().parse::<usize>().ok())
-            .is_none_or(|len| len <= MAX_CACHED_SITEMAP_BYTES);
-        if content_len_ok {
-            let (mut parts, resp_body) = resp.into_parts();
-            match axum::body::to_bytes(resp_body, MAX_CACHED_SITEMAP_BYTES).await {
-                Ok(bytes) => {
-                    // `to_bytes` reads the decoded stream in workerd; drop any stale
-                    // upstream `Content-Encoding` / `Transfer-Encoding` and set exact length.
-                    parts.headers.remove(header::CONTENT_ENCODING);
-                    parts.headers.remove(header::TRANSFER_ENCODING);
-                    parts
-                        .headers
-                        .insert(header::CONTENT_LENGTH, HeaderValue::from(bytes.len()));
-                    let content_type = parts
-                        .headers
-                        .get(header::CONTENT_TYPE)
-                        .and_then(|v| v.to_str().ok())
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
-                        .unwrap_or("application/xml; charset=utf-8")
-                        .to_string();
-                    let etag = parts
-                        .headers
-                        .get(header::ETAG)
-                        .and_then(|v| v.to_str().ok())
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
-                        .map(ToOwned::to_owned);
-                    let client_cache_control = parts
-                        .headers
-                        .get(header::CACHE_CONTROL)
-                        .and_then(|v| v.to_str().ok())
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
-                        .unwrap_or("public, max-age=0, must-revalidate")
-                        .to_string();
-                    backend.put_sitemap_cache(
-                        cache_key,
-                        CachedSitemapEntry {
-                            content_type,
-                            etag,
-                            client_cache_control,
-                            body: bytes.clone(),
-                        },
-                    );
-                    resp = Response::from_parts(parts, axum::body::Body::from(bytes));
-                }
-                Err(err) => {
-                    log_backend_error(
-                        "sitemap upstream body read failed",
-                        &BackendError(err.to_string()),
-                    );
-                    return private_no_store(
-                        (StatusCode::BAD_GATEWAY, "upstream fetch failed").into_response(),
-                    );
+    if let Some(ref cache_key) = sitemap_cache_key {
+        if worker_method == worker::Method::Get
+            && resp.status() == StatusCode::OK
+            && !resp.headers().contains_key(header::SET_COOKIE)
+            && cache_control_allows_edge_cache(resp.headers())
+        {
+            let content_len_ok = resp
+                .headers()
+                .get(header::CONTENT_LENGTH)
+                .and_then(|v| v.to_str().ok())
+                .and_then(|s| s.trim().parse::<usize>().ok())
+                .is_none_or(|len| len <= MAX_CACHED_SITEMAP_BYTES);
+            if content_len_ok {
+                let (mut parts, resp_body) = resp.into_parts();
+                match axum::body::to_bytes(resp_body, MAX_CACHED_SITEMAP_BYTES).await {
+                    Ok(bytes) => {
+                        // `to_bytes` reads the decoded stream in workerd; drop any stale
+                        // upstream `Content-Encoding` / `Transfer-Encoding` and set exact length.
+                        parts.headers.remove(header::CONTENT_ENCODING);
+                        parts.headers.remove(header::TRANSFER_ENCODING);
+                        parts
+                            .headers
+                            .insert(header::CONTENT_LENGTH, HeaderValue::from(bytes.len()));
+                        let content_type = parts
+                            .headers
+                            .get(header::CONTENT_TYPE)
+                            .and_then(|v| v.to_str().ok())
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .unwrap_or("application/xml; charset=utf-8")
+                            .to_string();
+                        let etag = parts
+                            .headers
+                            .get(header::ETAG)
+                            .and_then(|v| v.to_str().ok())
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(ToOwned::to_owned);
+                        let client_cache_control = parts
+                            .headers
+                            .get(header::CACHE_CONTROL)
+                            .and_then(|v| v.to_str().ok())
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .unwrap_or("public, max-age=0, must-revalidate")
+                            .to_string();
+                        backend.put_sitemap_cache(
+                            cache_key,
+                            CachedSitemapEntry {
+                                content_type,
+                                etag,
+                                client_cache_control,
+                                body: bytes.clone(),
+                            },
+                            sitemap_edge_cache_ttl_secs(uri.path()),
+                        );
+                        resp = Response::from_parts(parts, axum::body::Body::from(bytes));
+                    }
+                    Err(err) => {
+                        log_backend_error(
+                            "sitemap upstream body read failed",
+                            &BackendError(err.to_string()),
+                        );
+                        return private_no_store(
+                            (StatusCode::BAD_GATEWAY, "upstream fetch failed").into_response(),
+                        );
+                    }
                 }
             }
+        }
+        resp.headers_mut().insert(
+            SITEMAP_CACHE_STATUS_HEADER,
+            HeaderValue::from_static("MISS"),
+        );
+        if !allow_public_cache {
+            resp = private_no_store(resp);
         }
     }
 
@@ -2790,6 +2834,7 @@ mod tests {
         health_error: Option<&'static str>,
         health_body_drained: Cell<usize>,
         sitemap_cache: RefCell<HashMap<String, CachedSitemapEntry>>,
+        sitemap_cache_ttls: RefCell<HashMap<String, u32>>,
         account_calls: RefCell<Vec<RecordedAccountCall>>,
         session_calls: RefCell<Vec<(String, Option<String>)>>,
         service_calls: RefCell<Vec<RecordedServiceCall>>,
@@ -2834,6 +2879,7 @@ mod tests {
                 health_error: None,
                 health_body_drained: Cell::new(0),
                 sitemap_cache: RefCell::new(HashMap::new()),
+                sitemap_cache_ttls: RefCell::new(HashMap::new()),
                 account_calls: RefCell::new(Vec::new()),
                 session_calls: RefCell::new(Vec::new()),
                 service_calls: RefCell::new(Vec::new()),
@@ -3097,10 +3143,13 @@ mod tests {
             Ok(self.sitemap_cache.borrow().get(cache_key).cloned())
         }
 
-        fn put_sitemap_cache(&self, cache_key: &str, entry: CachedSitemapEntry) {
+        fn put_sitemap_cache(&self, cache_key: &str, entry: CachedSitemapEntry, ttl_secs: u32) {
             self.sitemap_cache
                 .borrow_mut()
                 .insert(cache_key.to_string(), entry);
+            self.sitemap_cache_ttls
+                .borrow_mut()
+                .insert(cache_key.to_string(), ttl_secs);
         }
     }
 
@@ -5597,6 +5646,106 @@ mod tests {
         );
         assert_eq!(private_resp.status(), StatusCode::OK);
         assert!(backend.sitemap_cache.borrow().is_empty());
+
+        // 9. Differentiated TTLs (1h for `/sitemap.xml`, 6h for `/sitemap/{page}.xml`)
+        //    AND authenticated/admin callers share the edge cache (`x-sitemap-cache: HIT`)
+        //    while still receiving `Cache-Control: private, no-store`.
+        backend.sitemap_cache.borrow_mut().clear();
+        backend.sitemap_cache_ttls.borrow_mut().clear();
+        backend.upstream_calls.borrow_mut().clear();
+        backend.upstream_cache_control = Some("public, max-age=0, must-revalidate");
+        backend.upstream_body = "<?xml version=\"1.0\" encoding=\"UTF-8\"?><urlset></urlset>";
+        backend.upstream_etag = Some("\"sm-page-v1\"");
+
+        // Admin pass populates edge cache for `/sitemap/1.xml` on first MISS,
+        // receives `private, no-store` and `x-sitemap-cache: MISS`, and stores 6h TTL.
+        let admin_pass = site_access::admin_view_pass(&cfg.jwt_secret, TEST_NOW + 600);
+        let mut admin_hdrs = HeaderMap::new();
+        admin_hdrs.insert(
+            "cookie",
+            format!("{ADMIN_VIEW_COOKIE}={admin_pass}").parse().unwrap(),
+        );
+        let admin_miss = dispatch(
+            &backend,
+            &cfg,
+            Method::GET,
+            "https://gallery.test/sitemap/1.xml",
+            admin_hdrs.clone(),
+            Bytes::new(),
+        );
+        assert_eq!(admin_miss.status(), StatusCode::OK);
+        assert_eq!(backend.upstream_calls.borrow().len(), 1);
+        assert_eq!(admin_miss.headers().get("x-sitemap-cache").unwrap(), "MISS");
+        assert_eq!(
+            admin_miss.headers().get("cache-control").unwrap(),
+            "private, no-store"
+        );
+        assert_eq!(
+            backend
+                .sitemap_cache_ttls
+                .borrow()
+                .values()
+                .copied()
+                .collect::<Vec<_>>(),
+            vec![SITEMAP_PAGE_EDGE_CACHE_TTL_SECS]
+        );
+
+        // Second admin request hits edge cache directly without calling upstream,
+        // keeping `private, no-store` for the admin client.
+        let admin_hit = dispatch(
+            &backend,
+            &cfg,
+            Method::GET,
+            "https://gallery.test/sitemap/1.xml",
+            admin_hdrs,
+            Bytes::new(),
+        );
+        assert_eq!(admin_hit.status(), StatusCode::OK);
+        assert_eq!(backend.upstream_calls.borrow().len(), 1);
+        assert_eq!(admin_hit.headers().get("x-sitemap-cache").unwrap(), "HIT");
+        assert_eq!(
+            admin_hit.headers().get("cache-control").unwrap(),
+            "private, no-store"
+        );
+
+        // Anonymous visitor immediately hits the exact same cached entry with public Cache-Control.
+        let anon_hit = dispatch(
+            &backend,
+            &cfg,
+            Method::GET,
+            "https://gallery.test/sitemap/1.xml",
+            HeaderMap::new(),
+            Bytes::new(),
+        );
+        assert_eq!(anon_hit.status(), StatusCode::OK);
+        assert_eq!(backend.upstream_calls.borrow().len(), 1);
+        assert_eq!(anon_hit.headers().get("x-sitemap-cache").unwrap(), "HIT");
+        assert_eq!(
+            anon_hit.headers().get("cache-control").unwrap(),
+            "public, max-age=0, must-revalidate"
+        );
+
+        // Root `/sitemap.xml` stores 1h TTL.
+        backend.sitemap_cache_ttls.borrow_mut().clear();
+        let root_miss = dispatch(
+            &backend,
+            &cfg,
+            Method::GET,
+            "https://gallery.test/sitemap.xml",
+            HeaderMap::new(),
+            Bytes::new(),
+        );
+        assert_eq!(root_miss.status(), StatusCode::OK);
+        assert_eq!(root_miss.headers().get("x-sitemap-cache").unwrap(), "MISS");
+        assert_eq!(
+            backend
+                .sitemap_cache_ttls
+                .borrow()
+                .values()
+                .copied()
+                .collect::<Vec<_>>(),
+            vec![SITEMAP_ROOT_EDGE_CACHE_TTL_SECS]
+        );
     }
 
     #[test]
