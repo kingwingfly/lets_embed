@@ -42,12 +42,16 @@ pub const DEFAULT_MAX_CONCURRENT_INFERENCE: usize = 4;
 pub const INFERENCE_ACQUIRE_TIMEOUT: Duration = Duration::from_secs(15);
 /// Default Postgres statement timeout for metadata queries (DoS guard M2: 5s).
 pub const METADATA_STATEMENT_TIMEOUT_SQL: &str = "SET statement_timeout = '5s'";
+/// Transaction-local Postgres statement timeout for multi-post gallery cover hydration (15s),
+/// matching vector HNSW queries so cold-cache page reads on constrained Postgres instances
+/// do not spuriously abort initial gallery loads.
+pub const GALLERY_COVER_STATEMENT_TIMEOUT_SQL: &str = "SET LOCAL statement_timeout = '15s'";
 /// Transaction-local Postgres statement timeout for vector HNSW queries (DoS guard M2: 15s).
 pub const VECTOR_STATEMENT_TIMEOUT_SQL: &str = "SET LOCAL statement_timeout = '15s'";
-/// Transaction-local Postgres statement timeout for full-catalog XML sitemap queries (30s).
+/// Transaction-local Postgres statement timeout for XML sitemap queries (30s).
 pub const SITEMAP_STATEMENT_TIMEOUT_SQL: &str = "SET LOCAL statement_timeout = '30s'";
-/// In-process TTL for policy-digest-keyed XML sitemap query results (5 minutes).
-const SITEMAP_CACHE_TTL: Duration = Duration::from_secs(300);
+/// In-process TTL for policy-digest-keyed XML sitemap query results (30 minutes).
+const SITEMAP_CACHE_TTL: Duration = Duration::from_secs(1800);
 
 /// One deterministic random browse page paired with its resolved snapshot
 /// [`RandomBounds`] and exact exhaustion flag (`has_more`) derived from the
@@ -352,6 +356,8 @@ pub struct Engine {
     dinov3_upload_cache: Cache<String, Arc<Vec<f32>>>,
     sitemap_count_cache: Cache<String, i64>,
     sitemap_entries_cache: Cache<(String, i64, i64), Vec<SitemapPostEntry>>,
+    sitemap_buckets_cache: Cache<i64, Vec<u32>>,
+    sitemap_bucket_entries_cache: Cache<(String, u32, i64), Option<Vec<SitemapPostEntry>>>,
     posts_id_dir: random::IdDirectoryCache,
     images_id_dir: random::IdDirectoryCache,
 }
@@ -394,11 +400,15 @@ impl Engine {
         let pool = PgPoolOptions::new()
             .after_connect(|conn, _meta| {
                 Box::pin(async move {
-                    conn.execute(METADATA_STATEMENT_TIMEOUT_SQL).await?;
-                    conn.execute("SET hnsw.ef_search = 1000").await?;
-                    conn.execute("SET hnsw.iterative_scan = strict_order")
-                        .await?;
-                    conn.execute("SET hnsw.max_scan_tuples = 4000").await?;
+                    // Combine all session GUCs into a single Simple Query round-trip
+                    // to avoid 4 sequential RTTs on cold pool connection establishment.
+                    conn.execute(
+                        "SET statement_timeout = '5s'; \
+                         SET hnsw.ef_search = 1000; \
+                         SET hnsw.iterative_scan = strict_order; \
+                         SET hnsw.max_scan_tuples = 4000",
+                    )
+                    .await?;
                     Ok(())
                 })
             })
@@ -457,6 +467,14 @@ impl Engine {
                 .max_capacity(64)
                 .time_to_live(SITEMAP_CACHE_TTL)
                 .build(),
+            sitemap_buckets_cache: Cache::builder()
+                .max_capacity(8)
+                .time_to_live(SITEMAP_CACHE_TTL)
+                .build(),
+            sitemap_bucket_entries_cache: Cache::builder()
+                .max_capacity(128)
+                .time_to_live(SITEMAP_CACHE_TTL)
+                .build(),
             posts_id_dir: random::IdDirectoryCache::new(),
             images_id_dir: random::IdDirectoryCache::new(),
         })
@@ -490,6 +508,14 @@ impl Engine {
                 .build(),
             sitemap_entries_cache: Cache::builder()
                 .max_capacity(64)
+                .time_to_live(SITEMAP_CACHE_TTL)
+                .build(),
+            sitemap_buckets_cache: Cache::builder()
+                .max_capacity(8)
+                .time_to_live(SITEMAP_CACHE_TTL)
+                .build(),
+            sitemap_bucket_entries_cache: Cache::builder()
+                .max_capacity(128)
                 .time_to_live(SITEMAP_CACHE_TTL)
                 .build(),
             posts_id_dir: random::IdDirectoryCache::new(),
@@ -1657,14 +1683,27 @@ impl Engine {
         }
 
         let mut tx = safety::begin_repeatable_read_tx(&self.pool).await?;
+        tx.execute(GALLERY_COVER_STATEMENT_TIMEOUT_SQL).await?;
 
-        // 1. Post titles + video counts + deterministic cover video (MIN(video_id)).
+        // 1. Post titles + image counts & first cover candidate (`MIN(image_id)`) via
+        //    index-only `post_images_pkey` scan + video counts + cover video ONLY for
+        //    video-only posts (`image_count == 0`) so mixed albums never re-scan all
+        //    images inside `evaluate_videos_in_tx`.
         let post_rows = sqlx::query(
             r#"
             WITH target_posts AS (
                 SELECT p.id, p.title::TEXT AS title
                 FROM posts p
                 WHERE p.id = ANY($1::BIGINT[])
+            ),
+            img_stats AS (
+                SELECT
+                    pi.post_id,
+                    COUNT(*)::BIGINT AS cnt,
+                    MIN(pi.image_id) AS first_image_id
+                FROM post_images pi
+                WHERE pi.post_id = ANY($1::BIGINT[])
+                GROUP BY pi.post_id
             ),
             vid_counts AS (
                 SELECT pv.post_id, COUNT(*)::BIGINT AS cnt
@@ -1683,11 +1722,14 @@ impl Engine {
                 FROM post_videos pv
                 JOIN videos v ON v.id = pv.video_id
                 WHERE pv.post_id = ANY($1::BIGINT[])
+                  AND NOT EXISTS (SELECT 1 FROM img_stats ic WHERE ic.post_id = pv.post_id)
                 ORDER BY pv.post_id, v.id ASC
             )
             SELECT
                 tp.id AS post_id,
                 tp.title,
+                COALESCE(ic.cnt, 0) AS image_count,
+                ic.first_image_id,
                 vcov.video_id,
                 vcov.video_name,
                 vcov.video_width,
@@ -1695,6 +1737,7 @@ impl Engine {
                 vcov.video_duration,
                 COALESCE(vc.cnt, 0) AS video_count
             FROM target_posts tp
+            LEFT JOIN img_stats ic ON ic.post_id = tp.id
             LEFT JOIN vid_covers vcov ON vcov.post_id = tp.id
             LEFT JOIN vid_counts vc ON vc.post_id = tp.id
             "#,
@@ -1706,15 +1749,24 @@ impl Engine {
         struct RawPostMeta {
             post_id: i64,
             title: String,
+            image_count: usize,
+            first_image_id: Option<i64>,
             cover_video: Option<Video>,
             video_count: usize,
         }
 
         let mut post_metas = Vec::with_capacity(post_rows.len());
         let mut raw_cover_videos = Vec::new();
+        let mut first_image_set: std::collections::BTreeSet<i64> =
+            std::collections::BTreeSet::new();
         for r in post_rows {
             let post_id: i64 = r.try_get("post_id")?;
             let title: String = r.try_get("title")?;
+            let image_count = r.try_get::<i64, _>("image_count")?.max(0) as usize;
+            let first_image_id: Option<i64> = r.try_get("first_image_id")?;
+            if let Some(fid) = first_image_id {
+                first_image_set.insert(fid);
+            }
             let video_id: Option<i64> = r.try_get("video_id")?;
             let cover_video = match video_id {
                 Some(vid_id) => {
@@ -1734,60 +1786,178 @@ impl Engine {
             post_metas.push(RawPostMeta {
                 post_id,
                 title,
+                image_count,
+                first_image_id,
                 cover_video,
                 video_count,
             });
         }
 
-        // 2. All `(post_id, image_id)` pairs sorted ascending per post for safe cover selection.
-        let pi_rows = sqlx::query(
-            r#"
-            SELECT pi.post_id, pi.image_id
-            FROM post_images pi
-            WHERE pi.post_id = ANY($1::BIGINT[])
-            ORDER BY pi.post_id ASC, pi.image_id ASC
-            "#,
-        )
-        .bind(ids)
-        .fetch_all(&mut *tx)
-        .await?;
-
-        let mut post_image_ids: HashMap<i64, Vec<i64>> = HashMap::new();
-        let mut unique_image_ids: std::collections::BTreeSet<i64> =
-            std::collections::BTreeSet::new();
-        for r in pi_rows {
-            let pid: i64 = r.try_get("post_id")?;
-            let iid: i64 = r.try_get("image_id")?;
-            post_image_ids.entry(pid).or_default().push(iid);
-            unique_image_ids.insert(iid);
-        }
-
-        // 3. Batch-load exact safety facts for all candidate images inside the same snapshot.
-        let all_image_ids: Vec<i64> = unique_image_ids.into_iter().collect();
-        let facts_map = if all_image_ids.is_empty() {
+        // 2. Wave 1: Load exact safety facts ONLY for the <= N first candidate images
+        //    (`MIN(image_id)` per post) instead of eagerly hydrating every image in every
+        //    multi-image album. Any post whose first image is already `Clear` (or single-image)
+        //    resolves immediately without touching the rest of the album.
+        let first_image_ids: Vec<i64> = first_image_set.into_iter().collect();
+        let wave1_facts = if first_image_ids.is_empty() {
             HashMap::new()
         } else {
-            safety::load_image_facts_in_tx(&mut tx, &all_image_ids, policy).await?
+            safety::load_image_facts_in_tx(&mut tx, &first_image_ids, policy).await?
         };
 
-        // 4. Deterministically select each post's cover image in memory.
+        let default_missing = ImageFacts::default();
         let mut selected_by_post: HashMap<i64, SelectedPostCover> =
             HashMap::with_capacity(post_metas.len());
-        let mut chosen_cover_ids: std::collections::BTreeSet<i64> =
-            std::collections::BTreeSet::new();
+        let mut need_clear_posts: Vec<(i64, i64)> = Vec::new();
+        let mut need_bypassable_posts: Vec<(i64, i64)> = Vec::new();
+
         for pm in &post_metas {
-            let img_ids = post_image_ids
-                .get(&pm.post_id)
-                .map(Vec::as_slice)
-                .unwrap_or(&[]);
-            let sel = policy.select_post_cover_image(img_ids, &facts_map, caller);
-            if let Some(cid) = sel.image_id {
-                chosen_cover_ids.insert(cid);
+            let Some(first_id) = pm.first_image_id else {
+                selected_by_post.insert(
+                    pm.post_id,
+                    SelectedPostCover {
+                        image_id: None,
+                        outcome: None,
+                        title_displayable: false,
+                        authors_displayable: false,
+                    },
+                );
+                continue;
+            };
+            let facts = wave1_facts.get(&first_id).unwrap_or(&default_missing);
+            let outcome = policy.evaluate_image(facts, caller);
+            if outcome.is_clear() {
+                selected_by_post.insert(
+                    pm.post_id,
+                    SelectedPostCover {
+                        image_id: Some(first_id),
+                        outcome: Some(outcome),
+                        title_displayable: true,
+                        authors_displayable: true,
+                    },
+                );
+                continue;
             }
-            selected_by_post.insert(pm.post_id, sel);
+            let first_bypassable = outcome.is_user_bypassable_or_clear();
+            selected_by_post.insert(
+                pm.post_id,
+                SelectedPostCover {
+                    image_id: Some(first_id),
+                    outcome: Some(outcome),
+                    title_displayable: first_bypassable,
+                    authors_displayable: false,
+                },
+            );
+            if pm.image_count > 1 {
+                let (post_cannot_clear, post_cannot_bypass) = facts
+                    .parent_posts
+                    .iter()
+                    .find(|p| p.post_id == pm.post_id)
+                    .map(|p| policy.post_level_only_restrictions(&p.post_tags, &p.authors, caller))
+                    .unwrap_or((false, false));
+                if !post_cannot_clear {
+                    need_clear_posts.push((pm.post_id, first_id));
+                }
+                if !first_bypassable && !post_cannot_bypass {
+                    need_bypassable_posts.push((pm.post_id, first_id));
+                }
+            }
         }
 
-        // 5. Fetch display metadata (`name, width, height`) ONLY for the <= N selected covers.
+        // 3. Wave 2 (ONLY for unresolved multi-image posts whose first image wasn't `Clear`):
+        //    Locate each post's earliest `Clear` (or, if first image wasn't bypassable, earliest
+        //    user-bypassable) fallback `image_id` inside Postgres via `LATERAL (... LIMIT 1)`
+        //    in the SAME `REPEATABLE READ` snapshot, then authoritatively evaluate ONLY those
+        //    <= N winning fallback covers in Rust.
+        let mut found_clear: HashMap<i64, i64> = HashMap::new();
+        if !need_clear_posts.is_empty() {
+            let pids: Vec<i64> = need_clear_posts.iter().map(|&(p, _)| p).collect();
+            let afters: Vec<i64> = need_clear_posts.iter().map(|&(_, f)| f).collect();
+            let mut qb =
+                policy.build_post_first_matching_image_query(&pids, &afters, caller, true);
+            let rows = qb.build().fetch_all(&mut *tx).await?;
+            for r in rows {
+                let pid: i64 = r.try_get("post_id")?;
+                let iid: i64 = r.try_get("image_id")?;
+                found_clear.insert(pid, iid);
+            }
+        }
+
+        let mut found_bypassable: HashMap<i64, i64> = HashMap::new();
+        let remaining_bypassable: Vec<(i64, i64)> = need_bypassable_posts
+            .into_iter()
+            .filter(|(pid, _)| !found_clear.contains_key(pid))
+            .collect();
+        if !remaining_bypassable.is_empty() {
+            let pids: Vec<i64> = remaining_bypassable.iter().map(|&(p, _)| p).collect();
+            let afters: Vec<i64> = remaining_bypassable.iter().map(|&(_, f)| f).collect();
+            let mut qb =
+                policy.build_post_first_matching_image_query(&pids, &afters, caller, false);
+            let rows = qb.build().fetch_all(&mut *tx).await?;
+            for r in rows {
+                let pid: i64 = r.try_get("post_id")?;
+                let iid: i64 = r.try_get("image_id")?;
+                found_bypassable.insert(pid, iid);
+            }
+        }
+
+        let fallback_ids: Vec<i64> = found_clear
+            .values()
+            .chain(found_bypassable.values())
+            .copied()
+            .collect::<std::collections::BTreeSet<i64>>()
+            .into_iter()
+            .collect();
+        if !fallback_ids.is_empty() {
+            let wave2_facts =
+                safety::load_image_facts_in_tx(&mut tx, &fallback_ids, policy).await?;
+            for (pid, cid) in found_clear {
+                let facts = wave2_facts.get(&cid).unwrap_or(&default_missing);
+                let outcome = policy.evaluate_image(facts, caller);
+                if outcome.is_clear() {
+                    selected_by_post.insert(
+                        pid,
+                        SelectedPostCover {
+                            image_id: Some(cid),
+                            outcome: Some(outcome),
+                            title_displayable: true,
+                            authors_displayable: true,
+                        },
+                    );
+                }
+            }
+            for (pid, bid) in found_bypassable {
+                let facts = wave2_facts.get(&bid).unwrap_or(&default_missing);
+                let outcome = policy.evaluate_image(facts, caller);
+                if outcome.is_clear() {
+                    selected_by_post.insert(
+                        pid,
+                        SelectedPostCover {
+                            image_id: Some(bid),
+                            outcome: Some(outcome),
+                            title_displayable: true,
+                            authors_displayable: true,
+                        },
+                    );
+                } else if outcome.is_user_bypassable_or_clear() {
+                    selected_by_post.insert(
+                        pid,
+                        SelectedPostCover {
+                            image_id: Some(bid),
+                            outcome: Some(outcome),
+                            title_displayable: true,
+                            authors_displayable: false,
+                        },
+                    );
+                }
+            }
+        }
+
+        let chosen_cover_ids: std::collections::BTreeSet<i64> = selected_by_post
+            .values()
+            .filter_map(|sel| sel.image_id)
+            .collect();
+
+        // 4. Fetch display metadata (`name, width, height`) ONLY for the <= N selected covers.
         let chosen_vec: Vec<i64> = chosen_cover_ids.into_iter().collect();
         let mut cover_img_meta: HashMap<i64, Image> = HashMap::with_capacity(chosen_vec.len());
         if !chosen_vec.is_empty() {
@@ -1815,8 +1985,8 @@ impl Engine {
             }
         }
 
-        // 6. Evaluate cover videos INSIDE the same REPEATABLE READ snapshot so video and
-        //    image classifications share one consistent view of safety facts.
+        // 5. Evaluate cover videos INSIDE the same REPEATABLE READ snapshot ONLY for
+        //    video-only posts (`image_count == 0`).
         let cover_video_ids: Vec<i64> = raw_cover_videos.iter().map(|v| v.id).collect();
         let video_outcomes = if cover_video_ids.is_empty() {
             HashMap::new()
@@ -1833,7 +2003,7 @@ impl Engine {
             proj_vid_map.insert(vid.id, policy.project_video(&vid, outcome, caller, signer));
         }
 
-        // 7. Determine projected covers & strictly Clear-only `authors_displayable` per post,
+        // 6. Determine projected covers & strictly Clear-only `authors_displayable` per post,
         //    then load authors INSIDE the SAME REPEATABLE READ snapshot (eliminates TOCTOU).
         struct PreparedCover {
             post_id: i64,
@@ -1850,7 +2020,7 @@ impl Engine {
         let mut prepared = Vec::with_capacity(post_metas.len());
         let mut author_post_ids = Vec::new();
         for pm in post_metas {
-            let image_count = post_image_ids.get(&pm.post_id).map_or(0, Vec::len);
+            let image_count = pm.image_count;
             let sel = selected_by_post
                 .remove(&pm.post_id)
                 .unwrap_or(SelectedPostCover {
@@ -3530,6 +3700,164 @@ impl Engine {
                     });
                 }
                 Ok(out)
+            })
+            .await
+            .map_err(|e| anyhow!("{e}"))
+    }
+
+    /// Return all non-empty 1-based `posts.id` bucket numbers (size `bucket_size`) in
+    /// descending order (newest posts first) using a recursive index-only jump-scan on
+    /// `posts_pkey` (`O(num_buckets)` single-row seeks, zero scan of `post_images`/`images`/`wd_tag_images`).
+    ///
+    /// Bucket `b` covers inclusive `posts.id` range `[(b - 1) * bucket_size + 1, b * bucket_size]`,
+    /// keeping historical sitemap pages (`/sitemap/1.xml .. /sitemap/{N-1}.xml`) stable as new
+    /// posts are appended while eliminating full-catalog count scans on `GET /sitemap.xml`.
+    pub async fn sitemap_buckets(&self, bucket_size: i64) -> anyhow::Result<Vec<u32>> {
+        ensure!(bucket_size > 0, "bucket_size must be positive");
+        let pool = self.pool.clone();
+        self.sitemap_buckets_cache
+            .try_get_with(bucket_size, async move {
+                let rows = sqlx::query(
+                    r#"
+                    WITH RECURSIVE buckets(bucket) AS (
+                        SELECT ((p.id - 1) / $1::BIGINT) + 1
+                        FROM (
+                            SELECT id
+                            FROM posts
+                            WHERE id >= 1
+                            ORDER BY id ASC
+                            LIMIT 1
+                        ) p
+                        UNION ALL
+                        SELECT ((next_p.id - 1) / $1::BIGINT) + 1
+                        FROM buckets b
+                        CROSS JOIN LATERAL (
+                            SELECT id
+                            FROM posts
+                            WHERE b.bucket < (9223372036854775807::BIGINT / $1::BIGINT)
+                              AND id > b.bucket * $1::BIGINT
+                            ORDER BY id ASC
+                            LIMIT 1
+                        ) next_p
+                    )
+                    SELECT bucket
+                    FROM buckets
+                    ORDER BY bucket DESC
+                    "#,
+                )
+                .bind(bucket_size)
+                .fetch_all(&pool)
+                .await?;
+
+                let mut out = Vec::with_capacity(rows.len());
+                for row in rows {
+                    let b: i64 = row.try_get("bucket")?;
+                    if let Ok(b_u32) = u32::try_from(b)
+                        && b_u32 >= 1
+                    {
+                        out.push(b_u32);
+                    }
+                }
+                Ok::<Vec<u32>, anyhow::Error>(out)
+            })
+            .await
+            .map_err(|e| anyhow!("{e}"))
+    }
+
+    /// Return anonymous SEO sitemap entries for 1-based `posts.id` bucket `bucket`
+    /// (`[(bucket - 1) * bucket_size + 1, bucket * bucket_size]`) without `OFFSET` scans
+    /// or full-catalog `wd_tag_images` materialization.
+    ///
+    /// Returns `Ok(None)` when `bucket > 1` contains zero posts in `posts` (so callers can
+    /// return `404 Not Found` for nonexistent pages), and `Ok(Some(entries))` otherwise
+    /// (including `Some(vec![])` when a real bucket has all posts filtered out by safety rules).
+    pub async fn sitemap_post_entries_for_bucket_with_policy(
+        &self,
+        policy: &CompiledPolicy,
+        bucket: u32,
+        bucket_size: i64,
+    ) -> anyhow::Result<Option<Vec<SitemapPostEntry>>> {
+        if bucket == 0 || bucket_size <= 0 {
+            return Ok(None);
+        }
+        let Some(min_id) = i64::from(bucket - 1)
+            .checked_mul(bucket_size)
+            .and_then(|v| v.checked_add(1))
+        else {
+            return Ok(None);
+        };
+        let Some(max_id) = i64::from(bucket).checked_mul(bucket_size) else {
+            return Ok(None);
+        };
+        let cache_key = (
+            if policy.is_enabled() {
+                policy.digest.clone()
+            } else {
+                "disabled".to_string()
+            },
+            bucket,
+            bucket_size,
+        );
+        let pool = self.pool.clone();
+        let policy = policy.clone();
+        self.sitemap_bucket_entries_cache
+            .try_get_with(cache_key, async move {
+                let mut tx = safety::begin_repeatable_read_tx(&pool).await?;
+                tx.execute(SITEMAP_STATEMENT_TIMEOUT_SQL).await?;
+                let rows = if !policy.is_enabled() {
+                    sqlx::query(
+                        r#"
+                        SELECT
+                            c.image_id AS cover_id,
+                            to_char(p.created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD') AS lastmod
+                        FROM posts p
+                        CROSS JOIN LATERAL (
+                            SELECT pi.image_id
+                            FROM post_images pi
+                            WHERE pi.post_id = p.id
+                            ORDER BY pi.image_id ASC
+                            LIMIT 1
+                        ) c
+                        WHERE p.id >= $1 AND p.id <= $2
+                        ORDER BY p.id DESC
+                        "#,
+                    )
+                    .bind(min_id)
+                    .bind(max_id)
+                    .fetch_all(&mut *tx)
+                    .await?
+                } else {
+                    let mut qb = policy.build_sitemap_entries_in_range_query(min_id, max_id);
+                    qb.build().fetch_all(&mut *tx).await?
+                };
+
+                let mut out = Vec::with_capacity(rows.len());
+                for row in rows {
+                    let cover_image_id: i64 = row.try_get("cover_id")?;
+                    let lastmod: Option<String> = row.try_get("lastmod")?;
+                    out.push(SitemapPostEntry {
+                        cover_image_id,
+                        lastmod,
+                    });
+                }
+
+                if out.is_empty() && bucket > 1 {
+                    let has_any_post: bool = sqlx::query_scalar(
+                        "SELECT EXISTS (SELECT 1 FROM posts WHERE id >= $1 AND id <= $2)",
+                    )
+                    .bind(min_id)
+                    .bind(max_id)
+                    .fetch_one(&mut *tx)
+                    .await?;
+                    tx.commit().await?;
+                    if !has_any_post {
+                        return Ok::<Option<Vec<SitemapPostEntry>>, anyhow::Error>(None);
+                    }
+                    return Ok(Some(out));
+                }
+
+                tx.commit().await?;
+                Ok(Some(out))
             })
             .await
             .map_err(|e| anyhow!("{e}"))
