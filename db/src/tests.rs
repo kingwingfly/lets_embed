@@ -1,6 +1,8 @@
 use super::{
-    CLEAR_IMAGE_TAGS, Image, PRELOCK_AFFECTED_IMAGES, PRELOCK_AFFECTED_POSTS,
-    PRELOCK_SIBLING_VIDEOS, UPSERT_META_LINKS, UPSERT_META_OBJECTS,
+    CLEAR_IMAGE_TAGS, INSERT_MISSING_AUTHORS, INSERT_MISSING_TAGS, Image,
+    PRELOCK_AFFECTED_AUTHORS, PRELOCK_AFFECTED_IMAGES, PRELOCK_AFFECTED_POSTS,
+    PRELOCK_AFFECTED_TAGS, PRELOCK_SIBLING_VIDEOS, UPSERT_META_LINKS, UPSERT_META_OBJECTS,
+    collect_distinct_entity_names,
 };
 use std::{
     io::Write,
@@ -22,6 +24,25 @@ fn versioned_and_legacy_image_metadata_round_trip() {
 
 #[test]
 fn upsert_sql_contracts_prelock_bump_lease_gen_and_match_four_field_image_type() {
+    assert!(PRELOCK_AFFECTED_AUTHORS.contains("ORDER BY a.id"));
+    assert!(PRELOCK_AFFECTED_AUTHORS.contains("FOR KEY SHARE OF a"));
+    assert!(PRELOCK_AFFECTED_AUTHORS.contains("unnest($1::VARCHAR(100)[])"));
+    assert!(INSERT_MISSING_AUTHORS.contains("NOT EXISTS (SELECT 1 FROM authors a WHERE a.name = u.name)"));
+    assert!(PRELOCK_AFFECTED_TAGS.contains("ORDER BY t.id"));
+    assert!(PRELOCK_AFFECTED_TAGS.contains("FOR KEY SHARE OF t"));
+    assert!(PRELOCK_AFFECTED_TAGS.contains("unnest($1::VARCHAR(100)[])"));
+    assert!(INSERT_MISSING_TAGS.contains("NOT EXISTS (SELECT 1 FROM tags t WHERE t.name = u.name)"));
+    assert!(!UPSERT_META_OBJECTS.contains("INSERT INTO authors"));
+    assert!(!UPSERT_META_OBJECTS.contains("INSERT INTO tags"));
+    assert!(UPSERT_META_LINKS.contains("a.name = u.name::VARCHAR(100)"));
+    assert!(UPSERT_META_LINKS.contains("t.name = u.name::VARCHAR(100)"));
+
+    let hundred = "a".repeat(100);
+    let hundred_plus_spaces = format!("{hundred}   ");
+    assert_eq!(
+        collect_distinct_entity_names(["", "   ", "bob", "bob", &hundred, &hundred_plus_spaces]),
+        vec![hundred.as_str(), "bob"]
+    );
     assert!(PRELOCK_AFFECTED_POSTS.contains("ORDER BY p.id"));
     assert!(PRELOCK_AFFECTED_POSTS.contains("FOR NO KEY UPDATE OF p"));
     assert!(PRELOCK_AFFECTED_POSTS.contains("AS img(name, width, height, content_version)"));
@@ -73,6 +94,10 @@ fn changed_or_unknown_versions_reset_classification_and_identical_replays_keep_i
         CREATE TABLE wd_tag_images (image_id bigint);
         {version_migration}
         {lease_gen_migration}
+        CREATE FUNCTION prelock_authors(varchar(100)[]) RETURNS SETOF bigint LANGUAGE SQL AS $body$ {PRELOCK_AFFECTED_AUTHORS} $body$;
+        CREATE FUNCTION insert_missing_authors(varchar(100)[]) RETURNS void LANGUAGE SQL AS $body$ {INSERT_MISSING_AUTHORS} $body$;
+        CREATE FUNCTION prelock_tags(varchar(100)[]) RETURNS SETOF bigint LANGUAGE SQL AS $body$ {PRELOCK_AFFECTED_TAGS} $body$;
+        CREATE FUNCTION insert_missing_tags(varchar(100)[]) RETURNS void LANGUAGE SQL AS $body$ {INSERT_MISSING_TAGS} $body$;
         CREATE FUNCTION prelock_posts(meta[]) RETURNS SETOF bigint LANGUAGE SQL AS $body$ {PRELOCK_AFFECTED_POSTS} $body$;
         CREATE FUNCTION prelock_videos(bigint[]) RETURNS SETOF bigint LANGUAGE SQL AS $body$ {PRELOCK_SIBLING_VIDEOS} $body$;
         CREATE FUNCTION prelock_images(meta[], bigint[]) RETURNS SETOF bigint LANGUAGE SQL AS $body$ {PRELOCK_AFFECTED_IMAGES} $body$;
@@ -84,9 +109,19 @@ fn changed_or_unknown_versions_reset_classification_and_identical_replays_keep_i
             batch meta[] := ARRAY[
                 ('album', ARRAY['author'], ARRAY['tag'], ARRAY[('album/photo',8,6,version)::image])::meta
             ];
+            author_names varchar(100)[] := ARRAY['author'];
+            tag_names varchar(100)[] := ARRAY['tag'];
             locked_posts bigint[];
             touched bigint[];
         BEGIN
+            IF (SELECT count(*) FROM prelock_authors(author_names)) < cardinality(author_names) THEN
+                PERFORM insert_missing_authors(author_names);
+                PERFORM prelock_authors(author_names);
+            END IF;
+            IF (SELECT count(*) FROM prelock_tags(tag_names)) < cardinality(tag_names) THEN
+                PERFORM insert_missing_tags(tag_names);
+                PERFORM prelock_tags(tag_names);
+            END IF;
             SELECT ARRAY(SELECT prelock_posts(batch)) INTO locked_posts;
             PERFORM prelock_videos(locked_posts);
             PERFORM prelock_images(batch, locked_posts);
@@ -122,6 +157,8 @@ fn changed_or_unknown_versions_reset_classification_and_identical_replays_keep_i
             ASSERT (SELECT status='pending' AND facts_rev>previous_rev AND lease_gen>previous_gen FROM images);
             ASSERT (SELECT last_value = 1 FROM posts_id_seq);
             ASSERT (SELECT last_value = 1 FROM images_id_seq);
+            ASSERT (SELECT last_value = 1 FROM authors_id_seq);
+            ASSERT (SELECT last_value = 1 FROM tags_id_seq);
         END $$;
     "#,
         version_migration =

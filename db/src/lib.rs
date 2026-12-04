@@ -58,6 +58,43 @@ pub struct Meta {
     pub images: Vec<Image>,
 }
 
+const MAX_PRELOCK_ENTITY_ATTEMPTS: usize = 8;
+const MAX_ENTITY_NAME_CHARS: usize = 100;
+
+const PRELOCK_AFFECTED_AUTHORS: &str = r#"
+            SELECT a.id
+            FROM authors a
+            JOIN unnest($1::VARCHAR(100)[]) AS n(name) ON n.name = a.name
+            ORDER BY a.id
+            FOR KEY SHARE OF a
+        "#;
+
+const INSERT_MISSING_AUTHORS: &str = r#"
+            INSERT INTO authors (name)
+            SELECT u.name
+            FROM unnest($1::VARCHAR(100)[]) AS u(name)
+            WHERE NOT EXISTS (SELECT 1 FROM authors a WHERE a.name = u.name)
+            ORDER BY u.name
+            ON CONFLICT (name) DO NOTHING
+        "#;
+
+const PRELOCK_AFFECTED_TAGS: &str = r#"
+            SELECT t.id
+            FROM tags t
+            JOIN unnest($1::VARCHAR(100)[]) AS n(name) ON n.name = t.name
+            ORDER BY t.id
+            FOR KEY SHARE OF t
+        "#;
+
+const INSERT_MISSING_TAGS: &str = r#"
+            INSERT INTO tags (name)
+            SELECT u.name
+            FROM unnest($1::VARCHAR(100)[]) AS u(name)
+            WHERE NOT EXISTS (SELECT 1 FROM tags t WHERE t.name = u.name)
+            ORDER BY u.name
+            ON CONFLICT (name) DO NOTHING
+        "#;
+
 const PRELOCK_AFFECTED_POSTS: &str = r#"
             WITH input AS (
                 SELECT * FROM unnest($1::meta[])
@@ -199,26 +236,6 @@ const UPSERT_META_OBJECTS: &str = r#"
                    OR images.width IS DISTINCT FROM EXCLUDED.width
                    OR images.height IS DISTINCT FROM EXCLUDED.height
                 RETURNING id
-            ),
-            ins_authors AS (
-                INSERT INTO authors (name)
-                SELECT DISTINCT u.name
-                FROM input i
-                CROSS JOIN LATERAL unnest(i.authors::VARCHAR[]) AS u(name)
-                WHERE trim(u.name) != ''
-                  AND NOT EXISTS (SELECT 1 FROM authors a WHERE a.name = u.name)
-                ORDER BY u.name
-                ON CONFLICT (name) DO NOTHING
-            ),
-            ins_tags AS (
-                INSERT INTO tags (name)
-                SELECT DISTINCT u.name
-                FROM input i
-                CROSS JOIN LATERAL unnest(i.tags::VARCHAR[]) AS u(name)
-                WHERE trim(u.name) != ''
-                  AND NOT EXISTS (SELECT 1 FROM tags t WHERE t.name = u.name)
-                ORDER BY u.name
-                ON CONFLICT (name) DO NOTHING
             )
             SELECT id FROM upd_images
             UNION
@@ -250,7 +267,7 @@ const UPSERT_META_LINKS: &str = r#"
                 FROM input i
                 JOIN posts p ON p.title = i.title
                 CROSS JOIN LATERAL unnest(i.authors::VARCHAR[]) AS u(name)
-                JOIN authors a ON a.name = u.name
+                JOIN authors a ON a.name = u.name::VARCHAR(100)
                 WHERE trim(i.title) != '' AND trim(u.name) != ''
                 ORDER BY a.id, p.id
                 ON CONFLICT (author_id, post_id) DO NOTHING
@@ -260,11 +277,78 @@ const UPSERT_META_LINKS: &str = r#"
             FROM input i
             JOIN posts p ON p.title = i.title
             CROSS JOIN LATERAL unnest(i.tags::VARCHAR[]) AS u(name)
-            JOIN tags t ON t.name = u.name
+            JOIN tags t ON t.name = u.name::VARCHAR(100)
             WHERE trim(i.title) != '' AND trim(u.name) != ''
             ORDER BY t.id, p.id
             ON CONFLICT (tag_id, post_id) DO NOTHING
         "#;
+
+/// Match PostgreSQL `VARCHAR(100)` assignment semantics: preserve trailing spaces
+/// within 100 characters, and trim only excess trailing ASCII spaces past 100
+/// characters so Rust-side deduplication/counting matches the stored key.
+fn normalize_pg_varchar100(raw: &str) -> &str {
+    let mut chars = raw.chars().count();
+    let mut s = raw;
+    while chars > MAX_ENTITY_NAME_CHARS {
+        if let Some(stripped) = s.strip_suffix(' ') {
+            s = stripped;
+            chars -= 1;
+        } else {
+            break;
+        }
+    }
+    s
+}
+
+fn collect_distinct_entity_names<'a>(names: impl IntoIterator<Item = &'a str>) -> Vec<&'a str> {
+    let mut distinct: Vec<&'a str> = names
+        .into_iter()
+        .filter(|name| !name.trim_matches(' ').is_empty())
+        .map(normalize_pg_varchar100)
+        .collect();
+    distinct.sort_unstable();
+    distinct.dedup();
+    distinct
+}
+
+async fn ensure_and_lock_named_entities(
+    tx: &mut sqlx::Transaction<'_, Postgres>,
+    names: &[&str],
+    prelock_sql: &'static str,
+    insert_missing_sql: &'static str,
+    label: &str,
+) -> sqlx::Result<()> {
+    let expected_count = names.len();
+    if expected_count == 0 {
+        return Ok(());
+    }
+    for _ in 0..MAX_PRELOCK_ENTITY_ATTEMPTS {
+        let locked_ids: Vec<i64> = sqlx::query(prelock_sql)
+            .bind(names)
+            .try_map(|row: PgRow| row.try_get("id"))
+            .fetch_all(&mut **tx)
+            .await?;
+        if locked_ids.len() >= expected_count {
+            return Ok(());
+        }
+        sqlx::query(insert_missing_sql)
+            .bind(names)
+            .execute(&mut **tx)
+            .await?;
+    }
+    let locked_ids: Vec<i64> = sqlx::query(prelock_sql)
+        .bind(names)
+        .try_map(|row: PgRow| row.try_get("id"))
+        .fetch_all(&mut **tx)
+        .await?;
+    if locked_ids.len() >= expected_count {
+        return Ok(());
+    }
+    Err(sqlx::Error::Protocol(format!(
+        "failed to resolve and lock all {expected_count} {label} names after {MAX_PRELOCK_ENTITY_ATTEMPTS} attempts (locked {})",
+        locked_ids.len()
+    )))
+}
 
 pub async fn upsert_metas<'a, A>(metas: &[Meta], conn: A) -> sqlx::Result<PgQueryResult>
 where
@@ -274,7 +358,38 @@ where
         return Ok(PgQueryResult::default());
     }
 
+    let author_names = collect_distinct_entity_names(
+        metas
+            .iter()
+            .flat_map(|m| m.authors.iter().map(String::as_str)),
+    );
+    let tag_names =
+        collect_distinct_entity_names(metas.iter().flat_map(|m| m.tags.iter().map(String::as_str)));
+
     let mut tx = conn.begin().await?;
+
+    // Resolve, insert missing, and FOR KEY SHARE-lock `authors -> tags` BEFORE
+    // locking `posts -> videos -> images`, matching the exact lock order of
+    // `trg_authors_name_facts_rev` / `trg_tags_name_facts_rev` (zero deadlock
+    // against concurrent renames, zero BIGSERIAL burn on existing names, and
+    // guaranteed protection through `UPSERT_META_LINKS`).
+    ensure_and_lock_named_entities(
+        &mut tx,
+        &author_names,
+        PRELOCK_AFFECTED_AUTHORS,
+        INSERT_MISSING_AUTHORS,
+        "author",
+    )
+    .await?;
+
+    ensure_and_lock_named_entities(
+        &mut tx,
+        &tag_names,
+        PRELOCK_AFFECTED_TAGS,
+        INSERT_MISSING_TAGS,
+        "tag",
+    )
+    .await?;
 
     // Pre-lock affected rows in canonical ascending `posts -> videos -> images`
     // order before mutating `images`, `wd_tag_images`, or link tables so

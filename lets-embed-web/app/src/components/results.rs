@@ -47,8 +47,8 @@ const MAX_SEARCH_OFFSET: i64 = 10_000;
 const MAX_UPLOAD_DECODED_BYTES: usize = 512 * 1024;
 
 #[cfg(any(feature = "ssr", test))]
-fn random_browse_has_more(item_count: usize, offset: i64, limit: i64) -> bool {
-    limit > 0 && item_count >= limit as usize && offset.saturating_add(limit) < MAX_SEARCH_OFFSET
+fn random_browse_has_more(directory_has_more: bool, offset: i64, limit: i64) -> bool {
+    directory_has_more && limit > 0 && offset.saturating_add(limit) < MAX_SEARCH_OFFSET
 }
 
 #[cfg(feature = "hydrate")]
@@ -2599,40 +2599,43 @@ async fn search_query(
 
     // Random images mode (browse feed: project each image so locked placeholders appear cleanly).
     if mode == Mode::Random && q_trimmed == "images" {
-        let (raw_items, resolved_bounds) = engine
-            .random_images_vec_bounded(seed, requested_random_bounds, limit, offset)
+        let page = engine
+            .random_images_page(seed, requested_random_bounds, limit, offset)
             .await
             .map_err(to_server_err)?;
-        let has_more = random_browse_has_more(raw_items.len(), offset, limit);
+        let has_more = random_browse_has_more(page.has_more, offset, limit);
         let images = engine
-            .project_images(&raw_items, &ctx.policy, &ctx.caller, &ctx.signer)
+            .project_images(&page.items, &ctx.policy, &ctx.caller, &ctx.signer)
             .await
             .map_err(to_server_err)?;
         return Ok(SearchResponse {
             has_more,
             posts: vec![],
             images,
-            random_bounds: resolved_bounds,
+            random_bounds: page.bounds,
         });
     }
 
     // Post-oriented modes: newest (empty query), All (Title OR Author), Author, Title, or Random posts.
     if q_trimmed.is_empty() || matches!(mode, Mode::All | Mode::Author | Mode::Title | Mode::Random)
     {
-        let (raw_posts, resolved_bounds): (
+        let (raw_posts, resolved_bounds, random_has_more): (
             Vec<search_types::Post>,
             Option<search_types::RandomBounds>,
+            Option<bool>,
         ) = if mode == Mode::Random {
-            engine
-                .random_posts_vec_bounded(seed, requested_random_bounds, limit, offset)
+            let page = engine
+                .random_posts_page(seed, requested_random_bounds, limit, offset)
                 .await
-                .map_err(to_server_err)?
+                .map_err(to_server_err)?;
+            (page.items, page.bounds, Some(page.has_more))
         } else if q_trimmed.is_empty() {
             (
                 engine
                     .newest_posts_vec(limit, offset)
                     .await
                     .map_err(to_server_err)?,
+                None,
                 None,
             )
         } else if mode == Mode::All {
@@ -2642,6 +2645,7 @@ async fn search_query(
                     .await
                     .map_err(to_server_err)?,
                 None,
+                None,
             )
         } else if mode == Mode::Author {
             (
@@ -2649,6 +2653,7 @@ async fn search_query(
                     .search_posts_by_author_vec(q_trimmed, limit, offset)
                     .await
                     .map_err(to_server_err)?,
+                None,
                 None,
             )
         } else {
@@ -2658,15 +2663,15 @@ async fn search_query(
                     .await
                     .map_err(to_server_err)?,
                 None,
+                None,
             )
         };
 
         let count = raw_posts.len() as i64;
         let items = hydrate_posts(&engine, &ctx, raw_posts).await?;
-        let has_more = if mode == Mode::Random {
-            random_browse_has_more(count.max(0) as usize, offset, limit)
-        } else {
-            count >= limit
+        let has_more = match random_has_more {
+            Some(dir_has_more) => random_browse_has_more(dir_has_more, offset, limit),
+            None => count >= limit,
         };
         return Ok(SearchResponse {
             has_more,
@@ -3193,15 +3198,13 @@ fn querying_status_label_describes_active_search_mode() {
 }
 
 #[test]
-fn random_browse_has_more_respects_short_pages_and_offset_cap() {
-    assert!(!random_browse_has_more(0, 0, 50));
-    assert!(!random_browse_has_more(1, 0, 50));
-    assert!(!random_browse_has_more(49, 0, 50));
-    assert!(random_browse_has_more(50, 0, 50));
-    assert!(random_browse_has_more(50, MAX_SEARCH_OFFSET - 51, 50));
-    assert!(!random_browse_has_more(50, MAX_SEARCH_OFFSET - 50, 50));
-    assert!(!random_browse_has_more(50, MAX_SEARCH_OFFSET, 50));
-    assert!(!random_browse_has_more(10, 0, 0));
+fn random_browse_has_more_respects_directory_flag_and_offset_cap() {
+    assert!(!random_browse_has_more(false, 0, 50));
+    assert!(random_browse_has_more(true, 0, 50));
+    assert!(random_browse_has_more(true, MAX_SEARCH_OFFSET - 51, 50));
+    assert!(!random_browse_has_more(true, MAX_SEARCH_OFFSET - 50, 50));
+    assert!(!random_browse_has_more(true, MAX_SEARCH_OFFSET, 50));
+    assert!(!random_browse_has_more(true, 0, 0));
 }
 
 #[test]

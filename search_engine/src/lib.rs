@@ -49,6 +49,16 @@ pub const SITEMAP_STATEMENT_TIMEOUT_SQL: &str = "SET LOCAL statement_timeout = '
 /// In-process TTL for policy-digest-keyed XML sitemap query results (5 minutes).
 const SITEMAP_CACHE_TTL: Duration = Duration::from_secs(300);
 
+/// One deterministic random browse page paired with its resolved snapshot
+/// [`RandomBounds`] and exact exhaustion flag (`has_more`) derived from the
+/// remaining directory cardinality rather than the fetched row count.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RandomPage<T> {
+    pub items: Vec<T>,
+    pub bounds: Option<RandomBounds>,
+    pub has_more: bool,
+}
+
 /// Compact post summary returned by batch preview lookups.
 #[derive(Debug, Clone)]
 pub struct PostPreview {
@@ -2276,14 +2286,140 @@ impl Engine {
     }
 
     /// Deterministic, uniformly shuffled posts pinned to `bounds` when provided, or
-    /// snapshotted from the live `MIN(id)..=MAX(id)` range otherwise. Returns the
-    /// resolved [`RandomBounds`] so callers can persist `total` (and `min` when != 1)
-    /// in URLs and subsequent paginated requests.
+    /// snapshotted from the live `MIN(id)..=MAX(id)` range otherwise. Returns a
+    /// [`RandomPage`] carrying the items, resolved [`RandomBounds`], and exact
+    /// directory-backed `has_more` flag.
     ///
-    /// Uses a compact run-length encoded ID directory + exact cycle-walking Feistel
-    /// bijection over the existing IDs in `[bounds.min, bounds.max]`, guaranteeing
-    /// uniform probability regardless of ID gaps, zero cross-page duplicates, and
-    /// bit-for-bit identical pages for the same URL as new rows are inserted.
+    /// Uses a compact chunked run-length ID directory + O(limit) cycle-walking
+    /// Feistel bijection (`permute_ranks`) over existing IDs in
+    /// `[bounds.min, bounds.max]`:
+    /// - Zero gap bias, zero cross-page duplicates, and microsecond page seeking
+    ///   even on multi-million-row catalogs.
+    /// - Bit-for-bit identical pages for the same URL as new rows are appended
+    ///   past `bounds.max`.
+    pub async fn random_posts_page(
+        &self,
+        seed: i64,
+        bounds: Option<RandomBounds>,
+        limit: i64,
+        offset: i64,
+    ) -> anyhow::Result<RandomPage<Post>> {
+        if limit < 0 || offset < 0 {
+            bail!("both limit and offset should >= 0")
+        }
+        if limit == 0 {
+            return Ok(RandomPage {
+                items: Vec::new(),
+                bounds: bounds.filter(|b| b.min <= b.max),
+                has_more: false,
+            });
+        }
+        let Some(resolved_dir) = self
+            .posts_id_dir
+            .resolve_and_load(&self.pool, random::RandomTable::Posts, bounds)
+            .await?
+        else {
+            return Ok(RandomPage {
+                items: Vec::new(),
+                bounds: None,
+                has_more: false,
+            });
+        };
+        let resolved = resolved_dir.bounds;
+        let stale_gen = resolved_dir.full_rebuild_gen;
+        let mut sampled = resolved_dir.dir.sample_page(seed, resolved, limit, offset);
+        if sampled.ids.is_empty() {
+            return Ok(RandomPage {
+                items: Vec::new(),
+                bounds: Some(resolved),
+                has_more: false,
+            });
+        }
+
+        let mut rows = fetch_posts_by_ordered_ids(&self.pool, &sampled.ids).await?;
+        if rows.len() < sampled.ids.len() {
+            // A cached ID was deleted from Postgres: coalesce on a full rebuild
+            // (never suppressed by incremental appends). If a reused rebuild
+            // races another deletion, fall back to a dedicated REPEATABLE READ
+            // rebuild+fetch transaction so the final retry is guaranteed consistent.
+            match self
+                .posts_id_dir
+                .recover_after_miss(&self.pool, random::RandomTable::Posts, stale_gen)
+                .await?
+            {
+                random::RebuildOutcome::Reused {
+                    dir,
+                    full_rebuild_gen: reused_gen,
+                } => {
+                    sampled = dir.sample_page(seed, resolved, limit, offset);
+                    if sampled.ids.is_empty() {
+                        return Ok(RandomPage {
+                            items: Vec::new(),
+                            bounds: Some(resolved),
+                            has_more: false,
+                        });
+                    }
+                    rows = fetch_posts_by_ordered_ids(&self.pool, &sampled.ids).await?;
+                    if rows.len() < sampled.ids.len() {
+                        let mut retry = self
+                            .posts_id_dir
+                            .open_consistent_retry_tx(
+                                &self.pool,
+                                random::RandomTable::Posts,
+                                reused_gen,
+                            )
+                            .await?;
+                        sampled = retry.dir.sample_page(seed, resolved, limit, offset);
+                        rows = if sampled.ids.is_empty() {
+                            Vec::new()
+                        } else {
+                            fetch_posts_by_ordered_ids(&mut *retry.tx, &sampled.ids).await?
+                        };
+                        let mut fallback_dir: Option<Arc<random::IdDirectory>> = None;
+                        if retry.reused_dir && rows.len() < sampled.ids.len() {
+                            let fresh_dir = Arc::new(
+                                random::stream_all_runs_in_tx(
+                                    &mut retry.tx,
+                                    random::RandomTable::Posts,
+                                )
+                                .await?,
+                            );
+                            sampled = fresh_dir.sample_page(seed, resolved, limit, offset);
+                            rows = if sampled.ids.is_empty() {
+                                Vec::new()
+                            } else {
+                                fetch_posts_by_ordered_ids(&mut *retry.tx, &sampled.ids).await?
+                            };
+                            fallback_dir = Some(fresh_dir);
+                        }
+                        retry.tx.commit().await?;
+                        if let Some(fresh_dir) = fallback_dir {
+                            self.posts_id_dir
+                                .publish_if_unchanged(fresh_dir, &retry.dir)
+                                .await;
+                        }
+                    }
+                }
+                random::RebuildOutcome::FreshTx { dir, mut tx } => {
+                    sampled = dir.sample_page(seed, resolved, limit, offset);
+                    rows = if sampled.ids.is_empty() {
+                        Vec::new()
+                    } else {
+                        fetch_posts_by_ordered_ids(&mut *tx, &sampled.ids).await?
+                    };
+                    tx.commit().await?;
+                }
+            }
+        }
+
+        Ok(RandomPage {
+            items: advanced::map_post_rows(rows)?,
+            bounds: Some(resolved),
+            has_more: sampled.has_more,
+        })
+    }
+
+    /// Backwards-compatible wrapper over [`Engine::random_posts_page`].
     pub async fn random_posts_vec_bounded(
         &self,
         seed: i64,
@@ -2291,38 +2427,8 @@ impl Engine {
         limit: i64,
         offset: i64,
     ) -> anyhow::Result<(Vec<Post>, Option<RandomBounds>)> {
-        if limit < 0 || offset < 0 {
-            bail!("both limit and offset should >= 0")
-        }
-        if limit == 0 {
-            return Ok((Vec::new(), bounds.filter(|b| b.min <= b.max)));
-        }
-        let Some((dir, resolved)) = self
-            .posts_id_dir
-            .resolve_and_load(&self.pool, random::RandomTable::Posts, bounds)
-            .await?
-        else {
-            return Ok((Vec::new(), None));
-        };
-        let ids = dir.sample_page(seed, resolved, limit, offset);
-        if ids.is_empty() {
-            return Ok((Vec::new(), Some(resolved)));
-        }
-        let mut rows = fetch_posts_by_ordered_ids(&self.pool, &ids).await?;
-        if rows.len() < ids.len() {
-            // A cached ID was deleted from Postgres: refresh the directory once and retry.
-            let fresh_dir = self
-                .posts_id_dir
-                .force_reload(&self.pool, random::RandomTable::Posts, &dir)
-                .await?;
-            let fresh_ids = fresh_dir.sample_page(seed, resolved, limit, offset);
-            if fresh_ids.is_empty() {
-                return Ok((Vec::new(), Some(resolved)));
-            }
-            rows = fetch_posts_by_ordered_ids(&self.pool, &fresh_ids).await?;
-        }
-
-        Ok((advanced::map_post_rows(rows)?, Some(resolved)))
+        let page = self.random_posts_page(seed, bounds, limit, offset).await?;
+        Ok((page.items, page.bounds))
     }
 
     pub async fn random_images_vec(
@@ -2336,8 +2442,127 @@ impl Engine {
             .map(|(images, _)| images)
     }
 
-    /// Deterministic, uniformly shuffled images pinned to `bounds` when provided; see
-    /// [`Engine::random_posts_vec_bounded`].
+    /// Deterministic, uniformly shuffled images pinned to `bounds` when provided;
+    /// see [`Engine::random_posts_page`].
+    pub async fn random_images_page(
+        &self,
+        seed: i64,
+        bounds: Option<RandomBounds>,
+        limit: i64,
+        offset: i64,
+    ) -> anyhow::Result<RandomPage<Image>> {
+        if limit < 0 || offset < 0 {
+            bail!("both limit and offset should >= 0")
+        }
+        if limit == 0 {
+            return Ok(RandomPage {
+                items: Vec::new(),
+                bounds: bounds.filter(|b| b.min <= b.max),
+                has_more: false,
+            });
+        }
+        let Some(resolved_dir) = self
+            .images_id_dir
+            .resolve_and_load(&self.pool, random::RandomTable::Images, bounds)
+            .await?
+        else {
+            return Ok(RandomPage {
+                items: Vec::new(),
+                bounds: None,
+                has_more: false,
+            });
+        };
+        let resolved = resolved_dir.bounds;
+        let stale_gen = resolved_dir.full_rebuild_gen;
+        let mut sampled = resolved_dir.dir.sample_page(seed, resolved, limit, offset);
+        if sampled.ids.is_empty() {
+            return Ok(RandomPage {
+                items: Vec::new(),
+                bounds: Some(resolved),
+                has_more: false,
+            });
+        }
+
+        let mut rows = fetch_images_by_ordered_ids(&self.pool, &sampled.ids).await?;
+        if rows.len() < sampled.ids.len() {
+            match self
+                .images_id_dir
+                .recover_after_miss(&self.pool, random::RandomTable::Images, stale_gen)
+                .await?
+            {
+                random::RebuildOutcome::Reused {
+                    dir,
+                    full_rebuild_gen: reused_gen,
+                } => {
+                    sampled = dir.sample_page(seed, resolved, limit, offset);
+                    if sampled.ids.is_empty() {
+                        return Ok(RandomPage {
+                            items: Vec::new(),
+                            bounds: Some(resolved),
+                            has_more: false,
+                        });
+                    }
+                    rows = fetch_images_by_ordered_ids(&self.pool, &sampled.ids).await?;
+                    if rows.len() < sampled.ids.len() {
+                        let mut retry = self
+                            .images_id_dir
+                            .open_consistent_retry_tx(
+                                &self.pool,
+                                random::RandomTable::Images,
+                                reused_gen,
+                            )
+                            .await?;
+                        sampled = retry.dir.sample_page(seed, resolved, limit, offset);
+                        rows = if sampled.ids.is_empty() {
+                            Vec::new()
+                        } else {
+                            fetch_images_by_ordered_ids(&mut *retry.tx, &sampled.ids).await?
+                        };
+                        let mut fallback_dir: Option<Arc<random::IdDirectory>> = None;
+                        if retry.reused_dir && rows.len() < sampled.ids.len() {
+                            let fresh_dir = Arc::new(
+                                random::stream_all_runs_in_tx(
+                                    &mut retry.tx,
+                                    random::RandomTable::Images,
+                                )
+                                .await?,
+                            );
+                            sampled = fresh_dir.sample_page(seed, resolved, limit, offset);
+                            rows = if sampled.ids.is_empty() {
+                                Vec::new()
+                            } else {
+                                fetch_images_by_ordered_ids(&mut *retry.tx, &sampled.ids).await?
+                            };
+                            fallback_dir = Some(fresh_dir);
+                        }
+                        retry.tx.commit().await?;
+                        if let Some(fresh_dir) = fallback_dir {
+                            self.images_id_dir
+                                .publish_if_unchanged(fresh_dir, &retry.dir)
+                                .await;
+                        }
+                    }
+                }
+                random::RebuildOutcome::FreshTx { dir, mut tx } => {
+                    sampled = dir.sample_page(seed, resolved, limit, offset);
+                    rows = if sampled.ids.is_empty() {
+                        Vec::new()
+                    } else {
+                        fetch_images_by_ordered_ids(&mut *tx, &sampled.ids).await?
+                    };
+                    tx.commit().await?;
+                }
+            }
+        }
+
+        Ok(RandomPage {
+            items: advanced::map_image_rows(rows)?,
+            bounds: Some(resolved),
+            has_more: sampled.has_more,
+        })
+    }
+
+    /// Backwards-compatible wrapper over [`Engine::random_images_page`].
     pub async fn random_images_vec_bounded(
         &self,
         seed: i64,
@@ -2345,38 +2570,8 @@ impl Engine {
         limit: i64,
         offset: i64,
     ) -> anyhow::Result<(Vec<Image>, Option<RandomBounds>)> {
-        if limit < 0 || offset < 0 {
-            bail!("both limit and offset should >= 0")
-        }
-        if limit == 0 {
-            return Ok((Vec::new(), bounds.filter(|b| b.min <= b.max)));
-        }
-        let Some((dir, resolved)) = self
-            .images_id_dir
-            .resolve_and_load(&self.pool, random::RandomTable::Images, bounds)
-            .await?
-        else {
-            return Ok((Vec::new(), None));
-        };
-        let ids = dir.sample_page(seed, resolved, limit, offset);
-        if ids.is_empty() {
-            return Ok((Vec::new(), Some(resolved)));
-        }
-        let mut rows = fetch_images_by_ordered_ids(&self.pool, &ids).await?;
-        if rows.len() < ids.len() {
-            // A cached ID was deleted from Postgres: refresh the directory once and retry.
-            let fresh_dir = self
-                .images_id_dir
-                .force_reload(&self.pool, random::RandomTable::Images, &dir)
-                .await?;
-            let fresh_ids = fresh_dir.sample_page(seed, resolved, limit, offset);
-            if fresh_ids.is_empty() {
-                return Ok((Vec::new(), Some(resolved)));
-            }
-            rows = fetch_images_by_ordered_ids(&self.pool, &fresh_ids).await?;
-        }
-
-        Ok((advanced::map_image_rows(rows)?, Some(resolved)))
+        let page = self.random_images_page(seed, bounds, limit, offset).await?;
+        Ok((page.items, page.bounds))
     }
 
     pub async fn search_posts_by_title_vec(
@@ -3393,10 +3588,13 @@ pub fn post_meta_allows_authors(
         || video_outcomes.iter().any(MediaOutcome::is_clear)
 }
 
-async fn fetch_posts_by_ordered_ids(
-    pool: &PgPool,
+async fn fetch_posts_by_ordered_ids<'e, E>(
+    executor: E,
     ids: &[i64],
-) -> sqlx::Result<Vec<sqlx::postgres::PgRow>> {
+) -> sqlx::Result<Vec<sqlx::postgres::PgRow>>
+where
+    E: sqlx::Executor<'e, Database = Postgres>,
+{
     sqlx::query(
         r#"
         SELECT p.id, p.title::TEXT AS title
@@ -3406,14 +3604,17 @@ async fn fetch_posts_by_ordered_ids(
         "#,
     )
     .bind(ids)
-    .fetch_all(pool)
+    .fetch_all(executor)
     .await
 }
 
-async fn fetch_images_by_ordered_ids(
-    pool: &PgPool,
+async fn fetch_images_by_ordered_ids<'e, E>(
+    executor: E,
     ids: &[i64],
-) -> sqlx::Result<Vec<sqlx::postgres::PgRow>> {
+) -> sqlx::Result<Vec<sqlx::postgres::PgRow>>
+where
+    E: sqlx::Executor<'e, Database = Postgres>,
+{
     sqlx::query(
         r#"
         SELECT i.id, i.name::TEXT AS name, i.width, i.height
@@ -3423,7 +3624,7 @@ async fn fetch_images_by_ordered_ids(
         "#,
     )
     .bind(ids)
-    .fetch_all(pool)
+    .fetch_all(executor)
     .await
 }
 

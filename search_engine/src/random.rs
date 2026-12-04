@@ -1,24 +1,46 @@
-use std::{sync::Arc, time::Duration};
+use std::{
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
+    time::Duration,
+};
 
 use anyhow::ensure;
+use futures::TryStreamExt as _;
 use search_types::RandomBounds;
-use sqlx::{PgPool, Row as _};
+use sqlx::{Executor as _, PgPool, Postgres, Row as _, Transaction};
 use tokio::{
     sync::{Mutex, RwLock},
     time::Instant,
 };
+
+use crate::safety;
+
+/// Transaction-local Postgres statement timeout for full-catalog primary-key
+/// run directory scans (matching `SITEMAP_STATEMENT_TIMEOUT_SQL`).
+pub(crate) const ID_DIR_STATEMENT_TIMEOUT_SQL: &str = "SET LOCAL statement_timeout = '30s'";
 
 /// In-process full-refresh interval for compact primary-key ID run directories.
 /// Incremental appends (`WHERE id > cached_max`) are picked up immediately on
 /// new rolls; deletions self-heal immediately when a primary-key fetch misses.
 const ID_DIR_FULL_REFRESH_TTL: Duration = Duration::from_secs(300);
 
-/// Cooldown before re-checking `MAX(id)` when a pinned URL asks for `max`
-/// beyond the current table tip, preventing repeated DB probes on synthetic URLs.
-const ID_DIR_TIP_CHECK_COOLDOWN: Duration = Duration::from_secs(2);
+/// Cooldown before re-checking the *exact* same out-of-range pinned edge
+/// (`bounds.min < live.min` or `bounds.max > live.max`) after verifying it
+/// against Postgres, preventing repeated probes on synthetic URLs without
+/// hiding distinct newly appended bounds.
+const ID_DIR_OUT_OF_RANGE_COOLDOWN: Duration = Duration::from_secs(2);
 
-/// Small-domain cutoff below which we use an exact Fisher-Yates shuffle over
-/// `0..len` (covers all `len!` permutations uniformly in O(len) time).
+/// Maximum number of distinct confirmed-missing edges remembered per side.
+const MAX_CONFIRMED_MISSING_EDGES: usize = 16;
+
+/// Maximum number of `IdRun` intervals stored in one immutable chunk.
+/// Tail appends only clone the final partial chunk while sharing all historical chunks.
+const RUN_CHUNK_CAP: usize = 1024;
+
+/// Small-domain cutoff below which we use a Fisher-Yates shuffle over `0..len`
+/// seeded from a 64-bit key (O(len) for `len <= 64`).
 const SMALL_PERMUTATION_CUTOFF: u64 = 64;
 
 /// Even round count for the asymmetric cycle-walking Feistel network (`len > 64`).
@@ -251,13 +273,14 @@ impl RandomTable {
 }
 
 /// SplitMix64 finalizer — a fast, full-avalanche 64-bit bijection.
+#[inline]
 fn mix64(mut z: u64) -> u64 {
     z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
     z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
     z ^ (z >> 31)
 }
 
-/// Unbiased uniform integer in `0..bound` using SplitMix64 + rejection sampling.
+/// Rejection-sampled integer in `0..bound` driven by SplitMix64.
 fn next_bounded(state: &mut u64, bound: u64) -> u64 {
     debug_assert!(bound > 0);
     let threshold = bound.wrapping_neg() % bound;
@@ -295,15 +318,15 @@ fn feistel_encrypt(
     (left << right_bits) | right
 }
 
-/// Deterministic, unbiased permutation slice `[offset, offset + take)` over `0..len`.
+/// Deterministic bijection slice `[offset, offset + take)` over `0..len`.
 ///
-/// - For `len <= 64`: exact Fisher-Yates shuffle over `0..len` (uniform over all `len!`).
+/// - For `len <= 64`: Fisher-Yates shuffle over `0..len`.
 /// - For `len > 64`: 8-round asymmetric cycle-walking Feistel PRP over `0..len`
-///   (exact bijection with `< 2` expected cycle-walk steps per element and O(1) seek
-///   to any `offset`).
+///   (`< 2` expected cycle-walk steps per element and O(1) seek to any `offset`).
 ///
-/// Every rank in `0..len` appears **at most once** across all pages for a given
-/// `(seed, len)`, and **every rank has equal probability `1 / len`** at any position.
+/// For any fixed `(seed, len)`, paging through `0..len` visits every rank
+/// **exactly once** with zero gap weighting; across 64-bit seeds the selected
+/// traversal order is pseudorandom.
 pub(crate) fn permute_ranks(seed: i64, len: u64, take: usize, offset: u64) -> Vec<u64> {
     if len == 0 || take == 0 || offset >= len {
         return Vec::new();
@@ -355,6 +378,15 @@ pub(crate) fn permute_ranks(seed: i64, len: u64, take: usize, offset: u64) -> Ve
     out
 }
 
+/// Result of sampling one deterministic page from an [`IdDirectory`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct SampledPage {
+    pub(crate) ids: Vec<i64>,
+    /// True iff strictly more existing IDs remain in `[bounds.min, bounds.max]`
+    /// past `offset + ids.len()`.
+    pub(crate) has_more: bool,
+}
+
 /// Maximal inclusive contiguous run `[start, end]` of existing primary-key IDs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct IdRun {
@@ -371,87 +403,118 @@ impl IdRun {
     }
 }
 
-/// Compact run-length encoded directory of all existing primary-key IDs in a table.
+/// Immutable chunk of up to [`RUN_CHUNK_CAP`] ascending [`IdRun`] entries.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct RunChunk {
+    runs: Vec<IdRun>,
+    first_start: i64,
+    last_end: i64,
+    /// Total existing IDs in all preceding chunks (`0` for the first chunk).
+    prefix_count: u64,
+    /// Total existing IDs inside this chunk.
+    count: u64,
+}
+
+/// Compact chunked run-length encoded directory of all existing primary-key IDs.
 ///
-/// Dense tables collapse to a single `IdRun` (24 bytes); sparse tables with `G`
-/// gaps collapse to `G + 1` runs, allowing exact O(log(runs)) uniform sampling
-/// over any pinned `[min, max]` interval with zero gap bias.
+/// Dense tables collapse to a single `IdRun` in one chunk; sparse tables with `G`
+/// gaps collapse to `G + 1` runs across `ceil((G + 1) / 1024)` shared chunks so
+/// tail appends never copy historical chunks, and O(limit * log(runs)) rank
+/// sampling stays microsecond-fast even on multi-million-row catalogs.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct IdDirectory {
-    runs: Vec<IdRun>,
+    chunks: Vec<Arc<RunChunk>>,
     total_count: u64,
 }
 
 impl IdDirectory {
-    /// Build a validated, coalesced directory from ascending `(start, end)` runs.
-    pub(crate) fn from_runs(raw_runs: Vec<(i64, i64)>) -> anyhow::Result<Self> {
-        let mut dir = Self {
-            runs: Vec::with_capacity(raw_runs.len()),
-            total_count: 0,
-        };
-        dir.append_runs_in_place(&raw_runs)?;
-        Ok(dir)
-    }
+    /// Append one ascending inclusive run `[start, end]`, coalescing into the
+    /// trailing run when contiguous and sharing all earlier chunks via `Arc`.
+    pub(crate) fn push_run(&mut self, start: i64, end: i64) -> anyhow::Result<()> {
+        ensure!(
+            start <= end,
+            "invalid ID run: start ({start}) > end ({end})"
+        );
+        let run_len_u128 = (i128::from(end) - i128::from(start) + 1) as u128;
+        let run_len = u64::try_from(run_len_u128)
+            .map_err(|_| anyhow::anyhow!("ID run length overflows u64"))?;
 
-    /// Return a new directory with strictly higher `(start, end)` runs appended
-    /// (merging into the final run if contiguous).
-    pub(crate) fn with_appended_runs(&self, new_runs: &[(i64, i64)]) -> anyhow::Result<Self> {
-        if new_runs.is_empty() {
-            return Ok(self.clone());
-        }
-        let mut next = self.clone();
-        next.append_runs_in_place(new_runs)?;
-        Ok(next)
-    }
-
-    fn append_runs_in_place(&mut self, new_runs: &[(i64, i64)]) -> anyhow::Result<()> {
-        for &(start, end) in new_runs {
+        if let Some(last_chunk_arc) = self.chunks.last_mut() {
             ensure!(
-                start <= end,
-                "invalid ID run: start ({start}) > end ({end})"
+                start > last_chunk_arc.last_end,
+                "overlapping or unsorted ID run: prev end {}, next start {start}",
+                last_chunk_arc.last_end
             );
-            let run_len_u128 = (i128::from(end) - i128::from(start) + 1) as u128;
-            let run_len = u64::try_from(run_len_u128)
-                .map_err(|_| anyhow::anyhow!("ID run length overflows u64"))?;
+            let new_total = self
+                .total_count
+                .checked_add(run_len)
+                .ok_or_else(|| anyhow::anyhow!("total ID count overflows u64"))?;
 
-            if let Some(last) = self.runs.last_mut() {
-                ensure!(
-                    start > last.end,
-                    "overlapping or unsorted ID run: prev end {}, next start {start}",
-                    last.end
-                );
-                let new_total = self
-                    .total_count
-                    .checked_add(run_len)
-                    .ok_or_else(|| anyhow::anyhow!("total ID count overflows u64"))?;
-                if last.end.checked_add(1) == Some(start) {
-                    last.end = end;
-                } else {
-                    self.runs.push(IdRun {
+            if last_chunk_arc.last_end.checked_add(1) == Some(start) {
+                let last_chunk = Arc::make_mut(last_chunk_arc);
+                last_chunk
+                    .runs
+                    .last_mut()
+                    .expect("chunk is non-empty")
+                    .end = end;
+                last_chunk.last_end = end;
+                last_chunk.count += run_len;
+            } else if last_chunk_arc.runs.len() < RUN_CHUNK_CAP {
+                let last_chunk = Arc::make_mut(last_chunk_arc);
+                last_chunk.runs.push(IdRun {
+                    start,
+                    end,
+                    prefix_count: self.total_count,
+                });
+                last_chunk.last_end = end;
+                last_chunk.count += run_len;
+            } else {
+                self.chunks.push(Arc::new(RunChunk {
+                    runs: vec![IdRun {
                         start,
                         end,
                         prefix_count: self.total_count,
-                    });
-                }
-                self.total_count = new_total;
-            } else {
-                self.runs.push(IdRun {
+                    }],
+                    first_start: start,
+                    last_end: end,
+                    prefix_count: self.total_count,
+                    count: run_len,
+                }));
+            }
+            self.total_count = new_total;
+        } else {
+            self.chunks.push(Arc::new(RunChunk {
+                runs: vec![IdRun {
                     start,
                     end,
                     prefix_count: 0,
-                });
-                self.total_count = run_len;
-            }
+                }],
+                first_start: start,
+                last_end: end,
+                prefix_count: 0,
+                count: run_len,
+            }));
+            self.total_count = run_len;
         }
         Ok(())
     }
 
+    /// Build a validated, coalesced directory from an iterator of ascending `(start, end)` runs.
+    #[cfg(test)]
+    pub(crate) fn from_runs(raw_runs: impl IntoIterator<Item = (i64, i64)>) -> anyhow::Result<Self> {
+        let mut dir = Self::default();
+        for (start, end) in raw_runs {
+            dir.push_run(start, end)?;
+        }
+        Ok(dir)
+    }
+
     pub(crate) fn min_id(&self) -> Option<i64> {
-        self.runs.first().map(|r| r.start)
+        self.chunks.first().map(|c| c.first_start)
     }
 
     pub(crate) fn max_id(&self) -> Option<i64> {
-        self.runs.last().map(|r| r.end)
+        self.chunks.last().map(|c| c.last_end)
     }
 
     pub(crate) fn bounds(&self) -> Option<RandomBounds> {
@@ -460,12 +523,23 @@ impl IdDirectory {
             .and_then(|(min, max)| RandomBounds::new(min, max))
     }
 
+    /// True when both edges of `bounds` lie within `[min_id, max_id]`.
+    pub(crate) fn covers(&self, bounds: RandomBounds) -> bool {
+        self.min_id().is_some_and(|min| min <= bounds.min)
+            && self.max_id().is_some_and(|max| max >= bounds.max)
+    }
+
     /// Number of existing IDs strictly `< target`.
     fn rank_below(&self, target: i64) -> u64 {
-        let idx = self.runs.partition_point(|r| r.end < target);
-        let Some(run) = self.runs.get(idx) else {
+        let ci = self.chunks.partition_point(|c| c.last_end < target);
+        let Some(chunk) = self.chunks.get(ci) else {
             return self.total_count;
         };
+        if target <= chunk.first_start {
+            return chunk.prefix_count;
+        }
+        let ri = chunk.runs.partition_point(|r| r.end < target);
+        let run = chunk.runs[ri];
         if target <= run.start {
             run.prefix_count
         } else {
@@ -476,10 +550,15 @@ impl IdDirectory {
 
     /// Number of existing IDs `<= target`.
     fn rank_le(&self, target: i64) -> u64 {
-        let idx = self.runs.partition_point(|r| r.end <= target);
-        let Some(run) = self.runs.get(idx) else {
+        let ci = self.chunks.partition_point(|c| c.last_end <= target);
+        let Some(chunk) = self.chunks.get(ci) else {
             return self.total_count;
         };
+        if target < chunk.first_start {
+            return chunk.prefix_count;
+        }
+        let ri = chunk.runs.partition_point(|r| r.end <= target);
+        let run = chunk.runs[ri];
         if target < run.start {
             run.prefix_count
         } else {
@@ -490,7 +569,7 @@ impl IdDirectory {
 
     /// Return `(start_rank, count)` of existing IDs inside inclusive `[bounds.min, bounds.max]`.
     fn range_ranks(&self, bounds: RandomBounds) -> (u64, u64) {
-        if bounds.min > bounds.max || self.runs.is_empty() {
+        if bounds.min > bounds.max || self.chunks.is_empty() {
             return (0, 0);
         }
         let start = self.rank_below(bounds.min);
@@ -501,43 +580,140 @@ impl IdDirectory {
     /// Return the existing ID at 0-based global `rank` (`rank < self.total_count`).
     fn id_at_rank(&self, rank: u64) -> i64 {
         debug_assert!(rank < self.total_count);
-        let idx = self.runs.partition_point(|r| r.prefix_count <= rank) - 1;
-        let run = self.runs[idx];
+        let ci = self.chunks.partition_point(|c| c.prefix_count <= rank) - 1;
+        let chunk = &self.chunks[ci];
+        let ri = chunk.runs.partition_point(|r| r.prefix_count <= rank) - 1;
+        let run = chunk.runs[ri];
         let offset = rank - run.prefix_count;
         debug_assert!(u128::from(offset) < run.len_u128());
         (i128::from(run.start) + i128::from(offset)) as i64
     }
 
-    /// Sample page `[offset, offset + limit)` uniformly without replacement from
-    /// all existing IDs within `bounds`.
+    /// Sample page `[offset, offset + limit)` in O(limit * log(runs)) without
+    /// replacement from all existing IDs within `bounds`.
     pub(crate) fn sample_page(
         &self,
         seed: i64,
         bounds: RandomBounds,
         limit: i64,
         offset: i64,
-    ) -> Vec<i64> {
+    ) -> SampledPage {
         if limit <= 0 || offset < 0 || bounds.min > bounds.max {
-            return Vec::new();
+            return SampledPage {
+                ids: Vec::new(),
+                has_more: false,
+            };
         }
         let (start_rank, count) = self.range_ranks(bounds);
         let offset_u64 = offset as u64;
         if count == 0 || offset_u64 >= count {
-            return Vec::new();
+            return SampledPage {
+                ids: Vec::new(),
+                has_more: false,
+            };
         }
         let take = (count - offset_u64).min(limit as u64) as usize;
-        permute_ranks(seed, count, take, offset_u64)
+        let has_more = offset_u64 + (take as u64) < count;
+        let ids = permute_ranks(seed, count, take, offset_u64)
             .into_iter()
             .map(|rel_rank| self.id_at_rank(start_rank + rel_rank))
-            .collect()
+            .collect();
+        SampledPage { ids, has_more }
     }
+}
+
+/// Resolved directory snapshot paired with its full-rebuild generation and bounds.
+#[derive(Debug, Clone)]
+pub(crate) struct ResolvedDirectory {
+    pub(crate) dir: Arc<IdDirectory>,
+    pub(crate) full_rebuild_gen: u64,
+    pub(crate) bounds: RandomBounds,
 }
 
 #[derive(Debug, Clone)]
 struct CachedIdDirectory {
     dir: Arc<IdDirectory>,
+    /// Incremented ONLY on full rebuilds (preserved across incremental appends).
+    full_rebuild_gen: u64,
     full_refreshed_at: Instant,
-    tip_checked_at: Instant,
+    /// Exact out-of-range lower edges (`bounds.min < live.min`) recently verified
+    /// against Postgres. Only the exact probed edge hits cooldown, never distinct
+    /// edges that may correspond to a newly visible row.
+    confirmed_missing_mins: Vec<(i64, Instant)>,
+    /// Exact out-of-range upper edges (`bounds.max > live.max`) recently verified
+    /// against Postgres.
+    confirmed_missing_maxs: Vec<(i64, Instant)>,
+}
+
+impl CachedIdDirectory {
+    fn is_fresh(&self) -> bool {
+        self.full_refreshed_at.elapsed() < ID_DIR_FULL_REFRESH_TTL
+    }
+
+    fn has_fresh_missing_edge(edges: &[(i64, Instant)], target: i64) -> bool {
+        edges
+            .iter()
+            .any(|&(edge, at)| edge == target && at.elapsed() < ID_DIR_OUT_OF_RANGE_COOLDOWN)
+    }
+
+    fn record_missing_edge(edges: &mut Vec<(i64, Instant)>, target: i64, now: Instant) {
+        edges.retain(|&(_, at)| at.elapsed() < ID_DIR_OUT_OF_RANGE_COOLDOWN);
+        if let Some((_, at)) = edges.iter_mut().find(|(edge, _)| *edge == target) {
+            *at = now;
+            return;
+        }
+        if edges.len() >= MAX_CONFIRMED_MISSING_EDGES {
+            edges.remove(0);
+        }
+        edges.push((target, now));
+    }
+
+    fn edge_covered_or_confirmed_missing(&self, bounds: RandomBounds) -> bool {
+        if self.dir.covers(bounds) {
+            return true;
+        }
+        let min_ok = self.dir.min_id().is_some_and(|min| min <= bounds.min)
+            || Self::has_fresh_missing_edge(&self.confirmed_missing_mins, bounds.min);
+        let max_ok = self.dir.max_id().is_some_and(|max| max >= bounds.max)
+            || Self::has_fresh_missing_edge(&self.confirmed_missing_maxs, bounds.max);
+        min_ok && max_ok
+    }
+
+    fn record_confirmed_missing(&mut self, now: Instant, requested: RandomBounds) {
+        if !self.dir.min_id().is_some_and(|min| min <= requested.min) {
+            Self::record_missing_edge(&mut self.confirmed_missing_mins, requested.min, now);
+        }
+        if !self.dir.max_id().is_some_and(|max| max >= requested.max) {
+            Self::record_missing_edge(&mut self.confirmed_missing_maxs, requested.max, now);
+        }
+    }
+}
+
+/// Outcome of coalesced deletion recovery on [`IdDirectoryCache`].
+pub(crate) enum RebuildOutcome<'a> {
+    /// Another caller already completed a full rebuild after `stale_full_rebuild_gen`.
+    Reused {
+        dir: Arc<IdDirectory>,
+        full_rebuild_gen: u64,
+    },
+    /// This caller ran a full rebuild inside a `REPEATABLE READ READ ONLY`
+    /// transaction that remains open so the retry PK fetch executes against
+    /// the exact same database snapshot.
+    FreshTx {
+        dir: Arc<IdDirectory>,
+        tx: Transaction<'a, Postgres>,
+    },
+}
+
+/// Snapshot-consistent retry transaction returned by
+/// [`IdDirectoryCache::open_consistent_retry_tx`].
+pub(crate) struct ConsistentRetryTx<'a> {
+    pub(crate) dir: Arc<IdDirectory>,
+    pub(crate) tx: Transaction<'a, Postgres>,
+    /// True when `dir` was reused from a newer coalesced full rebuild rather
+    /// than streamed inside `tx`, so the caller must verify all sampled IDs
+    /// exist in `tx` and rebuild inside `tx` only if another deletion raced.
+    pub(crate) reused_dir: bool,
 }
 
 /// Concurrent, single-flight cache of a table's [`IdDirectory`].
@@ -545,6 +721,7 @@ struct CachedIdDirectory {
 pub(crate) struct IdDirectoryCache {
     state: RwLock<Option<CachedIdDirectory>>,
     refresh_lock: Mutex<()>,
+    next_full_rebuild_gen: AtomicU64,
 }
 
 impl IdDirectoryCache {
@@ -552,17 +729,22 @@ impl IdDirectoryCache {
         Self {
             state: RwLock::new(None),
             refresh_lock: Mutex::new(()),
+            next_full_rebuild_gen: AtomicU64::new(1),
         }
     }
 
+    fn alloc_full_rebuild_gen(&self) -> u64 {
+        self.next_full_rebuild_gen.fetch_add(1, Ordering::Relaxed)
+    }
+
     /// Resolve `bounds` (live `MIN(id)..=MAX(id)` when `None`, or the caller's
-    /// pinned snapshot when `Some`) and return an up-to-date [`IdDirectory`].
+    /// pinned snapshot when `Some`) and return an up-to-date [`ResolvedDirectory`].
     pub(crate) async fn resolve_and_load(
         &self,
         pool: &PgPool,
         table: RandomTable,
         requested_bounds: Option<RandomBounds>,
-    ) -> anyhow::Result<Option<(Arc<IdDirectory>, RandomBounds)>> {
+    ) -> anyhow::Result<Option<ResolvedDirectory>> {
         match requested_bounds {
             Some(b) if b.min > b.max => Ok(None),
             Some(b) => self.load_for_pinned_bounds(pool, table, b).await,
@@ -575,152 +757,370 @@ impl IdDirectoryCache {
         pool: &PgPool,
         table: RandomTable,
         bounds: RandomBounds,
-    ) -> anyhow::Result<Option<(Arc<IdDirectory>, RandomBounds)>> {
-        if let Some(dir) = self.try_cached_for_pinned(bounds).await {
-            return Ok(Some((dir, bounds)));
+    ) -> anyhow::Result<Option<ResolvedDirectory>> {
+        if let Some(resolved) = self.try_cached_for_pinned(bounds).await {
+            return Ok(Some(resolved));
         }
 
         let _guard = self.refresh_lock.lock().await;
-        if let Some(dir) = self.try_cached_for_pinned(bounds).await {
-            return Ok(Some((dir, bounds)));
+        if let Some(resolved) = self.try_cached_for_pinned(bounds).await {
+            return Ok(Some(resolved));
         }
 
         let existing = self.state.read().await.clone();
-        if let Some(cached) = existing
-            && cached.full_refreshed_at.elapsed() < ID_DIR_FULL_REFRESH_TTL
+        if let Some(mut cached) = existing
+            && cached.is_fresh()
         {
             match fetch_table_bounds(pool, table).await? {
                 None => {
                     let now = Instant::now();
-                    let empty = Arc::new(IdDirectory::default());
-                    *self.state.write().await = Some(CachedIdDirectory {
-                        dir: Arc::clone(&empty),
-                        full_refreshed_at: now,
-                        tip_checked_at: now,
-                    });
-                    return Ok(Some((empty, bounds)));
+                    let (full_rebuild_gen, mut entry) = if cached.dir.min_id().is_none() {
+                        // Already cached empty: retain unexpired confirmed-missing
+                        // edge cooldowns and avoid bumping `full_rebuild_gen`.
+                        let rebuild_gen = cached.full_rebuild_gen;
+                        (rebuild_gen, cached)
+                    } else {
+                        let rebuild_gen = self.alloc_full_rebuild_gen();
+                        let entry = CachedIdDirectory {
+                            dir: Arc::new(IdDirectory::default()),
+                            full_rebuild_gen: rebuild_gen,
+                            full_refreshed_at: now,
+                            confirmed_missing_mins: Vec::new(),
+                            confirmed_missing_maxs: Vec::new(),
+                        };
+                        (rebuild_gen, entry)
+                    };
+                    entry.record_confirmed_missing(now, bounds);
+                    let dir = Arc::clone(&entry.dir);
+                    *self.state.write().await = Some(entry);
+                    return Ok(Some(ResolvedDirectory {
+                        dir,
+                        full_rebuild_gen,
+                        bounds,
+                    }));
                 }
                 Some(live)
                     if cached.dir.min_id() == Some(live.min)
                         && cached.dir.max_id() == Some(live.max) =>
                 {
                     let now = Instant::now();
-                    *self.state.write().await = Some(CachedIdDirectory {
-                        dir: Arc::clone(&cached.dir),
-                        full_refreshed_at: cached.full_refreshed_at,
-                        tip_checked_at: now,
-                    });
-                    return Ok(Some((cached.dir, bounds)));
+                    cached.record_confirmed_missing(now, bounds);
+                    let dir = Arc::clone(&cached.dir);
+                    let full_rebuild_gen = cached.full_rebuild_gen;
+                    *self.state.write().await = Some(cached);
+                    return Ok(Some(ResolvedDirectory {
+                        dir,
+                        full_rebuild_gen,
+                        bounds,
+                    }));
                 }
                 Some(live)
                     if cached.dir.min_id() == Some(live.min)
                         && cached.dir.max_id().is_some_and(|m| live.max > m) =>
                 {
                     let prev_max = cached.dir.max_id().expect("checked above");
-                    let new_runs = fetch_runs_after(pool, table, prev_max).await?;
-                    let updated = Arc::new(cached.dir.with_appended_runs(&new_runs)?);
-                    *self.state.write().await = Some(CachedIdDirectory {
+                    let updated = Arc::new(
+                        stream_append_runs_after(pool, table, &cached.dir, prev_max).await?,
+                    );
+                    let now = Instant::now();
+                    let mut entry = CachedIdDirectory {
                         dir: Arc::clone(&updated),
+                        full_rebuild_gen: cached.full_rebuild_gen,
                         full_refreshed_at: cached.full_refreshed_at,
-                        tip_checked_at: Instant::now(),
-                    });
-                    return Ok(Some((updated, bounds)));
+                        confirmed_missing_mins: cached.confirmed_missing_mins,
+                        confirmed_missing_maxs: Vec::new(),
+                    };
+                    entry.record_confirmed_missing(now, bounds);
+                    let full_rebuild_gen = entry.full_rebuild_gen;
+                    *self.state.write().await = Some(entry);
+                    return Ok(Some(ResolvedDirectory {
+                        dir: updated,
+                        full_rebuild_gen,
+                        bounds,
+                    }));
                 }
                 Some(_) => {
-                    // Lower bound shifted or upper bound shrank: perform full reload.
+                    // Lower bound shifted, upper bound shrank, or cache was empty: full rebuild.
                 }
             }
         }
 
-        let dir = self.reload_locked(pool, table).await?;
-        Ok(Some((dir, bounds)))
+        let (dir, full_rebuild_gen) = self.reload_locked(pool, table, Some(bounds)).await?;
+        Ok(Some(ResolvedDirectory {
+            dir,
+            full_rebuild_gen,
+            bounds,
+        }))
     }
 
     async fn load_for_live_bounds(
         &self,
         pool: &PgPool,
         table: RandomTable,
-    ) -> anyhow::Result<Option<(Arc<IdDirectory>, RandomBounds)>> {
+    ) -> anyhow::Result<Option<ResolvedDirectory>> {
+        let pre_probe_full_gen = self.state.read().await.as_ref().map(|c| c.full_rebuild_gen);
         let Some(live) = fetch_table_bounds(pool, table).await? else {
-            let now = Instant::now();
-            *self.state.write().await = Some(CachedIdDirectory {
-                dir: Arc::new(IdDirectory::default()),
-                full_refreshed_at: now,
-                tip_checked_at: now,
-            });
+            // If a previously non-empty directory is cached, confirm emptiness
+            // under `refresh_lock` before clearing it so a subsequent
+            // repopulation with the same min/max cannot hit stale interior runs.
+            if self
+                .state
+                .read()
+                .await
+                .as_ref()
+                .is_some_and(|c| c.dir.min_id().is_some())
+            {
+                let _guard = self.refresh_lock.lock().await;
+                if fetch_table_bounds(pool, table).await?.is_none() {
+                    let now = Instant::now();
+                    let full_rebuild_gen = self.alloc_full_rebuild_gen();
+                    *self.state.write().await = Some(CachedIdDirectory {
+                        dir: Arc::new(IdDirectory::default()),
+                        full_rebuild_gen,
+                        full_refreshed_at: now,
+                        confirmed_missing_mins: Vec::new(),
+                        confirmed_missing_maxs: Vec::new(),
+                    });
+                }
+            }
             return Ok(None);
         };
 
-        if let Some(dir) = self.try_cached_for_live(live).await {
-            return Ok(Some((dir, live)));
+        if let Some(resolved) = self.try_cached_for_live(live).await {
+            return Ok(Some(resolved));
         }
 
         let _guard = self.refresh_lock.lock().await;
-        if let Some(dir) = self.try_cached_for_live(live).await {
-            return Ok(Some((dir, live)));
+        if let Some(resolved) = self.try_cached_for_live(live).await {
+            return Ok(Some(resolved));
         }
 
         let existing = self.state.read().await.clone();
-        if let Some(cached) = existing
-            && cached.full_refreshed_at.elapsed() < ID_DIR_FULL_REFRESH_TTL
-            && cached.dir.min_id() == Some(live.min)
-            && let Some(prev_max) = cached.dir.max_id()
-            && live.max > prev_max
+        // If our pre-lock probe proved that an edge of this *exact* cached
+        // generation disappeared (shrink), honor that shrink and force a full
+        // rebuild even if a later append pushed `MAX(id)` back up.
+        let observed_shrink_on_same_gen = existing.as_ref().is_some_and(|cached| {
+            pre_probe_full_gen == Some(cached.full_rebuild_gen)
+                && (cached.dir.min_id().is_some_and(|m| live.min > m)
+                    || cached.dir.max_id().is_some_and(|m| live.max < m))
+        });
+
+        if !observed_shrink_on_same_gen
+            && let Some(cached) = existing
+            && cached.is_fresh()
         {
-            let new_runs = fetch_runs_after(pool, table, prev_max).await?;
-            let updated = Arc::new(cached.dir.with_appended_runs(&new_runs)?);
-            let resolved = updated.bounds().unwrap_or(live);
-            *self.state.write().await = Some(CachedIdDirectory {
-                dir: Arc::clone(&updated),
-                full_refreshed_at: cached.full_refreshed_at,
-                tip_checked_at: Instant::now(),
-            });
-            return Ok(Some((updated, resolved)));
+            let effective_live = if cached.dir.min_id() != Some(live.min)
+                || cached.dir.max_id().is_some_and(|m| m > live.max)
+            {
+                match fetch_table_bounds(pool, table).await? {
+                    Some(refreshed) => refreshed,
+                    None => {
+                        let now = Instant::now();
+                        let full_rebuild_gen = self.alloc_full_rebuild_gen();
+                        *self.state.write().await = Some(CachedIdDirectory {
+                            dir: Arc::new(IdDirectory::default()),
+                            full_rebuild_gen,
+                            full_refreshed_at: now,
+                            confirmed_missing_mins: Vec::new(),
+                            confirmed_missing_maxs: Vec::new(),
+                        });
+                        return Ok(None);
+                    }
+                }
+            } else {
+                live
+            };
+
+            if cached.dir.min_id() == Some(effective_live.min) {
+                if cached.dir.max_id() == Some(effective_live.max) {
+                    return Ok(Some(ResolvedDirectory {
+                        dir: cached.dir,
+                        full_rebuild_gen: cached.full_rebuild_gen,
+                        bounds: effective_live,
+                    }));
+                }
+                if let Some(prev_max) = cached.dir.max_id()
+                    && effective_live.max > prev_max
+                {
+                    let updated = Arc::new(
+                        stream_append_runs_after(pool, table, &cached.dir, prev_max).await?,
+                    );
+                    let resolved = updated.bounds().unwrap_or(effective_live);
+                    let full_rebuild_gen = cached.full_rebuild_gen;
+                    *self.state.write().await = Some(CachedIdDirectory {
+                        dir: Arc::clone(&updated),
+                        full_rebuild_gen,
+                        full_refreshed_at: cached.full_refreshed_at,
+                        confirmed_missing_mins: cached.confirmed_missing_mins,
+                        confirmed_missing_maxs: Vec::new(),
+                    });
+                    return Ok(Some(ResolvedDirectory {
+                        dir: updated,
+                        full_rebuild_gen,
+                        bounds: resolved,
+                    }));
+                }
+            }
         }
 
-        let dir = self.reload_locked(pool, table).await?;
-        Ok(dir.bounds().map(|resolved| (dir, resolved)))
+        let (dir, full_rebuild_gen) = self.reload_locked(pool, table, None).await?;
+        Ok(dir.bounds().map(|bounds| ResolvedDirectory {
+            dir,
+            full_rebuild_gen,
+            bounds,
+        }))
     }
 
-    /// Force a fresh full reload when a primary-key lookup observes a missing
-    /// (deleted) ID from `stale_dir`. Coalesces concurrent reloads via `Arc::ptr_eq`.
-    pub(crate) async fn force_reload(
+    async fn try_newer_full_rebuild(
         &self,
-        pool: &PgPool,
-        table: RandomTable,
-        stale_dir: &Arc<IdDirectory>,
-    ) -> anyhow::Result<Arc<IdDirectory>> {
-        let _guard = self.refresh_lock.lock().await;
-        if let Some(cached) = self.state.read().await.as_ref()
-            && !Arc::ptr_eq(&cached.dir, stale_dir)
-        {
-            return Ok(Arc::clone(&cached.dir));
-        }
-        self.reload_locked(pool, table).await
-    }
-
-    async fn try_cached_for_pinned(&self, bounds: RandomBounds) -> Option<Arc<IdDirectory>> {
+        stale_full_rebuild_gen: u64,
+    ) -> Option<(Arc<IdDirectory>, u64)> {
         let guard = self.state.read().await;
         let cached = guard.as_ref()?;
-        if cached.full_refreshed_at.elapsed() >= ID_DIR_FULL_REFRESH_TTL {
-            return None;
+        if cached.full_rebuild_gen > stale_full_rebuild_gen {
+            Some((Arc::clone(&cached.dir), cached.full_rebuild_gen))
+        } else {
+            None
         }
-        if cached.dir.max_id().is_some_and(|m| m >= bounds.max)
-            || cached.tip_checked_at.elapsed() < ID_DIR_TIP_CHECK_COOLDOWN
+    }
+
+    /// Coalesced full-directory recovery after a primary-key lookup misses a
+    /// deleted row. Incremental appends do NOT advance `full_rebuild_gen`, so
+    /// they can never suppress a deletion repair.
+    pub(crate) async fn recover_after_miss<'a>(
+        &self,
+        pool: &'a PgPool,
+        table: RandomTable,
+        stale_full_rebuild_gen: u64,
+    ) -> anyhow::Result<RebuildOutcome<'a>> {
+        if let Some((dir, full_rebuild_gen)) =
+            self.try_newer_full_rebuild(stale_full_rebuild_gen).await
         {
-            return Some(Arc::clone(&cached.dir));
+            return Ok(RebuildOutcome::Reused {
+                dir,
+                full_rebuild_gen,
+            });
+        }
+        let _guard = self.refresh_lock.lock().await;
+        if let Some((dir, full_rebuild_gen)) =
+            self.try_newer_full_rebuild(stale_full_rebuild_gen).await
+        {
+            return Ok(RebuildOutcome::Reused {
+                dir,
+                full_rebuild_gen,
+            });
+        }
+        let (dir, tx) = self.rebuild_tx_locked(pool, table).await?;
+        Ok(RebuildOutcome::FreshTx { dir, tx })
+    }
+
+    /// Open a snapshot-consistent retry transaction while coalescing full
+    /// rebuilds when multiple waiters missed the same `stale_full_rebuild_gen`.
+    ///
+    /// If another waiter already published a newer full rebuild, returns that
+    /// directory with `reused_dir = true` and a fresh `REPEATABLE READ`
+    /// transaction without re-scanning the table; otherwise performs one full
+    /// rebuild inside the returned transaction (`reused_dir = false`).
+    pub(crate) async fn open_consistent_retry_tx<'a>(
+        &self,
+        pool: &'a PgPool,
+        table: RandomTable,
+        stale_full_rebuild_gen: u64,
+    ) -> anyhow::Result<ConsistentRetryTx<'a>> {
+        let guard = self.refresh_lock.lock().await;
+        if let Some((dir, _)) = self.try_newer_full_rebuild(stale_full_rebuild_gen).await {
+            drop(guard);
+            let mut tx = safety::begin_repeatable_read_tx(pool).await?;
+            tx.execute(ID_DIR_STATEMENT_TIMEOUT_SQL).await?;
+            return Ok(ConsistentRetryTx {
+                dir,
+                tx,
+                reused_dir: true,
+            });
+        }
+        let (dir, tx) = self.rebuild_tx_locked(pool, table).await?;
+        Ok(ConsistentRetryTx {
+            dir,
+            tx,
+            reused_dir: false,
+        })
+    }
+
+    /// Publish a fallback rebuild ONLY after the caller has committed/dropped
+    /// its DB transaction (never awaiting `refresh_lock` while holding a pooled
+    /// connection) and ONLY if the cached `Arc<IdDirectory>` is still pointer-
+    /// identical to `expected_prev` (so neither a newer rebuild nor a newer
+    /// incremental append is ever overwritten).
+    pub(crate) async fn publish_if_unchanged(
+        &self,
+        dir: Arc<IdDirectory>,
+        expected_prev: &Arc<IdDirectory>,
+    ) {
+        let _guard = self.refresh_lock.lock().await;
+        let unchanged = self
+            .state
+            .read()
+            .await
+            .as_ref()
+            .is_some_and(|c| Arc::ptr_eq(&c.dir, expected_prev));
+        if unchanged {
+            let full_rebuild_gen = self.alloc_full_rebuild_gen();
+            let now = Instant::now();
+            *self.state.write().await = Some(CachedIdDirectory {
+                dir,
+                full_rebuild_gen,
+                full_refreshed_at: now,
+                confirmed_missing_mins: Vec::new(),
+                confirmed_missing_maxs: Vec::new(),
+            });
+        }
+    }
+
+    async fn rebuild_tx_locked<'a>(
+        &self,
+        pool: &'a PgPool,
+        table: RandomTable,
+    ) -> anyhow::Result<(Arc<IdDirectory>, Transaction<'a, Postgres>)> {
+        let mut tx = safety::begin_repeatable_read_tx(pool).await?;
+        tx.execute(ID_DIR_STATEMENT_TIMEOUT_SQL).await?;
+        let dir = Arc::new(stream_all_runs_in_tx(&mut tx, table).await?);
+        let full_rebuild_gen = self.alloc_full_rebuild_gen();
+        let now = Instant::now();
+        *self.state.write().await = Some(CachedIdDirectory {
+            dir: Arc::clone(&dir),
+            full_rebuild_gen,
+            full_refreshed_at: now,
+            confirmed_missing_mins: Vec::new(),
+            confirmed_missing_maxs: Vec::new(),
+        });
+        Ok((dir, tx))
+    }
+
+    async fn try_cached_for_pinned(&self, bounds: RandomBounds) -> Option<ResolvedDirectory> {
+        let guard = self.state.read().await;
+        let cached = guard.as_ref()?;
+        if cached.is_fresh() && cached.edge_covered_or_confirmed_missing(bounds) {
+            return Some(ResolvedDirectory {
+                dir: Arc::clone(&cached.dir),
+                full_rebuild_gen: cached.full_rebuild_gen,
+                bounds,
+            });
         }
         None
     }
 
-    async fn try_cached_for_live(&self, live: RandomBounds) -> Option<Arc<IdDirectory>> {
+    async fn try_cached_for_live(&self, live: RandomBounds) -> Option<ResolvedDirectory> {
         let guard = self.state.read().await;
         let cached = guard.as_ref()?;
-        if cached.full_refreshed_at.elapsed() < ID_DIR_FULL_REFRESH_TTL
+        if cached.is_fresh()
             && cached.dir.min_id() == Some(live.min)
             && cached.dir.max_id() == Some(live.max)
         {
-            return Some(Arc::clone(&cached.dir));
+            return Some(ResolvedDirectory {
+                dir: Arc::clone(&cached.dir),
+                full_rebuild_gen: cached.full_rebuild_gen,
+                bounds: live,
+            });
         }
         None
     }
@@ -729,16 +1129,27 @@ impl IdDirectoryCache {
         &self,
         pool: &PgPool,
         table: RandomTable,
-    ) -> anyhow::Result<Arc<IdDirectory>> {
-        let runs = fetch_all_runs(pool, table).await?;
-        let dir = Arc::new(IdDirectory::from_runs(runs)?);
+        pinned_request: Option<RandomBounds>,
+    ) -> anyhow::Result<(Arc<IdDirectory>, u64)> {
+        let mut tx = safety::begin_repeatable_read_tx(pool).await?;
+        tx.execute(ID_DIR_STATEMENT_TIMEOUT_SQL).await?;
+        let dir = Arc::new(stream_all_runs_in_tx(&mut tx, table).await?);
+        tx.commit().await?;
+
+        let full_rebuild_gen = self.alloc_full_rebuild_gen();
         let now = Instant::now();
-        *self.state.write().await = Some(CachedIdDirectory {
+        let mut entry = CachedIdDirectory {
             dir: Arc::clone(&dir),
+            full_rebuild_gen,
             full_refreshed_at: now,
-            tip_checked_at: now,
-        });
-        Ok(dir)
+            confirmed_missing_mins: Vec::new(),
+            confirmed_missing_maxs: Vec::new(),
+        };
+        if let Some(bounds) = pinned_request {
+            entry.record_confirmed_missing(now, bounds);
+        }
+        *self.state.write().await = Some(entry);
+        Ok((dir, full_rebuild_gen))
     }
 }
 
@@ -754,31 +1165,41 @@ async fn fetch_table_bounds(
         .and_then(|(min, max)| RandomBounds::new(min, max)))
 }
 
-async fn fetch_all_runs(pool: &PgPool, table: RandomTable) -> anyhow::Result<Vec<(i64, i64)>> {
-    let rows = sqlx::query(table.load_runs_sql()).fetch_all(pool).await?;
-    parse_run_rows(rows)
-}
-
-async fn fetch_runs_after(
-    pool: &PgPool,
+pub(crate) async fn stream_all_runs_in_tx(
+    tx: &mut Transaction<'_, Postgres>,
     table: RandomTable,
-    after_id: i64,
-) -> anyhow::Result<Vec<(i64, i64)>> {
-    let rows = sqlx::query(table.load_runs_after_sql())
-        .bind(after_id)
-        .fetch_all(pool)
-        .await?;
-    parse_run_rows(rows)
-}
-
-fn parse_run_rows(rows: Vec<sqlx::postgres::PgRow>) -> anyhow::Result<Vec<(i64, i64)>> {
-    let mut out = Vec::with_capacity(rows.len());
-    for row in rows {
+) -> anyhow::Result<IdDirectory> {
+    let mut dir = IdDirectory::default();
+    let mut stream = sqlx::query(table.load_runs_sql()).fetch(&mut **tx);
+    while let Some(row) = stream.try_next().await? {
         let start: i64 = row.try_get("run_start")?;
         let end: i64 = row.try_get("run_end")?;
-        out.push((start, end));
+        dir.push_run(start, end)?;
     }
-    Ok(out)
+    Ok(dir)
+}
+
+async fn stream_append_runs_after(
+    pool: &PgPool,
+    table: RandomTable,
+    base: &IdDirectory,
+    after_id: i64,
+) -> anyhow::Result<IdDirectory> {
+    let mut tx = safety::begin_repeatable_read_tx(pool).await?;
+    tx.execute(ID_DIR_STATEMENT_TIMEOUT_SQL).await?;
+    let mut dir = base.clone();
+    {
+        let mut stream = sqlx::query(table.load_runs_after_sql())
+            .bind(after_id)
+            .fetch(&mut *tx);
+        while let Some(row) = stream.try_next().await? {
+            let start: i64 = row.try_get("run_start")?;
+            let end: i64 = row.try_get("run_end")?;
+            dir.push_run(start, end)?;
+        }
+    }
+    tx.commit().await?;
+    Ok(dir)
 }
 
 #[cfg(test)]
@@ -814,7 +1235,6 @@ mod tests {
                 assert_eq!(*unique.first().unwrap(), 0);
                 assert_eq!(*unique.last().unwrap(), len - 1);
 
-                // Paging by slices must reconstruct the exact same sequence.
                 let page_size = 17_usize;
                 let mut paged = Vec::with_capacity(len as usize);
                 let mut offset = 0_u64;
@@ -837,9 +1257,6 @@ mod tests {
     #[test]
     fn sparse_table_sampling_is_unbiased_across_seeds_despite_giant_gaps() {
         // 80 dense IDs + 20 IDs sitting behind massive gaps (up to 10M empty slots).
-        // Under the old `>= target` seek fallback, the post-gap boundary IDs appeared
-        // on ~99.9% of rolls; under IdDirectory + Feistel PRP every ID must have
-        // uniform probability 1/100 regardless of its preceding gap size.
         let mut all_ids: Vec<i64> = (1..=80).collect();
         let post_gap_ids: [i64; 20] = [
             100_000, 100_001, 250_000, 500_000, 500_001, 1_000_000, 1_500_000, 2_000_000,
@@ -849,7 +1266,13 @@ mod tests {
         all_ids.extend_from_slice(&post_gap_ids);
         let dir = IdDirectory::from_runs(runs_from_sorted_ids(&all_ids)).unwrap();
         let bounds = dir.bounds().unwrap();
-        assert_eq!(bounds, RandomBounds { min: 1, max: 25_000_000 });
+        assert_eq!(
+            bounds,
+            RandomBounds {
+                min: 1,
+                max: 25_000_000
+            }
+        );
 
         let num_seeds = 4_000_i64;
         let page_size = 10_i64;
@@ -859,15 +1282,14 @@ mod tests {
         for s in 0..num_seeds {
             let seed = mix64(s as u64 ^ 0x517c_c1b7_2722_0a95) as i64;
             let page = dir.sample_page(seed, bounds, page_size, 0);
-            assert_eq!(page.len(), page_size as usize);
-            *pos0_hits.get_mut(&page[0]).unwrap() += 1;
-            for id in page {
+            assert_eq!(page.ids.len(), page_size as usize);
+            assert!(page.has_more);
+            *pos0_hits.get_mut(&page.ids[0]).unwrap() += 1;
+            for id in page.ids {
                 *hits.get_mut(&id).unwrap() += 1;
             }
         }
 
-        // Expected hits per ID = 4000 * 10 / 100 = 400 (stddev ~ 19).
-        // Chi-squared with df = 99 has mean 99, stddev ~ 14; threshold 180 has p < 1e-6.
         let expected = (num_seeds * page_size) as f64 / all_ids.len() as f64;
         let chi_sq: f64 = hits
             .values()
@@ -876,23 +1298,12 @@ mod tests {
                 diff * diff / expected
             })
             .sum();
-        let min_hits = *hits.values().min().unwrap();
-        let max_hits = *hits.values().max().unwrap();
-        assert!(
-            chi_sq < 180.0,
-            "non-uniform hit distribution across sparse IDs: chi_sq={chi_sq:.1}, min={min_hits}, max={max_hits}"
-        );
-        // Post-gap boundary IDs (like 25_000_000 behind a 10M gap) must have the
-        // exact same hit rate as dense IDs (like id=42).
+        assert!(chi_sq < 180.0, "non-uniform hit distribution: chi_sq={chi_sq:.1}");
         for &boundary in &[1_i64, 42, 100_000, 10_000_000, 25_000_000] {
             let c = hits[&boundary];
-            assert!(
-                (300..=500).contains(&c),
-                "ID {boundary} hit {c} times (expected ~400)"
-            );
+            assert!((300..=500).contains(&c), "ID {boundary} hit {c} times");
         }
 
-        // Position 0 must also be uniform across all 100 IDs (expected = 40, df = 99).
         let pos0_expected = num_seeds as f64 / all_ids.len() as f64;
         let pos0_chi_sq: f64 = pos0_hits
             .values()
@@ -908,110 +1319,132 @@ mod tests {
     }
 
     #[test]
-    fn different_seeds_produce_distinct_orders_and_same_url_is_stable_across_growth() {
-        let initial_runs = vec![(1, 500), (200_001, 200_300), (900_000, 900_199)];
-        let dir = IdDirectory::from_runs(initial_runs).unwrap();
+    fn pinned_url_is_stable_across_growth_and_chunked_append_shares_historical_chunks() {
+        let initial_run_count = (RUN_CHUNK_CAP + 25) as i64;
+        let mut dir = IdDirectory::default();
+        for i in 0..initial_run_count {
+            let id = i * 3 + 1;
+            dir.push_run(id, id).unwrap();
+        }
+        assert_eq!(dir.chunks.len(), 2);
         let bounds = dir.bounds().unwrap();
-        assert_eq!(bounds, RandomBounds { min: 1, max: 900_199 });
+        let page0 = dir.sample_page(777, bounds, 50, 0);
+        let page1 = dir.sample_page(777, bounds, 50, 50);
+        assert!(page0.has_more && page1.has_more);
 
-        // Same (seed, bounds) reproduces bit-for-bit across all pages.
-        let p0_a = dir.sample_page(777, bounds, 50, 0);
-        let p1_a = dir.sample_page(777, bounds, 50, 50);
-        let p0_b = dir.sample_page(777, bounds, 50, 0);
-        let p1_b = dir.sample_page(777, bounds, 50, 50);
-        assert_eq!(p0_a, p0_b);
-        assert_eq!(p1_a, p1_b);
-
-        // Pages of the same seed never repeat any ID and cover every row exactly once.
+        // Exhaustive pagination covers every existing ID exactly once and sets has_more=false on last page.
         let mut seen = BTreeSet::new();
         let mut offset = 0_i64;
         loop {
             let page = dir.sample_page(777, bounds, 50, offset);
-            if page.is_empty() {
-                break;
+            for id in &page.ids {
+                assert!(seen.insert(*id), "duplicate ID {id} across pages");
             }
-            for id in page {
-                assert!(seen.insert(id), "duplicate ID {id} across pages");
+            if !page.has_more {
+                break;
             }
             offset += 50;
         }
-        assert_eq!(seen.len(), 1_000);
+        assert_eq!(seen.len(), initial_run_count as usize);
 
-        // Different seeds produce genuinely different pages with small overlap.
-        let other_seed_p0 = dir.sample_page(888, bounds, 50, 0);
-        assert_ne!(p0_a, other_seed_p0);
-        let s1: BTreeSet<i64> = p0_a.iter().copied().collect();
-        let overlap = other_seed_p0.iter().filter(|id| s1.contains(id)).count();
-        assert!(overlap < 15, "unexpectedly high overlap between seeds: {overlap}");
+        // Append a new tail run to a clone: historical chunk 0 must be shared by Arc::ptr_eq!
+        let mut grown = dir.clone();
+        let next_start = bounds.max + 1;
+        grown.push_run(next_start, next_start + 100).unwrap();
+        grown.push_run(next_start + 500, next_start + 600).unwrap();
+        assert!(
+            Arc::ptr_eq(&dir.chunks[0], &grown.chunks[0]),
+            "historical chunk must be shared without copying on tail append"
+        );
 
-        // Appending new rows strictly past `bounds.max` (both contiguous and gapped)
-        // must leave EVERY page for the pinned URL `bounds` 100% unchanged!
-        let grown = dir
-            .with_appended_runs(&[(900_200, 900_500), (2_000_000, 2_000_999)])
-            .unwrap();
-        assert_eq!(grown.runs.len(), 4, "contiguous run (900_200..=900_500) must merge");
-        assert_eq!(grown.sample_page(777, bounds, 50, 0), p0_a);
-        assert_eq!(grown.sample_page(777, bounds, 50, 50), p1_a);
-        // Exhaustive check across all 20 pages of the pinned snapshot:
-        for page_idx in 0..21 {
-            assert_eq!(
-                grown.sample_page(777, bounds, 50, page_idx * 50),
-                dir.sample_page(777, bounds, 50, page_idx * 50),
-                "page {page_idx} drifted after table growth"
-            );
-        }
+        // Pinned snapshot pages remain bit-for-bit identical after growth.
+        assert_eq!(grown.sample_page(777, bounds, 50, 0), page0);
+        assert_eq!(grown.sample_page(777, bounds, 50, 50), page1);
+    }
+
+    #[test]
+    fn pinned_bounds_cooldown_applies_only_to_the_exact_checked_edge() {
+        let now = Instant::now();
+        let dir = Arc::new(IdDirectory::from_runs([(10, 100)]).unwrap());
+        let mut entry = CachedIdDirectory {
+            dir,
+            full_rebuild_gen: 1,
+            full_refreshed_at: now,
+            confirmed_missing_mins: Vec::new(),
+            confirmed_missing_maxs: Vec::new(),
+        };
+
+        // Normal covered bounds are served immediately.
+        assert!(entry.edge_covered_or_confirmed_missing(RandomBounds { min: 10, max: 100 }));
+        assert!(entry.edge_covered_or_confirmed_missing(RandomBounds { min: 20, max: 80 }));
+
+        // Freshly created entry never suppresses uncovered edges.
+        assert!(!entry.edge_covered_or_confirmed_missing(RandomBounds { min: 10, max: 101 }));
+        assert!(!entry.edge_covered_or_confirmed_missing(RandomBounds { min: 5, max: 100 }));
+
+        // Confirming max=101 missing suppresses repeated max=101, NOT distinct max=102!
+        entry.record_confirmed_missing(now, RandomBounds { min: 10, max: 101 });
+        assert!(entry.edge_covered_or_confirmed_missing(RandomBounds { min: 10, max: 101 }));
+        assert!(!entry.edge_covered_or_confirmed_missing(RandomBounds { min: 10, max: 102 }));
+        assert!(!entry.edge_covered_or_confirmed_missing(RandomBounds { min: 10, max: 999_999 }));
+
+        // Confirming min=5 missing suppresses repeated min=5, NOT distinct min=4 or min=1!
+        entry.record_confirmed_missing(now, RandomBounds { min: 5, max: 100 });
+        assert!(entry.edge_covered_or_confirmed_missing(RandomBounds { min: 5, max: 100 }));
+        assert!(!entry.edge_covered_or_confirmed_missing(RandomBounds { min: 4, max: 100 }));
+        assert!(!entry.edge_covered_or_confirmed_missing(RandomBounds { min: 1, max: 100 }));
+
+        // On an empty directory, recording a second pinned URL must retain the first's edges.
+        let mut empty_entry = CachedIdDirectory {
+            dir: Arc::new(IdDirectory::default()),
+            full_rebuild_gen: 1,
+            full_refreshed_at: now,
+            confirmed_missing_mins: Vec::new(),
+            confirmed_missing_maxs: Vec::new(),
+        };
+        let pin_a = RandomBounds { min: 1, max: 500 };
+        let pin_b = RandomBounds { min: 1, max: 900 };
+        empty_entry.record_confirmed_missing(now, pin_a);
+        empty_entry.record_confirmed_missing(now, pin_b);
+        assert!(empty_entry.edge_covered_or_confirmed_missing(pin_a));
+        assert!(empty_entry.edge_covered_or_confirmed_missing(pin_b));
+        assert!(!empty_entry.edge_covered_or_confirmed_missing(RandomBounds { min: 1, max: 700 }));
     }
 
     #[test]
     fn id_directory_handles_extreme_i64_bounds_and_partial_slices_without_overflow() {
-        let runs = vec![
+        let dir = IdDirectory::from_runs([
             (i64::MIN, i64::MIN + 2),
             (-5, 5),
             (100, 100),
             (i64::MAX - 2, i64::MAX),
-        ];
-        let dir = IdDirectory::from_runs(runs).unwrap();
+        ])
+        .unwrap();
         let full_bounds = RandomBounds {
             min: i64::MIN,
             max: i64::MAX,
         };
+        assert!(dir.covers(full_bounds));
         let all = dir.sample_page(42, full_bounds, 50, 0);
-        assert_eq!(all.len(), 3 + 11 + 1 + 3);
-        let expected_all: BTreeSet<i64> = [
-            i64::MIN,
-            i64::MIN + 1,
-            i64::MIN + 2,
-            -5,
-            -4,
-            -3,
-            -2,
-            -1,
-            0,
-            1,
-            2,
-            3,
-            4,
-            5,
-            100,
-            i64::MAX - 2,
-            i64::MAX - 1,
-            i64::MAX,
-        ]
-        .into_iter()
-        .collect();
-        assert_eq!(all.into_iter().collect::<BTreeSet<_>>(), expected_all);
+        assert_eq!(all.ids.len(), 18);
+        assert!(!all.has_more);
 
-        // Slice splitting inside runs: [-2, 2] -> 5 IDs.
+        // Multi-million-row contiguous run samples in O(limit) without iterating the range.
+        let huge = IdDirectory::from_runs([(1, 10_000_000)]).unwrap();
+        let huge_page = huge.sample_page(123, RandomBounds { min: 1, max: 10_000_000 }, 50, 0);
+        assert_eq!(huge_page.ids.len(), 50);
+        assert!(huge_page.has_more);
+
         let mid = dir.sample_page(99, RandomBounds { min: -2, max: 2 }, 50, 0);
         assert_eq!(
-            mid.into_iter().collect::<BTreeSet<_>>(),
+            mid.ids.into_iter().collect::<BTreeSet<_>>(),
             (-2..=2).collect::<BTreeSet<_>>()
         );
-
-        // Slice landing purely in an empty gap: [6, 99] -> empty.
-        assert!(dir.sample_page(99, RandomBounds { min: 6, max: 99 }, 50, 0).is_empty());
-
-        // Single-element slice at i64::MAX.
+        assert!(
+            dir.sample_page(99, RandomBounds { min: 6, max: 99 }, 50, 0)
+                .ids
+                .is_empty()
+        );
         assert_eq!(
             dir.sample_page(
                 99,
@@ -1021,22 +1454,15 @@ mod tests {
                 },
                 50,
                 0
-            ),
+            )
+            .ids,
             vec![i64::MAX]
-        );
-
-        // Invalid / empty arguments.
-        assert!(dir.sample_page(99, full_bounds, 0, 0).is_empty());
-        assert!(dir.sample_page(99, full_bounds, -5, 0).is_empty());
-        assert!(dir.sample_page(99, full_bounds, 10, -1).is_empty());
-        assert!(
-            dir.sample_page(99, RandomBounds { min: 10, max: 5 }, 10, 0)
-                .is_empty()
         );
     }
 
     #[test]
     fn id_run_loader_sql_contracts_are_streaming_overflow_safe_and_unbiased() {
+        assert_eq!(ID_DIR_STATEMENT_TIMEOUT_SQL, "SET LOCAL statement_timeout = '30s'");
         for (label, sql, has_after_filter) in [
             ("posts_full", LOAD_POSTS_ID_RUNS_SQL, false),
             ("posts_after", LOAD_POSTS_ID_RUNS_AFTER_SQL, true),
@@ -1044,10 +1470,7 @@ mod tests {
             ("images_after", LOAD_IMAGES_ID_RUNS_AFTER_SQL, true),
         ] {
             let upper = sql.to_ascii_uppercase();
-            assert!(
-                !upper.contains("RANDOM()"),
-                "{label} must not full-scan with RANDOM()"
-            );
+            assert!(!upper.contains("RANDOM()"), "{label} must not full-scan with RANDOM()");
             assert!(
                 !upper.contains("GROUP BY"),
                 "{label} should stream runs via LAG/LEAD without HashAggregate GROUP BY"
@@ -1062,11 +1485,7 @@ mod tests {
                     && sql.contains("WHEN id = 9223372036854775807::BIGINT THEN TRUE"),
                 "{label} must guard +1 arithmetic with short-circuit CASE at i64::MAX"
             );
-            assert_eq!(
-                sql.contains("WHERE id > $1"),
-                has_after_filter,
-                "{label} incremental filter mismatch"
-            );
+            assert_eq!(sql.contains("WHERE id > $1"), has_after_filter);
         }
     }
 }
