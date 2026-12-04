@@ -48,7 +48,7 @@ const MAX_UPLOAD_DECODED_BYTES: usize = 512 * 1024;
 
 #[cfg(any(feature = "ssr", test))]
 fn random_browse_has_more(item_count: usize, offset: i64, limit: i64) -> bool {
-    item_count > 0 && offset.saturating_add(limit) < MAX_SEARCH_OFFSET
+    limit > 0 && item_count >= limit as usize && offset.saturating_add(limit) < MAX_SEARCH_OFFSET
 }
 
 #[cfg(feature = "hydrate")]
@@ -3193,12 +3193,15 @@ fn querying_status_label_describes_active_search_mode() {
 }
 
 #[test]
-fn random_browse_has_more_respects_empty_results_and_offset_cap() {
+fn random_browse_has_more_respects_short_pages_and_offset_cap() {
     assert!(!random_browse_has_more(0, 0, 50));
-    assert!(random_browse_has_more(1, 0, 50));
+    assert!(!random_browse_has_more(1, 0, 50));
+    assert!(!random_browse_has_more(49, 0, 50));
+    assert!(random_browse_has_more(50, 0, 50));
     assert!(random_browse_has_more(50, MAX_SEARCH_OFFSET - 51, 50));
     assert!(!random_browse_has_more(50, MAX_SEARCH_OFFSET - 50, 50));
-    assert!(!random_browse_has_more(1, MAX_SEARCH_OFFSET, 50));
+    assert!(!random_browse_has_more(50, MAX_SEARCH_OFFSET, 50));
+    assert!(!random_browse_has_more(10, 0, 0));
 }
 
 #[test]

@@ -139,19 +139,51 @@ const UPSERT_META_OBJECTS: &str = r#"
             ),
             ins_posts AS (
                 INSERT INTO posts (title)
-                SELECT DISTINCT title FROM input
-                WHERE trim(title) != ''
-                ORDER BY title
+                SELECT DISTINCT i.title FROM input i
+                WHERE trim(i.title) != ''
+                  AND NOT EXISTS (SELECT 1 FROM posts p WHERE p.title = i.title)
+                ORDER BY i.title
                 ON CONFLICT (title) DO NOTHING
             ),
-            ins_images AS (
-                INSERT INTO images (name, width, height, content_version)
-                SELECT DISTINCT ON (img.name) img.name, img.width, img.height, NULLIF(btrim(img.content_version), '')
+            dedup_images AS (
+                SELECT DISTINCT ON (img.name)
+                    img.name,
+                    img.width,
+                    img.height,
+                    NULLIF(btrim(img.content_version), '') AS content_version
                 FROM input i
                 CROSS JOIN LATERAL unnest(i.images::image[]) WITH ORDINALITY
                     AS img(name, width, height, content_version, img_ord)
                 WHERE trim(img.name) != ''
                 ORDER BY img.name, i.meta_ord DESC, img.img_ord DESC
+            ),
+            upd_images AS (
+                UPDATE images
+                SET width = d.width,
+                    height = d.height,
+                    content_version = d.content_version,
+                    status = 'pending', attempt = 0, claimed_at = NULL,
+                    lease_gen = images.lease_gen + 1,
+                    wd_min_persisted_score = NULL, wd_vocab_digest = NULL,
+                    dinov3_embedding = NULL, clip_embedding = NULL,
+                    facts_rev = images.facts_rev + 1
+                FROM dedup_images d
+                WHERE images.name = d.name
+                  -- A legacy import without a version cannot confirm the screened bytes.
+                  AND (
+                      d.content_version IS NULL
+                      OR images.content_version IS DISTINCT FROM d.content_version
+                      OR images.width IS DISTINCT FROM d.width
+                      OR images.height IS DISTINCT FROM d.height
+                  )
+                RETURNING images.id
+            ),
+            ins_images AS (
+                INSERT INTO images (name, width, height, content_version)
+                SELECT d.name, d.width, d.height, d.content_version
+                FROM dedup_images d
+                WHERE NOT EXISTS (SELECT 1 FROM images img WHERE img.name = d.name)
+                ORDER BY d.name
                 ON CONFLICT (name) DO UPDATE
                 SET width = EXCLUDED.width,
                     height = EXCLUDED.height,
@@ -170,22 +202,26 @@ const UPSERT_META_OBJECTS: &str = r#"
             ),
             ins_authors AS (
                 INSERT INTO authors (name)
-                SELECT DISTINCT name
+                SELECT DISTINCT u.name
                 FROM input i
-                CROSS JOIN LATERAL unnest(i.authors::VARCHAR[]) AS _(name)
-                WHERE trim(name) != ''
-                ORDER BY name
+                CROSS JOIN LATERAL unnest(i.authors::VARCHAR[]) AS u(name)
+                WHERE trim(u.name) != ''
+                  AND NOT EXISTS (SELECT 1 FROM authors a WHERE a.name = u.name)
+                ORDER BY u.name
                 ON CONFLICT (name) DO NOTHING
             ),
             ins_tags AS (
                 INSERT INTO tags (name)
-                SELECT DISTINCT name
+                SELECT DISTINCT u.name
                 FROM input i
-                CROSS JOIN LATERAL unnest(i.tags::VARCHAR[]) AS _(name)
-                WHERE trim(name) != ''
-                ORDER BY name
+                CROSS JOIN LATERAL unnest(i.tags::VARCHAR[]) AS u(name)
+                WHERE trim(u.name) != ''
+                  AND NOT EXISTS (SELECT 1 FROM tags t WHERE t.name = u.name)
+                ORDER BY u.name
                 ON CONFLICT (name) DO NOTHING
             )
+            SELECT id FROM upd_images
+            UNION
             SELECT id FROM ins_images
         "#;
 
