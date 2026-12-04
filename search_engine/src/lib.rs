@@ -1,6 +1,7 @@
 #![feature(iterator_try_collect, portable_simd)]
 
 mod advanced;
+mod random;
 pub mod safety;
 
 pub use advanced::{AdvancedSearchRequest, AdvancedSearchResult};
@@ -135,45 +136,6 @@ fn autocomplete_like_pattern(raw: &str, escaped: &str) -> String {
 pub use search_types;
 use tokio::{sync::Mutex, time::Instant};
 
-/// splitmix64 finalizer — a fast, well-distributed integer hash.
-fn mix64(mut z: u64) -> u64 {
-    z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
-    z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
-    z ^ (z >> 31)
-}
-
-/// Compute a single counter-based random ID in `[min, max]` without `i64` overflow.
-fn random_id_at(seed: i64, min: i64, max: i64, index: i64) -> i64 {
-    debug_assert!(min <= max);
-    // Span is in `1..=(1u128 << 64)`, avoiding `(max - min + 1)` overflow in `i64`.
-    let span = (i128::from(max) - i128::from(min) + 1) as u128;
-    let hash = u128::from(mix64((seed as u64) ^ mix64(index as u64)));
-    let delta = hash % span;
-    (i128::from(min) + delta as i128) as i64
-}
-
-/// Counter-based RNG: map sequence indices `[offset, offset+limit)` to ids in
-/// `[min, max]`. Being counter-based (each index hashed independently) means any
-/// offset costs O(1) to reach and the whole stream is reproducible from `seed`
-/// alone. Ids are sampled with replacement, so we de-duplicate within the page
-/// (order preserved) to avoid showing the same row twice.
-fn random_ids(seed: i64, min: i64, max: i64, limit: i64, offset: i64) -> Vec<i64> {
-    if limit <= 0 || min > max {
-        return Vec::new();
-    }
-    let mut seen = std::collections::HashSet::new();
-    (0..limit)
-        .map(|step| random_id_at(seed, min, max, offset.wrapping_add(step)))
-        .filter(|id| seen.insert(*id))
-        .collect()
-}
-
-/// Trigger the indexed seek+wraparound fallback when a fast random probe misses
-/// completely or hits fewer than 25% of probes on a sparse table.
-fn should_use_sparse_random_fallback(probe_count: usize, hit_count: usize) -> bool {
-    probe_count > 0 && (hit_count == 0 || hit_count.saturating_mul(4) < probe_count)
-}
-
 /// Collision-resistant SHA-256 key for an ordered batch of raw byte buffers.
 /// Each item is hashed individually and combined with count + delimiters so
 /// boundary shifts like `[b"ab", b"c"]` vs `[b"a", b"bc"]` never collide.
@@ -186,124 +148,6 @@ fn sha256_bytes_batch_key(items: &[Vec<u8>]) -> String {
     }
     site_access::sha256_hex(manifest.as_bytes())
 }
-
-const RANDOM_POSTS_SPARSE_FALLBACK_SQL: &str = r#"
-WITH probes AS (
-    SELECT c.target, c.ord
-    FROM UNNEST($1::BIGINT[]) WITH ORDINALITY AS c(target, ord)
-),
-matched_ids AS (
-    SELECT
-        COALESCE(
-            (SELECT p.id FROM posts p WHERE p.id >= probes.target AND p.id <= $4 ORDER BY p.id ASC LIMIT 1),
-            (SELECT p.id FROM posts p WHERE p.id >= $3 AND p.id <= $4 ORDER BY p.id ASC LIMIT 1)
-        ) AS id,
-        probes.ord
-    FROM probes
-),
-deduped AS (
-    SELECT id, MIN(ord) AS first_ord
-    FROM matched_ids
-    WHERE id IS NOT NULL
-    GROUP BY id
-),
-anchor AS (
-    SELECT id AS start_id
-    FROM deduped
-    ORDER BY first_ord ASC
-    LIMIT 1
-),
-upper_fill AS (
-    SELECT p.id
-    FROM posts p
-    WHERE p.id > (SELECT start_id FROM anchor) AND p.id <= $4
-    ORDER BY p.id ASC
-    LIMIT $2
-),
-lower_fill AS (
-    SELECT p.id
-    FROM posts p
-    WHERE p.id >= $3 AND p.id < (SELECT start_id FROM anchor)
-    ORDER BY p.id ASC
-    LIMIT $2
-),
-combined AS (
-    SELECT id, 0 AS tier, first_ord AS sort_key FROM deduped
-    UNION ALL
-    SELECT id, 1 AS tier, id AS sort_key FROM upper_fill
-    UNION ALL
-    SELECT id, 2 AS tier, id AS sort_key FROM lower_fill
-),
-final_ids AS (
-    SELECT DISTINCT ON (id) id, tier, sort_key
-    FROM combined
-    ORDER BY id, tier ASC, sort_key ASC
-)
-SELECT p.id, p.title::TEXT AS title
-FROM final_ids f
-JOIN posts p ON p.id = f.id
-ORDER BY f.tier ASC, f.sort_key ASC
-LIMIT $2
-"#;
-
-const RANDOM_IMAGES_SPARSE_FALLBACK_SQL: &str = r#"
-WITH probes AS (
-    SELECT c.target, c.ord
-    FROM UNNEST($1::BIGINT[]) WITH ORDINALITY AS c(target, ord)
-),
-matched_ids AS (
-    SELECT
-        COALESCE(
-            (SELECT i.id FROM images i WHERE i.id >= probes.target AND i.id <= $4 ORDER BY i.id ASC LIMIT 1),
-            (SELECT i.id FROM images i WHERE i.id >= $3 AND i.id <= $4 ORDER BY i.id ASC LIMIT 1)
-        ) AS id,
-        probes.ord
-    FROM probes
-),
-deduped AS (
-    SELECT id, MIN(ord) AS first_ord
-    FROM matched_ids
-    WHERE id IS NOT NULL
-    GROUP BY id
-),
-anchor AS (
-    SELECT id AS start_id
-    FROM deduped
-    ORDER BY first_ord ASC
-    LIMIT 1
-),
-upper_fill AS (
-    SELECT i.id
-    FROM images i
-    WHERE i.id > (SELECT start_id FROM anchor) AND i.id <= $4
-    ORDER BY i.id ASC
-    LIMIT $2
-),
-lower_fill AS (
-    SELECT i.id
-    FROM images i
-    WHERE i.id >= $3 AND i.id < (SELECT start_id FROM anchor)
-    ORDER BY i.id ASC
-    LIMIT $2
-),
-combined AS (
-    SELECT id, 0 AS tier, first_ord AS sort_key FROM deduped
-    UNION ALL
-    SELECT id, 1 AS tier, id AS sort_key FROM upper_fill
-    UNION ALL
-    SELECT id, 2 AS tier, id AS sort_key FROM lower_fill
-),
-final_ids AS (
-    SELECT DISTINCT ON (id) id, tier, sort_key
-    FROM combined
-    ORDER BY id, tier ASC, sort_key ASC
-)
-SELECT i.id, i.name::TEXT AS name, i.width, i.height
-FROM final_ids f
-JOIN images i ON i.id = f.id
-ORDER BY f.tier ASC, f.sort_key ASC
-LIMIT $2
-"#;
 
 #[derive(Debug)]
 struct LazyInner<T> {
@@ -498,6 +342,8 @@ pub struct Engine {
     dinov3_upload_cache: Cache<String, Arc<Vec<f32>>>,
     sitemap_count_cache: Cache<String, i64>,
     sitemap_entries_cache: Cache<(String, i64, i64), Vec<SitemapPostEntry>>,
+    posts_id_dir: random::IdDirectoryCache,
+    images_id_dir: random::IdDirectoryCache,
 }
 
 fn mean_embedding<const DIM: usize>(embeddings: Vec<Vec<f32>>) -> anyhow::Result<HalfVector> {
@@ -601,6 +447,8 @@ impl Engine {
                 .max_capacity(64)
                 .time_to_live(SITEMAP_CACHE_TTL)
                 .build(),
+            posts_id_dir: random::IdDirectoryCache::new(),
+            images_id_dir: random::IdDirectoryCache::new(),
         })
     }
 
@@ -634,6 +482,8 @@ impl Engine {
                 .max_capacity(64)
                 .time_to_live(SITEMAP_CACHE_TTL)
                 .build(),
+            posts_id_dir: random::IdDirectoryCache::new(),
+            images_id_dir: random::IdDirectoryCache::new(),
         })
     }
 
@@ -1008,12 +858,10 @@ impl Engine {
         Ok(res)
     }
 
-    /// Deterministic random posts for a given `seed`. Page `[offset, offset+limit)`
-    /// indexes a counter-based RNG (see [`random_ids`]), so any offset is reached in
-    /// O(1). For snapshot-stable URLs across DB growth, prefer
-    /// [`Engine::random_posts_vec_bounded`] with pinned [`RandomBounds`].
-    /// Dense tables resolve directly via primary-key probe; sparse tables fall back
-    /// to an indexed seek+wraparound query so non-empty tables never return empty.
+    /// Deterministic, uniformly shuffled posts for a given `seed`. Page
+    /// `[offset, offset+limit)` indexes an exact bijection over all existing post IDs
+    /// (zero gap bias and zero repeats across pages). For snapshot-stable URLs across
+    /// DB growth, prefer [`Engine::random_posts_vec_bounded`] with pinned [`RandomBounds`].
     pub async fn random_posts<'a>(
         &'a self,
         seed: i64,
@@ -2427,10 +2275,15 @@ impl Engine {
             .map(|(posts, _)| posts)
     }
 
-    /// Deterministic random posts pinned to `bounds` when provided, or snapshotted
-    /// from the live `MIN(id)..=MAX(id)` range otherwise. Returns the resolved
-    /// [`RandomBounds`] so callers can persist `total` (and `min` when != 1) in URLs
-    /// and subsequent paginated requests.
+    /// Deterministic, uniformly shuffled posts pinned to `bounds` when provided, or
+    /// snapshotted from the live `MIN(id)..=MAX(id)` range otherwise. Returns the
+    /// resolved [`RandomBounds`] so callers can persist `total` (and `min` when != 1)
+    /// in URLs and subsequent paginated requests.
+    ///
+    /// Uses a compact run-length encoded ID directory + exact cycle-walking Feistel
+    /// bijection over the existing IDs in `[bounds.min, bounds.max]`, guaranteeing
+    /// uniform probability regardless of ID gaps, zero cross-page duplicates, and
+    /// bit-for-bit identical pages for the same URL as new rows are inserted.
     pub async fn random_posts_vec_bounded(
         &self,
         seed: i64,
@@ -2444,49 +2297,29 @@ impl Engine {
         if limit == 0 {
             return Ok((Vec::new(), bounds.filter(|b| b.min <= b.max)));
         }
-        let resolved = match bounds {
-            Some(b) if b.min <= b.max => b,
-            Some(_) => return Ok((Vec::new(), None)),
-            None => {
-                let row = sqlx::query("SELECT MIN(id) AS min_id, MAX(id) AS max_id FROM posts")
-                    .fetch_one(&self.pool)
-                    .await?;
-                let min_id: Option<i64> = row.try_get("min_id")?;
-                let max_id: Option<i64> = row.try_get("max_id")?;
-                match min_id
-                    .zip(max_id)
-                    .and_then(|(min, max)| RandomBounds::new(min, max))
-                {
-                    Some(b) => b,
-                    None => return Ok((Vec::new(), None)),
-                }
-            }
+        let Some((dir, resolved)) = self
+            .posts_id_dir
+            .resolve_and_load(&self.pool, random::RandomTable::Posts, bounds)
+            .await?
+        else {
+            return Ok((Vec::new(), None));
         };
-        let ids = random_ids(seed, resolved.min, resolved.max, limit, offset);
+        let ids = dir.sample_page(seed, resolved, limit, offset);
         if ids.is_empty() {
             return Ok((Vec::new(), Some(resolved)));
         }
-        let rows = sqlx::query(
-            r#"
-            SELECT p.id, p.title::TEXT AS title
-            FROM UNNEST($1::BIGINT[]) WITH ORDINALITY AS c(id, ord)
-            JOIN posts p ON p.id = c.id
-            ORDER BY c.ord
-            "#,
-        )
-        .bind(&ids)
-        .fetch_all(&self.pool)
-        .await?;
-
-        if should_use_sparse_random_fallback(ids.len(), rows.len()) {
-            let fallback_rows = sqlx::query(RANDOM_POSTS_SPARSE_FALLBACK_SQL)
-                .bind(&ids)
-                .bind(limit)
-                .bind(resolved.min)
-                .bind(resolved.max)
-                .fetch_all(&self.pool)
+        let mut rows = fetch_posts_by_ordered_ids(&self.pool, &ids).await?;
+        if rows.len() < ids.len() {
+            // A cached ID was deleted from Postgres: refresh the directory once and retry.
+            let fresh_dir = self
+                .posts_id_dir
+                .force_reload(&self.pool, random::RandomTable::Posts, &dir)
                 .await?;
-            return Ok((advanced::map_post_rows(fallback_rows)?, Some(resolved)));
+            let fresh_ids = fresh_dir.sample_page(seed, resolved, limit, offset);
+            if fresh_ids.is_empty() {
+                return Ok((Vec::new(), Some(resolved)));
+            }
+            rows = fetch_posts_by_ordered_ids(&self.pool, &fresh_ids).await?;
         }
 
         Ok((advanced::map_post_rows(rows)?, Some(resolved)))
@@ -2503,7 +2336,7 @@ impl Engine {
             .map(|(images, _)| images)
     }
 
-    /// Deterministic random images pinned to `bounds` when provided; see
+    /// Deterministic, uniformly shuffled images pinned to `bounds` when provided; see
     /// [`Engine::random_posts_vec_bounded`].
     pub async fn random_images_vec_bounded(
         &self,
@@ -2518,49 +2351,29 @@ impl Engine {
         if limit == 0 {
             return Ok((Vec::new(), bounds.filter(|b| b.min <= b.max)));
         }
-        let resolved = match bounds {
-            Some(b) if b.min <= b.max => b,
-            Some(_) => return Ok((Vec::new(), None)),
-            None => {
-                let row = sqlx::query("SELECT MIN(id) AS min_id, MAX(id) AS max_id FROM images")
-                    .fetch_one(&self.pool)
-                    .await?;
-                let min_id: Option<i64> = row.try_get("min_id")?;
-                let max_id: Option<i64> = row.try_get("max_id")?;
-                match min_id
-                    .zip(max_id)
-                    .and_then(|(min, max)| RandomBounds::new(min, max))
-                {
-                    Some(b) => b,
-                    None => return Ok((Vec::new(), None)),
-                }
-            }
+        let Some((dir, resolved)) = self
+            .images_id_dir
+            .resolve_and_load(&self.pool, random::RandomTable::Images, bounds)
+            .await?
+        else {
+            return Ok((Vec::new(), None));
         };
-        let ids = random_ids(seed, resolved.min, resolved.max, limit, offset);
+        let ids = dir.sample_page(seed, resolved, limit, offset);
         if ids.is_empty() {
             return Ok((Vec::new(), Some(resolved)));
         }
-        let rows = sqlx::query(
-            r#"
-            SELECT i.id, i.name::TEXT AS name, i.width, i.height
-            FROM UNNEST($1::BIGINT[]) WITH ORDINALITY AS c(id, ord)
-            JOIN images i ON i.id = c.id
-            ORDER BY c.ord
-            "#,
-        )
-        .bind(&ids)
-        .fetch_all(&self.pool)
-        .await?;
-
-        if should_use_sparse_random_fallback(ids.len(), rows.len()) {
-            let fallback_rows = sqlx::query(RANDOM_IMAGES_SPARSE_FALLBACK_SQL)
-                .bind(&ids)
-                .bind(limit)
-                .bind(resolved.min)
-                .bind(resolved.max)
-                .fetch_all(&self.pool)
+        let mut rows = fetch_images_by_ordered_ids(&self.pool, &ids).await?;
+        if rows.len() < ids.len() {
+            // A cached ID was deleted from Postgres: refresh the directory once and retry.
+            let fresh_dir = self
+                .images_id_dir
+                .force_reload(&self.pool, random::RandomTable::Images, &dir)
                 .await?;
-            return Ok((advanced::map_image_rows(fallback_rows)?, Some(resolved)));
+            let fresh_ids = fresh_dir.sample_page(seed, resolved, limit, offset);
+            if fresh_ids.is_empty() {
+                return Ok((Vec::new(), Some(resolved)));
+            }
+            rows = fetch_images_by_ordered_ids(&self.pool, &fresh_ids).await?;
         }
 
         Ok((advanced::map_image_rows(rows)?, Some(resolved)))
@@ -3580,21 +3393,53 @@ pub fn post_meta_allows_authors(
         || video_outcomes.iter().any(MediaOutcome::is_clear)
 }
 
+async fn fetch_posts_by_ordered_ids(
+    pool: &PgPool,
+    ids: &[i64],
+) -> sqlx::Result<Vec<sqlx::postgres::PgRow>> {
+    sqlx::query(
+        r#"
+        SELECT p.id, p.title::TEXT AS title
+        FROM UNNEST($1::BIGINT[]) WITH ORDINALITY AS c(id, ord)
+        JOIN posts p ON p.id = c.id
+        ORDER BY c.ord
+        "#,
+    )
+    .bind(ids)
+    .fetch_all(pool)
+    .await
+}
+
+async fn fetch_images_by_ordered_ids(
+    pool: &PgPool,
+    ids: &[i64],
+) -> sqlx::Result<Vec<sqlx::postgres::PgRow>> {
+    sqlx::query(
+        r#"
+        SELECT i.id, i.name::TEXT AS name, i.width, i.height
+        FROM UNNEST($1::BIGINT[]) WITH ORDINALITY AS c(id, ord)
+        JOIN images i ON i.id = c.id
+        ORDER BY c.ord
+        "#,
+    )
+    .bind(ids)
+    .fetch_all(pool)
+    .await
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
         CallerContext, CompiledPolicy, Engine, ImageFacts, ImageParentPostFacts, LazySlot,
-        MediaSigner, RANDOM_IMAGES_SPARSE_FALLBACK_SQL, RANDOM_POSTS_SPARSE_FALLBACK_SQL,
-        autocomplete_like_pattern, escape_like, mean_embedding, post_meta_allows_authors,
-        project_image_details, random_ids, sha256_bytes_batch_key,
-        should_use_sparse_random_fallback,
+        MediaSigner, autocomplete_like_pattern, escape_like, mean_embedding,
+        post_meta_allows_authors, project_image_details, sha256_bytes_batch_key,
     };
     use crate::safety::MediaOutcome;
     use futures::TryStreamExt as _;
     use pgvector::HalfVector;
     use search_types::{Author, Image, ImageDetails, PlaceholderPreset, Post, ProjectedImage, Tag};
     use std::{
-        collections::{BTreeSet, HashMap},
+        collections::HashMap,
         io::Cursor,
         sync::{
             Arc,
@@ -4099,151 +3944,5 @@ mod tests {
             k_ab_c,
             sha256_bytes_batch_key(&[b"ab".to_vec(), b"c".to_vec()])
         );
-    }
-
-    #[test]
-    fn random_ids_handles_extreme_i64_bounds_without_overflow() {
-        // Previously `(max - min + 1)` overflowed `i64` for full-range and near-MAX spans.
-        for (min, max) in [
-            (i64::MIN, i64::MAX),
-            (0, i64::MAX),
-            (i64::MIN, 0),
-            (i64::MAX - 3, i64::MAX),
-            (i64::MIN, i64::MIN + 3),
-            (42, 42),
-        ] {
-            let ids = random_ids(12345, min, max, 50, 0);
-            assert!(!ids.is_empty(), "non-empty range [{min}, {max}] must yield ids");
-            assert!(
-                ids.iter().all(|&id| id >= min && id <= max),
-                "all ids must stay within [{min}, {max}]"
-            );
-            let unique: BTreeSet<i64> = ids.iter().copied().collect();
-            assert_eq!(unique.len(), ids.len(), "page ids must be deduplicated");
-            assert_eq!(ids, random_ids(12345, min, max, 50, 0));
-        }
-
-        assert_eq!(random_ids(7, 42, 42, 50, 0), vec![42]);
-        assert!(random_ids(7, 10, 5, 50, 0).is_empty());
-        assert!(random_ids(7, 1, 100, 0, 0).is_empty());
-        assert!(random_ids(7, 1, 100, -5, 0).is_empty());
-    }
-
-    #[test]
-    fn sparse_random_fallback_trigger_and_seek_wraparound_contract() {
-        // Dense tables stay on the fast direct probe path.
-        assert!(!should_use_sparse_random_fallback(0, 0));
-        assert!(!should_use_sparse_random_fallback(50, 50));
-        assert!(!should_use_sparse_random_fallback(50, 13));
-        assert!(!should_use_sparse_random_fallback(3, 3));
-
-        // Empty or sparse (<25%) probe hits trigger indexed seek+wraparound fallback.
-        assert!(should_use_sparse_random_fallback(50, 0));
-        assert!(should_use_sparse_random_fallback(50, 12));
-        assert!(should_use_sparse_random_fallback(1, 0));
-
-        // Verify both fallback SQL statements use PK-indexed seek + wraparound (never ORDER BY RANDOM()).
-        for (label, sql, alias) in [
-            ("posts", RANDOM_POSTS_SPARSE_FALLBACK_SQL, "p"),
-            ("images", RANDOM_IMAGES_SPARSE_FALLBACK_SQL, "i"),
-        ] {
-            assert!(
-                !sql.to_ascii_uppercase().contains("RANDOM()"),
-                "{label} fallback must not full-scan with RANDOM()"
-            );
-            assert!(
-                sql.contains(&format!(
-                    "WHERE {alias}.id >= probes.target AND {alias}.id <= $4 ORDER BY {alias}.id ASC LIMIT 1"
-                )),
-                "{label} fallback must perform bounded indexed >= seek"
-            );
-            assert!(
-                sql.contains(&format!(
-                    "WHERE {alias}.id >= $3 AND {alias}.id <= $4 ORDER BY {alias}.id ASC LIMIT 1"
-                )),
-                "{label} fallback must wrap around inside [$3, $4]"
-            );
-            assert!(
-                sql.contains("upper_fill")
-                    && sql.contains("lower_fill")
-                    && sql.contains("DISTINCT ON (id)")
-                    && sql.contains(&format!("AND {alias}.id <= $4"))
-                    && sql.contains(&format!("WHERE {alias}.id >= $3 AND {alias}.id <")),
-                "{label} fallback must bound wraparound fill to [$3, $4] and deduplicate"
-            );
-        }
-
-        // Reference simulation of bounded RANDOM_*_SPARSE_FALLBACK_SQL over sparse tables:
-        // guarantees non-empty, deduplicated, deterministic results strictly within [min, max].
-        let simulate_fallback =
-            |existing: &[i64], probes: &[i64], min_id: i64, max_id: i64, limit: usize| -> Vec<i64> {
-                let set: BTreeSet<i64> = existing
-                    .iter()
-                    .copied()
-                    .filter(|&id| id >= min_id && id <= max_id)
-                    .collect();
-                if set.is_empty() || limit == 0 {
-                    return Vec::new();
-                }
-                let min_existing = *set.first().unwrap();
-                let mut deduped: Vec<i64> = Vec::new();
-                for &target in probes {
-                    let hit = set.range(target..).next().copied().unwrap_or(min_existing);
-                    if !deduped.contains(&hit) {
-                        deduped.push(hit);
-                    }
-                }
-                let start = deduped[0];
-                for id in set.range((std::ops::Bound::Excluded(start), std::ops::Bound::Unbounded)) {
-                    if deduped.len() >= limit {
-                        break;
-                    }
-                    if !deduped.contains(id) {
-                        deduped.push(*id);
-                    }
-                }
-                for id in set.range(..start) {
-                    if deduped.len() >= limit {
-                        break;
-                    }
-                    if !deduped.contains(id) {
-                        deduped.push(*id);
-                    }
-                }
-                deduped.truncate(limit);
-                deduped
-            };
-
-        // Extremely sparse IDs where direct random_ids hits 0 rows.
-        let sparse_ids = [1_i64, 500_000, 1_000_000, 5_000_000, 10_000_000];
-        let probes = random_ids(99, 1, 10_000_000, 50, 0);
-        let direct_hits: Vec<i64> = probes
-            .iter()
-            .copied()
-            .filter(|id| sparse_ids.contains(id))
-            .collect();
-        assert!(should_use_sparse_random_fallback(probes.len(), direct_hits.len()));
-        let resolved = simulate_fallback(&sparse_ids, &probes, 1, 10_000_000, 50);
-        assert_eq!(resolved.len(), sparse_ids.len());
-        assert_eq!(
-            resolved.iter().copied().collect::<BTreeSet<_>>(),
-            sparse_ids.into_iter().collect::<BTreeSet<_>>()
-        );
-
-        // Inserting new rows past the pinned upper bound (10_000_000) must not
-        // change either the probe stream or the bounded sparse-fallback output.
-        let grown_sparse_ids = [
-            1_i64, 500_000, 1_000_000, 5_000_000, 10_000_000, 10_000_001, 20_000_000,
-        ];
-        let resolved_after_growth =
-            simulate_fallback(&grown_sparse_ids, &probes, 1, 10_000_000, 50);
-        assert_eq!(resolved_after_growth, resolved);
-
-        // Pathologically skewed sparse IDs: 9 clustered rows + 1 huge outlier.
-        let skewed_ids = [1_i64, 2, 3, 4, 5, 6, 7, 8, 9, 1_000_000_000];
-        let skewed_probes = random_ids(42, 1, 1_000_000_000, 50, 0);
-        let skewed_resolved = simulate_fallback(&skewed_ids, &skewed_probes, 1, 1_000_000_000, 50);
-        assert_eq!(skewed_resolved.len(), skewed_ids.len());
-        assert!(simulate_fallback(&[], &skewed_probes, 1, 1_000_000_000, 50).is_empty());
     }
 }

@@ -31,6 +31,10 @@ fn upsert_sql_contracts_prelock_bump_lease_gen_and_match_four_field_image_type()
     assert!(PRELOCK_AFFECTED_IMAGES.contains("FOR NO KEY UPDATE OF img"));
     assert!(PRELOCK_AFFECTED_IMAGES.contains("WHERE pi.post_id = ANY($2::BIGINT[])"));
     assert!(UPSERT_META_OBJECTS.contains("lease_gen = images.lease_gen + 1"));
+    assert!(UPSERT_META_OBJECTS.contains("NOT EXISTS (SELECT 1 FROM posts p WHERE p.title = i.title)"));
+    assert!(UPSERT_META_OBJECTS.contains("NOT EXISTS (SELECT 1 FROM images img WHERE img.name = d.name)"));
+    assert!(UPSERT_META_OBJECTS.contains("upd_images AS ("));
+    assert!(UPSERT_META_OBJECTS.contains("SELECT id FROM upd_images"));
     assert!(UPSERT_META_LINKS.contains("AS u(name, width, height, content_version)"));
 }
 
@@ -116,6 +120,8 @@ fn changed_or_unknown_versions_reset_classification_and_identical_replays_keep_i
             SELECT facts_rev, lease_gen INTO previous_rev, previous_gen FROM images;
             PERFORM ingest(NULL);
             ASSERT (SELECT status='pending' AND facts_rev>previous_rev AND lease_gen>previous_gen FROM images);
+            ASSERT (SELECT last_value = 1 FROM posts_id_seq);
+            ASSERT (SELECT last_value = 1 FROM images_id_seq);
         END $$;
     "#,
         version_migration =
