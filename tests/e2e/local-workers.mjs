@@ -10,10 +10,12 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { createRequire } from 'node:module';
+import { resolveCargoTargetDir } from './target-dir.mjs';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 const ROOT = path.resolve(__dirname, '../..');
+const TARGET_DIR = resolveCargoTargetDir(ROOT);
 
 const require = createRequire(import.meta.url);
 const { unstable_splitSqlQuery: splitSqlStatements } = require('wrangler');
@@ -153,7 +155,7 @@ async function outboundService(request) {
   return new Response(`Blocked local outbound host: ${url.hostname}`, { status: 502 });
 }
 
-const MF_PERSIST_BASE = path.join(ROOT, 'target/tmp');
+const MF_PERSIST_BASE = path.join(TARGET_DIR, 'tmp');
 fs.mkdirSync(MF_PERSIST_BASE, { recursive: true });
 const ownsPersistDir = !process.env.MF_PERSIST_DIR;
 const MF_PERSIST_DIR =

@@ -20,10 +20,12 @@ import fs from 'node:fs';
 import net from 'node:net';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { resolveCargoTargetDir } from './target-dir.mjs';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 const ROOT = path.resolve(__dirname, '../..');
+const TARGET_DIR = resolveCargoTargetDir(ROOT);
 
 const argv = process.argv.slice(2);
 const attachMode = argv.includes('--attach');
@@ -35,7 +37,7 @@ const SITE_SECRET =
   'local-dev-master-site-secret-0123456789abcdef0123456789abcdef';
 const MEDIA_ROOT = process.env.MEDIA_ROOT || '/tmp/lets_embed_dev_media';
 const SCREENSHOTS_DIR =
-  process.env.E2E_SCREENSHOTS_DIR || path.join(ROOT, 'target/e2e-screenshots');
+  process.env.E2E_SCREENSHOTS_DIR || path.join(TARGET_DIR, 'e2e-screenshots');
 
 function loadDotEnvIfPresent() {
   const envFile = path.join(ROOT, '.env');
@@ -117,8 +119,12 @@ if (attachMode) {
 }
 
 // Verify built artifacts before spawning anything
-const webBin = path.join(ROOT, 'target', releaseBin ? 'release' : 'debug', 'lets-embed-web');
-const siteRoot = path.join(ROOT, 'target/site');
+const webBin = path.join(TARGET_DIR, releaseBin ? 'release' : 'debug', 'lets-embed-web');
+const configuredSiteRoot = path.join(TARGET_DIR, 'site');
+const workspaceSiteRoot = path.join(ROOT, 'target/site');
+const siteRoot =
+  process.env.LEPTOS_SITE_ROOT ||
+  (fs.existsSync(configuredSiteRoot) ? configuredSiteRoot : workspaceSiteRoot);
 if (!fs.existsSync(webBin)) {
   console.error(
     `[e2e-harness] Missing ${webBin}. Build first with: cargo leptos build${releaseBin ? ' --release' : ''}`
@@ -146,7 +152,7 @@ if (!fs.existsSync(MEDIA_ROOT)) {
 }
 
 const dotEnv = loadDotEnvIfPresent();
-const tmpBase = path.join(ROOT, 'target/tmp');
+const tmpBase = path.join(TARGET_DIR, 'tmp');
 fs.mkdirSync(tmpBase, { recursive: true });
 const mfPersistDir = fs.mkdtempSync(path.join(tmpBase, 'mf-e2e-'));
 

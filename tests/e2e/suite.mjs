@@ -24,16 +24,18 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { resolveCargoTargetDir } from './target-dir.mjs';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 const ROOT = path.resolve(__dirname, '../..');
+const TARGET_DIR = resolveCargoTargetDir(ROOT);
 
 function parseArgs(argv) {
   const out = {
     origin: process.env.E2E_ORIGIN || 'http://127.0.0.1:8787',
     standalone: process.env.E2E_STANDALONE || 'http://127.0.0.1:3000',
-    screenshots: process.env.E2E_SCREENSHOTS_DIR || path.join(ROOT, 'target/e2e-screenshots'),
+    screenshots: process.env.E2E_SCREENSHOTS_DIR || path.join(TARGET_DIR, 'e2e-screenshots'),
   };
   for (let i = 0; i < argv.length; i++) {
     const arg = argv[i];
@@ -104,7 +106,7 @@ const ORIGIN_HOSTNAME = new URL(ORIGIN).hostname;
 const OUT_DIR = cfg.screenshots;
 const CHROME = findChromeBinary();
 
-const TMP_ROOT = path.join(ROOT, 'target/tmp');
+const TMP_ROOT = path.join(TARGET_DIR, 'tmp');
 fs.mkdirSync(OUT_DIR, { recursive: true });
 fs.mkdirSync(TMP_ROOT, { recursive: true });
 const PROFILE = fs.mkdtempSync(path.join(TMP_ROOT, 'chrome-e2e-'));
