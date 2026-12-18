@@ -113,49 +113,39 @@ A customer who signed in with Solana can pay directly from that wallet. To pay f
 ## Setup & deployment (Policy v3 — 3-Worker Stack)
 
 1. Install build prerequisites (`rustup target add wasm32-unknown-unknown`, `cargo install --locked wasm-bindgen-cli --version 0.2.130`, `cargo install "worker-build@^0.9"`) and run `npm ci` from the repository root. All single-use auth nonces, OAuth/OIDC/Telegram transactions, Email OTP challenges, and Policy v3 snapshots live in Durable Object SQLite (`UserAccount`, `AuthChallengeDO`, `SitePolicyDO`) — no KV `NONCES` namespace is required.
-2. Configure `SIWE_DOMAIN`, `PUBLIC_URL`, `DEPLOYMENT_ID`, `RPC_URL`, `CHAIN_ID`, and `SOL_RPC_URL` in `user_worker/wrangler.toml`, and matching host/upstream settings (`ADMIN_DOMAIN`, optional `APP_ORIGIN` for catalog validation, `API_UPSTREAM`, `IMAGE_UPSTREAM`, `VIDEO_UPSTREAM`) in `admin_dashboard_worker/wrangler.toml` and `gateway_worker/wrangler.toml`. Fresh deployments start with deposits closed; configure receiving addresses in `/admin` → **Access & Pricing**.
-3. Protect ONLY the public gateway's `/admin` and `/admin/*` paths with an administrator-only Cloudflare Access policy (do NOT attach Access to public gallery routes). Put its audience in `CF_ACCESS_AUD` and allowlisted staff emails in `ADMIN_ALLOWED_EMAILS` in `gateway_worker/wrangler.toml`. (`/user/admin` is retired and returns `404`.) See [Gateway Access setup](../gateway_worker/README.md#cloudflare-access-and-deployment).
-4. Apply ALL D1 migrations in sorted order (`0001` through `0008`, plus any newer `[0-9][0-9][0-9][0-9]_*.sql` files). On an upgrading deployment, apply only the files newer than your last applied migration (SQLite `ALTER TABLE ... ADD COLUMN` statements in `0004` and `0006` should only run once):
+2. Configure `SIWE_DOMAIN`, `PUBLIC_URL`, `DEPLOYMENT_ID`, `RPC_URL`, `CHAIN_ID`, and `SOL_RPC_URL` under `userWorker` (`--mode user`) in `cloudflare.config.ts`, and matching host/upstream settings (`ADMIN_DOMAIN`, optional `APP_ORIGIN` for catalog validation, `API_UPSTREAM`, `IMAGE_UPSTREAM`, `VIDEO_UPSTREAM`) under `adminDashboardWorker` (`--mode admin`) and `gatewayWorker` (`--mode gateway`). Fresh deployments start with deposits closed; configure receiving addresses in `/admin` → **Access & Pricing**.
+3. Protect ONLY the public gateway's `/admin` and `/admin/*` paths with an administrator-only Cloudflare Access policy (do NOT attach Access to public gallery routes). Put its audience in `CF_ACCESS_AUD` and allowlisted staff emails in `ADMIN_ALLOWED_EMAILS` under `gatewayWorker` in `cloudflare.config.ts`. (`/user/admin` is retired and returns `404`.) See [Gateway Access setup](../gateway_worker/README.md#cloudflare-access-and-deployment).
+4. Apply ALL D1 migrations in sorted order (`0001` through `0008`, plus any newer `[0-9][0-9][0-9][0-9]_*.sql` files). On a fresh database, pass your D1 database UUID to `cf d1 migrations apply`:
 
    ```sh
-   npx wrangler d1 execute lets-embed --cwd user_worker --remote --file migrations/0001_users.sql
-   npx wrangler d1 execute lets-embed --cwd user_worker --remote --file migrations/0002_site_settings.sql
-   npx wrangler d1 execute lets-embed --cwd user_worker --remote --file migrations/0003_identities_safety.sql
-   npx wrangler d1 execute lets-embed --cwd user_worker --remote --file migrations/0004_policy_v3.sql
-   npx wrangler d1 execute lets-embed --cwd user_worker --remote --file migrations/0005_versioned_provider_secrets.sql
-   npx wrangler d1 execute lets-embed --cwd user_worker --remote --file migrations/0006_account_merges.sql
-   npx wrangler d1 execute lets-embed --cwd user_worker --remote --file migrations/0007_user_hidden_items.sql
-   npx wrangler d1 execute lets-embed --cwd user_worker --remote --file migrations/0008_pending_unlink_revocations.sql
-   npx wrangler d1 execute lets-embed --cwd user_worker --remote --command 'SELECT MAX(revision) AS revision FROM site_settings'
+   npx cf d1 migrations apply <DATABASE_ID> --dir user_worker/migrations
+   npx cf d1 query <DATABASE_ID> --sql 'SELECT MAX(revision) AS revision FROM site_settings'
    ```
 
-   On a fresh database you can also apply all files in order with a fail-fast loop (covers `0010+` and aborts on any SQL error):
+   On an upgrading database not yet tracked in `d1_migrations`, apply only the files newer than your last applied migration (SQLite `ALTER TABLE ... ADD COLUMN` statements in `0004` and `0006` should only run once):
 
    ```sh
-   set -e
-   for f in user_worker/migrations/[0-9][0-9][0-9][0-9]_*.sql; do
-     npx wrangler d1 execute lets-embed --cwd user_worker --remote --file "migrations/$(basename "$f")" || exit 1
-   done
+   npx cf d1 query <DATABASE_ID> --sql "$(cat user_worker/migrations/<file>.sql)"
    ```
 
 5. Configure a single high-entropy master `SITE_SECRET` (at least 32 random bytes; RFC 5869 HKDF-SHA256 automatically derives isolated domain keys for sessions, internal APIs, admin assertions, media capabilities, guest sessions, and AES-256-GCM provider secrets) identically across ALL THREE Workers AND the managed `lets-embed-web` origin:
 
    ```sh
-   npx wrangler secret put SITE_SECRET --cwd user_worker
-   npx wrangler secret put SITE_SECRET --cwd admin_dashboard_worker
-   npx wrangler secret put SITE_SECRET --cwd gateway_worker
+   npx cf workers secrets update SITE_SECRET -m user --type secret_text
+   npx cf workers secrets update SITE_SECRET -m admin --type secret_text
+   npx cf workers secrets update SITE_SECRET -m gateway --type secret_text
    ```
 
    Optional per-domain overrides (`SESSION_SECRET` / `SESSION_V2_SECRET`, `INTERNAL_API_SECRET`, etc.) use a **single active key** (coordinated cutover across services); zero-downtime dual-key rotation applies only to encrypted provider secrets via `PROVIDER_SECRETS_KEY_PREV` or `SITE_SECRET_PREV`. Note that `user_worker` prefers `SESSION_SECRET` over `SESSION_V2_SECRET` whereas `gateway_worker` prefers `SESSION_V2_SECRET` over `SESSION_SECRET` — prefer relying on shared `SITE_SECRET` alone, or set both identically across both Workers if overriding. Upgrading deployments with live legacy wallet sessions may additionally keep `JWT_SECRET` set on `user_worker` and `gateway_worker` during the cutover window. Set the gateway's upstream variables (`API_UPSTREAM`, `IMAGE_UPSTREAM`, `VIDEO_UPSTREAM`) and upstream Access service token (`CF_ACCESS_CLIENT_ID` / `CF_ACCESS_CLIENT_SECRET`) on `gateway_worker` (and on `admin_dashboard_worker` if `APP_ORIGIN` sits behind Access).
-6. Deploy `lets-embed-user-worker` first, then `lets-embed-admin-dashboard-worker`, then `lets-embed-gateway-worker` (each Worker's `[build]` command runs `./build-web.sh` where present and `worker-build --profile wasm-release` automatically; you can also invoke `./build-web.sh` directly to pre-build/test the SPAs):
+6. Deploy `lets-embed-user-worker` first, then `lets-embed-admin-dashboard-worker`, then `lets-embed-gateway-worker` (each Worker's `build.command` in `wrangler.config.ts` runs `./build-web.sh` where present and `worker-build --profile wasm-release` automatically; you can also invoke `./build-web.sh` directly to pre-build/test the SPAs):
 
    ```sh
-   npx wrangler deploy --cwd user_worker
-   npx wrangler deploy --cwd admin_dashboard_worker
-   npx wrangler deploy --cwd gateway_worker
+   npm run deploy:user
+   npm run deploy:admin
+   npm run deploy:gateway
    ```
 
-   > **Upgrading from legacy `user-worker` / `gateway-worker` script names:** `user_worker/wrangler.toml` keeps `[[migrations]] tag = "v1"` (`new_sqlite_classes = ["UserAccount"]`) and a single `[[migrations]] tag = "v2"` (`new_sqlite_classes = ["AuthChallengeDO", "SitePolicyDO"]`) for fresh installs. Cloudflare scopes Durable Object namespaces to the owning Worker script name, so deploying under the new `lets-embed-user-worker` name creates a separate empty `UserAccount` namespace rather than inheriting state from an existing `user-worker` script. Existing deployments with live Durable Object balances/plans must either keep the old script name until migrating state or run a Cloudflare Durable Objects transfer migration (`transferred_classes` from `user-worker` to `lets-embed-user-worker`) before retiring `user-worker` and switching bindings.
+   > **Upgrading from legacy `user-worker` / `gateway-worker` script names:** `cloudflare.config.ts` (`--mode user`) declares `UserAccount`, `AuthChallengeDO`, and `SitePolicyDO` under `worker.exports` (`storage: "sqlite"`) for fresh installs. Cloudflare scopes Durable Object namespaces to the owning Worker script name, so deploying under the new `lets-embed-user-worker` name creates a separate empty `UserAccount` namespace rather than inheriting state from an existing `user-worker` script. Existing deployments with live Durable Object balances/plans must either keep the old script name until migrating state or run a Cloudflare Durable Objects transfer (`state: "expecting-transfer"` / `state: "transferred"` from `user-worker` to `lets-embed-user-worker`) before retiring `user-worker` and switching bindings.
 
 7. Open `/admin` from the public gallery hostname (authenticated via Cloudflare Access). Fresh installs start in `SitePolicyDO` at revision `0` with `safety_enabled = false` (they do **not** fail closed with `503` before rev #1), so verify **Content Safety**, **Auth Providers**, and **Access & Pricing** and publish **revision #1** right away before opening public traffic to activate Policy v3 rules.
 8. Leave **Require sign-in** selected for the first save if you want a closed gallery, or disable it for public browsing with daily free quotas. Use **View gallery** to obtain a billing-waived browse pass (note that the browse pass never waives content safety rules), and test both a normal customer account and a signed-out private window.

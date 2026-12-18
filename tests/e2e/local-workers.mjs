@@ -18,10 +18,114 @@ const ROOT = path.resolve(__dirname, '../..');
 const TARGET_DIR = resolveCargoTargetDir(ROOT);
 
 const require = createRequire(import.meta.url);
-const { unstable_splitSqlQuery: splitSqlStatements } = require('wrangler');
 const { Miniflare, convertV4MiniflareOptions } = require(
   path.join(ROOT, 'node_modules/miniflare')
 );
+
+// SQLite `sqlite3_complete` statement-splitting DFA so D1 migrations containing
+// `CREATE TRIGGER ... BEGIN ... ; END;`, comments, and quoted strings split cleanly.
+const SQL_TRANSITIONS = {
+  INVALID: { tkSEMI: 'START', tkWS: 'INVALID', tkOTHER: 'NORMAL', tkEXPLAIN: 'EXPLAIN', tkCREATE: 'CREATE', tkTEMP: 'NORMAL', tkTRIGGER: 'NORMAL', tkEND: 'NORMAL' },
+  START:   { tkSEMI: 'START', tkWS: 'START',   tkOTHER: 'NORMAL', tkEXPLAIN: 'EXPLAIN', tkCREATE: 'CREATE', tkTEMP: 'NORMAL', tkTRIGGER: 'NORMAL', tkEND: 'NORMAL' },
+  NORMAL:  { tkSEMI: 'START', tkWS: 'NORMAL',  tkOTHER: 'NORMAL', tkEXPLAIN: 'NORMAL',  tkCREATE: 'NORMAL', tkTEMP: 'NORMAL', tkTRIGGER: 'NORMAL', tkEND: 'NORMAL' },
+  EXPLAIN: { tkSEMI: 'START', tkWS: 'EXPLAIN', tkOTHER: 'EXPLAIN', tkEXPLAIN: 'NORMAL', tkCREATE: 'CREATE', tkTEMP: 'NORMAL', tkTRIGGER: 'NORMAL', tkEND: 'NORMAL' },
+  CREATE:  { tkSEMI: 'START', tkWS: 'CREATE',  tkOTHER: 'NORMAL', tkEXPLAIN: 'NORMAL',  tkCREATE: 'NORMAL', tkTEMP: 'CREATE', tkTRIGGER: 'TRIGGER', tkEND: 'NORMAL' },
+  TRIGGER: { tkSEMI: 'SEMI',  tkWS: 'TRIGGER', tkOTHER: 'TRIGGER', tkEXPLAIN: 'TRIGGER', tkCREATE: 'TRIGGER', tkTEMP: 'TRIGGER', tkTRIGGER: 'TRIGGER', tkEND: 'TRIGGER' },
+  SEMI:    { tkSEMI: 'SEMI',  tkWS: 'SEMI',    tkOTHER: 'TRIGGER', tkEXPLAIN: 'TRIGGER', tkCREATE: 'TRIGGER', tkTEMP: 'TRIGGER', tkTRIGGER: 'TRIGGER', tkEND: 'END' },
+  END:     { tkSEMI: 'START', tkWS: 'END',     tkOTHER: 'TRIGGER', tkEXPLAIN: 'TRIGGER', tkCREATE: 'TRIGGER', tkTEMP: 'TRIGGER', tkTRIGGER: 'TRIGGER', tkEND: 'TRIGGER' },
+};
+
+function classifySqlKeyword(ident) {
+  switch (ident.toLowerCase()) {
+    case 'explain': return 'tkEXPLAIN';
+    case 'create': return 'tkCREATE';
+    case 'temp':
+    case 'temporary': return 'tkTEMP';
+    case 'trigger': return 'tkTRIGGER';
+    case 'end': return 'tkEND';
+    default: return 'tkOTHER';
+  }
+}
+
+function splitSqlStatements(sql) {
+  const statements = [];
+  let start = 0;
+  while (start < sql.length) {
+    let state = 'INVALID';
+    let hasUsefulToken = false;
+    let end;
+    for (let i = start; i < sql.length; i++) {
+      const ch = sql[i];
+      let token;
+      if (ch === ';') {
+        token = 'tkSEMI';
+      } else if (ch === ' ' || ch === '\r' || ch === '\t' || ch === '\n' || ch === '\f') {
+        token = 'tkWS';
+      } else if (ch === '/' && sql[i + 1] === '*') {
+        const close = sql.indexOf('*/', i + 2);
+        if (close === -1) break;
+        i = close + 1;
+        token = 'tkWS';
+      } else if (ch === '-' && sql[i + 1] === '-') {
+        const nl = sql.indexOf('\n', i + 2);
+        if (nl === -1) break;
+        i = nl;
+        token = 'tkWS';
+      } else if (ch === '[') {
+        const close = sql.indexOf(']', i + 1);
+        if (close === -1) {
+          hasUsefulToken = true;
+          break;
+        }
+        i = close;
+        token = 'tkOTHER';
+      } else if (ch === "'" || ch === '"' || ch === '`') {
+        let j = i + 1;
+        while (j < sql.length) {
+          if (sql[j] === ch) {
+            if (sql[j + 1] === ch) {
+              j += 2;
+              continue;
+            }
+            break;
+          }
+          j++;
+        }
+        if (j >= sql.length) {
+          hasUsefulToken = true;
+          break;
+        }
+        i = j;
+        token = 'tkOTHER';
+      } else if (/[A-Za-z0-9_$\u0080-\uffff]/.test(ch)) {
+        const identStart = i;
+        while (i + 1 < sql.length && /[A-Za-z0-9_$\u0080-\uffff]/.test(sql[i + 1])) i++;
+        token = classifySqlKeyword(sql.slice(identStart, i + 1));
+      } else {
+        token = 'tkOTHER';
+      }
+      if (token !== 'tkSEMI' && token !== 'tkWS') hasUsefulToken = true;
+      state = SQL_TRANSITIONS[state][token];
+      if (state === 'START') {
+        end = i + 1;
+        break;
+      }
+    }
+    if (end === undefined) {
+      if (hasUsefulToken) {
+        const tail = sql.slice(start).trim();
+        if (tail.length > 0) statements.push(tail);
+      }
+      break;
+    }
+    if (hasUsefulToken) {
+      const stmt = sql.slice(start, end - 1).trim();
+      if (stmt.length > 0) statements.push(stmt);
+    }
+    start = end;
+  }
+  return statements;
+}
 
 const MEDIA_ROOT = process.env.MEDIA_ROOT || '/tmp/lets_embed_dev_media';
 const PORT = Number(process.env.WORKER_PORT || 8787);

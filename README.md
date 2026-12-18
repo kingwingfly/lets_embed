@@ -149,7 +149,7 @@ Batch / ingestion components:
 
 ## Prerequisites
 
-Install the toolchain and CLI tools required by `user_worker/build-web.sh`, `admin_dashboard_worker/build-web.sh`, `wrangler.toml`, and migrations:
+Install the toolchain and CLI tools required by `user_worker/build-web.sh`, `admin_dashboard_worker/build-web.sh`, `cloudflare.config.ts`, `wrangler.config.ts`, and migrations:
 
 ```sh
 # Rust nightly is pinned in rust-toolchain.toml; add the wasm32 target
@@ -158,14 +158,14 @@ rustup target add wasm32-unknown-unknown
 # wasm-bindgen-cli MUST match the pinned wasm-bindgen version in Cargo.lock (0.2.130)
 cargo install --locked wasm-bindgen-cli --version 0.2.130
 
-# Cloudflare Workers Rust builder (also auto-installed by each worker's [build] command)
+# Cloudflare Workers Rust builder (also auto-installed by each worker's `build.command`)
 cargo install "worker-build@^0.9"
 
 # Database migrations & local Leptos builds
 cargo install sqlx-cli --no-default-features --features native-tls,postgres
 cargo binstall --locked cargo-leptos
 
-# Node.js / Wrangler v4 (from repository root)
+# Node.js / Cloudflare CLI (`cf` + Wrangler bundler delegate, from repository root)
 npm ci
 ```
 
@@ -246,10 +246,10 @@ npm ci
 
 ## Step 3: Cloudflare D1 Setup & Migrations
 
-1. Create the D1 database and set its `database_id` in **both** [`user_worker/wrangler.toml`](user_worker/wrangler.toml) and [`admin_dashboard_worker/wrangler.toml`](admin_dashboard_worker/wrangler.toml) (`[[d1_databases]]`, binding `DB`, `database_name = "lets-embed"`):
+1. Create the D1 database and set its `id` in [`cloudflare.config.ts`](cloudflare.config.ts) (`D1_DATABASE`, bound as `DB` on both `--mode user` and `--mode admin`):
 
    ```sh
-   npx wrangler d1 create lets-embed
+   npx cf d1 create --name lets-embed
    ```
 
 2. Apply all SQL migrations in `user_worker/migrations/` in sorted lexical order:
@@ -262,22 +262,23 @@ npm ci
    - `0007_user_hidden_items.sql` — per-user hidden / disliked (blurred) items (`user_hidden_items`)
    - `0008_pending_unlink_revocations.sql` — durable D1 outbox for retryable DO session revocations after identity unlink (`pending_unlink_revocations`)
 
-   On a **fresh** database, apply every `user_worker/migrations/[0-9][0-9][0-9][0-9]_*.sql` file in sorted order (which automatically covers `0010+` and stops immediately on any SQL error):
+   On a **fresh** database, apply every SQL migration in `user_worker/migrations/` in sorted order (pass your D1 database UUID; covers `0010+` and stops immediately on any SQL error):
 
    ```sh
-   set -e
-   for f in user_worker/migrations/[0-9][0-9][0-9][0-9]_*.sql; do
-     npx wrangler d1 execute lets-embed --cwd user_worker --remote --file "migrations/$(basename "$f")" || exit 1
-   done
+   npx cf d1 migrations apply <DATABASE_ID> --dir user_worker/migrations
    ```
 
-   > **Upgrading an existing database:** apply only migration files newer than your last applied file — SQLite `ALTER TABLE ... ADD COLUMN` statements (such as in `0004_policy_v3.sql` and `0006_account_merges.sql`) cannot be re-executed on a database that already has those columns.
+   > **Upgrading an existing database** (not yet tracked in `d1_migrations`): apply only migration files newer than your last applied file — SQLite `ALTER TABLE ... ADD COLUMN` statements (such as in `0004_policy_v3.sql` and `0006_account_merges.sql`) cannot be re-executed on a database that already has those columns:
+   >
+   > ```sh
+   > npx cf d1 query <DATABASE_ID> --sql "$(cat user_worker/migrations/<file>.sql)"
+   > ```
 
 3. Verify D1 connectivity and the current settings revision:
 
    ```sh
-   npx wrangler d1 execute lets-embed --cwd user_worker --remote \
-     --command 'SELECT MAX(revision) AS revision FROM site_settings'
+   npx cf d1 query <DATABASE_ID> \
+     --sql 'SELECT MAX(revision) AS revision FROM site_settings'
    ```
 
 ## Step 4: Shared `SITE_SECRET`, Worker Config & Cloudflare Access
@@ -289,9 +290,9 @@ Generate **one** high-entropy master secret (`>= 32` bytes) and configure the **
 ```sh
 openssl rand -base64 48
 
-npx wrangler secret put SITE_SECRET --cwd user_worker
-npx wrangler secret put SITE_SECRET --cwd admin_dashboard_worker
-npx wrangler secret put SITE_SECRET --cwd gateway_worker
+npx cf workers secrets update SITE_SECRET -m user --type secret_text
+npx cf workers secrets update SITE_SECRET -m admin --type secret_text
+npx cf workers secrets update SITE_SECRET -m gateway --type secret_text
 ```
 
 `site_access::kdf` derives cryptographically isolated 256-bit keys via RFC 5869 HKDF-SHA256 for `Session`, `MediaCap`, `GatewayAssertion`, `InternalApi`, `AdminAssertion`, `ProviderSecrets`, and `GuestSession`.
@@ -301,31 +302,31 @@ npx wrangler secret put SITE_SECRET --cwd gateway_worker
   - **Session override precedence:** `gateway_worker` prefers `SESSION_V2_SECRET` over `SESSION_SECRET`, whereas `user_worker` prefers `SESSION_SECRET` over `SESSION_V2_SECRET`. Prefer relying on shared `SITE_SECRET` alone; if you override session signing, set only one name consistently or set both `SESSION_SECRET` and `SESSION_V2_SECRET` to the exact same value on both Workers.
 - **Security invariant:** never bind `PROVIDER_SECRETS_KEY`, `PROVIDER_SECRETS_KEY_PREV`, `SITE_SECRET_PREV`, or legacy `SETTINGS_ENCRYPTION_KEY*` to `lets-embed-gateway-worker` — encrypted provider secrets stay isolated to `lets-embed-user-worker` and `lets-embed-admin-dashboard-worker`.
 
-### 2. Worker `[vars]` Configuration
+### 2. Worker Environment Variable Configuration
 
-Update `[vars]` in each Worker's `wrangler.toml` for your domain and RPC endpoints:
-- [`user_worker/wrangler.toml`](user_worker/wrangler.toml): `SIWE_DOMAIN`, `PUBLIC_URL`, `DEPLOYMENT_ID`, `RPC_URL`, `CHAIN_ID`, `SOL_RPC_URL`.
-- [`admin_dashboard_worker/wrangler.toml`](admin_dashboard_worker/wrangler.toml): `SIWE_DOMAIN`, `PUBLIC_URL`, `DEPLOYMENT_ID`, optional `ADMIN_DOMAIN` (split-host CSRF origin), and optional `APP_ORIGIN` (origin URL or service binding for publish-time catalog validation via `POST {APP_ORIGIN}/internal/validate-safety-catalog`).
-- [`gateway_worker/wrangler.toml`](gateway_worker/wrangler.toml): `API_UPSTREAM`, `IMAGE_UPSTREAM`, `VIDEO_UPSTREAM`, `CF_ACCESS_AUD`, and optional `ADMIN_ALLOWED_EMAILS` (comma-separated, case-insensitive allowlist; when non-empty, only listed emails can access `/admin*` or receive `LiveAdmin` privileges).
+Update `bindings.text(...)` values in [`cloudflare.config.ts`](cloudflare.config.ts) for your domain and RPC endpoints:
+- `--mode user` (`userWorker`): `SIWE_DOMAIN`, `PUBLIC_URL`, `DEPLOYMENT_ID`, `RPC_URL`, `CHAIN_ID`, `SOL_RPC_URL`.
+- `--mode admin` (`adminDashboardWorker`): `SIWE_DOMAIN`, `PUBLIC_URL`, `DEPLOYMENT_ID`, optional `ADMIN_DOMAIN` (split-host CSRF origin), and optional `APP_ORIGIN` (origin URL or service binding for publish-time catalog validation via `POST {APP_ORIGIN}/internal/validate-safety-catalog`).
+- `--mode gateway` (`gatewayWorker`): `API_UPSTREAM`, `IMAGE_UPSTREAM`, `VIDEO_UPSTREAM`, `CF_ACCESS_AUD`, and optional `ADMIN_ALLOWED_EMAILS` (comma-separated, case-insensitive allowlist; when non-empty, only listed emails can access `/admin*` or receive `LiveAdmin` privileges).
 
 ### 3. Cloudflare Access Policies & Service Tokens
 
 1. **Private upstreams (`API_UPSTREAM`, `IMAGE_UPSTREAM`, `VIDEO_UPSTREAM`)**:
    - Protect each private origin hostname (e.g. `api.example.com`, `image.example.com`, `video.example.com`) with a Cloudflare Access **Service Auth** policy using a Service Token.
-   - Store the Service Token credentials as Wrangler secrets on `gateway_worker` (and on `admin_dashboard_worker` if `APP_ORIGIN` sits behind Access):
+   - Store the Service Token credentials as Worker secrets on `lets-embed-gateway-worker` (and on `lets-embed-admin-dashboard-worker` if `APP_ORIGIN` sits behind Access):
 
      ```sh
-     npx wrangler secret put CF_ACCESS_CLIENT_ID --cwd gateway_worker
-     npx wrangler secret put CF_ACCESS_CLIENT_SECRET --cwd gateway_worker
+     npx cf workers secrets update CF_ACCESS_CLIENT_ID -m gateway --type secret_text
+     npx cf workers secrets update CF_ACCESS_CLIENT_SECRET -m gateway --type secret_text
      # Optional: if admin_dashboard_worker uses APP_ORIGIN behind Access
-     npx wrangler secret put CF_ACCESS_CLIENT_ID --cwd admin_dashboard_worker
-     npx wrangler secret put CF_ACCESS_CLIENT_SECRET --cwd admin_dashboard_worker
+     npx cf workers secrets update CF_ACCESS_CLIENT_ID -m admin --type secret_text
+     npx cf workers secrets update CF_ACCESS_CLIENT_SECRET -m admin --type secret_text
      ```
 
    - Put the API origin Access application's AUD tag in `POLICY_AUD` (and your Zero Trust team name in `TEAM_NAME`) on Cloud Run for the Pingora sidecar.
 2. **Public gallery & `/admin` protection**:
-   - Attach your public gallery hostname (e.g. `gallery.example.com`) to `lets-embed-gateway-worker` via a Cloudflare Custom Domain or Zone Route (`workers_dev = false`). Leave public gallery routes **unprotected** by Cloudflare Access.
-   - Create an **interactive administrator Cloudflare Access application** scoped **strictly** to `/admin` and `/admin/*` on your gallery hostname (or dedicated `ADMIN_DOMAIN`). Put its AUD tag in `CF_ACCESS_AUD` (and staff emails in `ADMIN_ALLOWED_EMAILS`) in [`gateway_worker/wrangler.toml`](gateway_worker/wrangler.toml).
+   - Attach your public gallery hostname (e.g. `gallery.example.com`) to `lets-embed-gateway-worker` via a Cloudflare Custom Domain or Zone Route (`workersDev: false`). Leave public gallery routes **unprotected** by Cloudflare Access.
+   - Create an **interactive administrator Cloudflare Access application** scoped **strictly** to `/admin` and `/admin/*` on your gallery hostname (or dedicated `ADMIN_DOMAIN`). Put its AUD tag in `CF_ACCESS_AUD` (and staff emails in `ADMIN_ALLOWED_EMAILS`) under `gatewayWorker` in [`cloudflare.config.ts`](cloudflare.config.ts).
    - Do **not** configure Access on `/user/admin` — `/user/admin` and `/user/admin/*` are retired and unconditionally return `404 Not Found`.
 
 ## Step 5: Deploy the 3-Worker Stack (Required Order)
@@ -336,14 +337,16 @@ Always deploy in this order so Durable Objects and service bindings exist before
 2. **`admin_dashboard_worker`** (`lets-embed-admin-dashboard-worker` — binds `USER_ACCOUNT` + `SITE_POLICY` DOs)
 3. **`gateway_worker`** (`lets-embed-gateway-worker` — binds `USER_WORKER`, `ADMIN_DASHBOARD_WORKER`, and DOs)
 
-From the repository root (each Worker's `[build]` command automatically runs `./build-web.sh` where present and `worker-build --profile wasm-release`):
+From the repository root (each Worker's `build.command` in [`wrangler.config.ts`](wrangler.config.ts) automatically runs `./build-web.sh` where present and `worker-build --profile wasm-release`):
 
 ```sh
 npm ci
-npx wrangler deploy --cwd user_worker
-npx wrangler deploy --cwd admin_dashboard_worker
-npx wrangler deploy --cwd gateway_worker
+npm run deploy:user
+npm run deploy:admin
+npm run deploy:gateway
 ```
+
+(Direct CLI equivalents: `npx cf deploy -m user`, `npx cf deploy -m admin`, `npx cf deploy -m gateway`; run `npm run build:user` / `build:admin` / `build:gateway` to build locally into `.cloudflare/output/v1/`.)
 
 You can also run `(cd user_worker && ./build-web.sh)` and `(cd admin_dashboard_worker && ./build-web.sh)` independently to verify the Leptos CSR SPA builds into `assets/pkg/`.
 

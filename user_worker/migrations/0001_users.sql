@@ -1,5 +1,5 @@
 -- user_worker D1 schema (database: lets-embed, binding: DB)
--- Apply with: wrangler d1 execute lets-embed --remote --file migrations/0001_users.sql
+-- Apply with: npx cf d1 migrations apply <DATABASE_ID> --dir user_worker/migrations
 --
 -- Note: balance / subscription quota / view-dedupe live ONLY in the UserAccount
 -- Durable Object (single source of truth). `users.plan` and `users.banned` are

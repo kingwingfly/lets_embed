@@ -223,7 +223,7 @@ fn provider_setup_guide(id: AuthProviderId, origin: &str, host: &str) -> SetupGu
             portal_url: None,
             steps: vec![
                 "No external developer account, client ID, or API secret is required.".to_string(),
-                format!("Verify SIWE_DOMAIN ({host}) and CHAIN_ID in user_worker/wrangler.toml match your live site."),
+                format!("Verify SIWE_DOMAIN ({host}) and CHAIN_ID in cloudflare.config.ts (--mode user) match your live site."),
                 "Toggle Enabled ON above and click Save Auth Providers. Visitors can immediately sign in with MetaMask, Rabby, Coinbase Wallet, or mobile wallet QR handoff.".to_string(),
             ],
             note: None,
@@ -233,7 +233,7 @@ fn provider_setup_guide(id: AuthProviderId, origin: &str, host: &str) -> SetupGu
             portal_url: None,
             steps: vec![
                 "No external developer account, client ID, or API secret is required.".to_string(),
-                format!("Verify SIWE_DOMAIN ({host}) in user_worker/wrangler.toml matches your live site."),
+                format!("Verify SIWE_DOMAIN ({host}) in cloudflare.config.ts (--mode user) matches your live site."),
                 "Toggle Enabled ON above and click Save Auth Providers. Visitors can immediately sign in with Phantom, Solflare, Backpack, or mobile wallet QR handoff.".to_string(),
             ],
             note: None,

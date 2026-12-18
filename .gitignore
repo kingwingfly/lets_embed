@@ -9,7 +9,7 @@ rustc-ice*
 .env.local
 .dev.vars*
 node_modules
-.wrangler
+.cloudflare
 gateway_worker/build
 user_worker/build
 admin_dashboard_worker/build
