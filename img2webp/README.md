@@ -4,10 +4,10 @@ This tool converts newly uploaded images in R2 (or a local directory) to `.webp`
 
 Instead of walking every directory in R2 (`O(N)`), `img2webp` pulls newly uploaded keys from a Cloudflare Queue (`O(delta)`):
 
-1. Create a queue and enable HTTP Pull Consumer:
+1. Create a queue and enable an HTTP Pull Consumer (pass the created `<QUEUE_ID>`):
    ```sh
-   npx wrangler queues create img-webp
-   npx wrangler queues consumer http add img-webp
+   npx cf queues create --queue-name img-webp
+   npx cf queues consumers create <QUEUE_ID> --type http_pull
    ```
 2. Configure `crawler-worker` (`WEBP_QUEUE` producer) or R2 Event Notifications (`object-create` -> `img-webp`) to enqueue new keys.
 3. Run `img2webp --delete-origin` with Cloudflare Queue credentials in `.env`:

@@ -3,8 +3,8 @@
 //! Standalone `admin_dashboard_worker` (`/admin` SPA + `/admin/api/*`).
 //!
 //! Security boundary (H13 + Policy v3 AdminAssertion v2):
-//! - `wrangler.toml` enforces `workers_dev = false`, `preview_urls = false`, and
-//!   `[assets] run_worker_first = true`.
+//! - `cloudflare.config.ts` (`--mode admin`) enforces `workersDev: false`, `previewUrls: false`, and
+//!   `assets: { runWorkerFirst: true }`.
 //! - EVERY incoming request (static assets AND API endpoints) MUST pass Step-0
 //!   `AdminAssertion` v2 (`aa2.`) verification binding `{ v: 2, aud, email, m, p, bh, jti, exp }`
 //!   via `ADMIN_ASSERTION_SECRET` or HKDF(`SITE_SECRET`, `KeyDomain::AdminAssertion`).

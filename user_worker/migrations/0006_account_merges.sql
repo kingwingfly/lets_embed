@@ -1,5 +1,5 @@
 -- user_worker D1 migration 0006: Account Fusion / Merge audit ledger and tombstone column.
--- Apply with: wrangler d1 execute lets-embed --remote --file user_worker/migrations/0006_account_merges.sql
+-- Apply with: npx cf d1 migrations apply <DATABASE_ID> --dir user_worker/migrations
 --
 -- Keeps abandoned `users_v2` rows tombstoned (`merged_into = preserved_user_id`) so
 -- legacy `users` rows can never be re-adopted after their wallets are moved/unlinked,

@@ -1,17 +1,26 @@
 {
+    "type": "module",
     "scripts": {
-        "dev": "wrangler dev",
+        "build:user": "cf build -m user",
+        "build:admin": "cf build -m admin",
+        "build:gateway": "cf build -m gateway",
+        "dev:user": "cf dev -m user",
+        "dev:admin": "cf dev -m admin",
+        "dev:gateway": "cf dev -m gateway",
         "dev:workers": "node tests/e2e/local-workers.mjs",
-        "deploy": "wrangler deploy",
+        "deploy:user": "cf deploy -m user",
+        "deploy:admin": "cf deploy -m admin",
+        "deploy:gateway": "cf deploy -m gateway",
         "test:worker-policy": "node --test gateway_worker/tests/site-policy.cjs",
         "test:e2e": "node tests/e2e/run.mjs",
         "test:e2e:attach": "node tests/e2e/run.mjs --attach"
     },
     "devDependencies": {
-        "wrangler": "^4.165.0"
+        "cf": "^1.1.0",
+        "wrangler": "^4.176.0"
     },
     "allowScripts": {
         "esbuild@0.28.2": true,
-        "workerd@1.20261118.1": true
+        "workerd@1.20261216.1": true
     }
 }

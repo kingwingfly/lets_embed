@@ -30,7 +30,7 @@ The edge gateway enforces Policy v3 content safety, authoritative geo-blocking, 
    - `__Host-ue_admin_view` waives ONLY the login wall and quota/payment metering (`is_billing_waived: true`); it NEVER grants `LiveAdmin` bypass or Switcher unlocks and still enforces geo, CSRF, and media capability verification.
    - `POST /api/safety/reveal` enforces same-origin + `X-Requested-With: fetch`; if caller has no `User`/`LiveAdmin` actor and no valid `__Host-le_guest_sid` cookie, mints a fresh signed `GuestSessionToken` (`__Host-le_guest_sid`, `Path=/; Max-Age=86400; HttpOnly; SameSite=Lax; Secure`), passes `ActorBinding::GuestSession` in `X-Gateway-Assertion`, forwards to `API_UPSTREAM`, and attaches `Set-Cookie` + `Cache-Control: private, no-store`.
 
-## Bindings & Secrets (`wrangler.toml`)
+## Bindings & Secrets (`cloudflare.config.ts` — `--mode gateway`)
 
 - **Service bindings**:
   - `USER_WORKER` -> `lets-embed-user-worker` (no `gallery_admin` prop)
@@ -44,7 +44,7 @@ The edge gateway enforces Policy v3 content safety, authoritative geo-blocking, 
   - `JWT_SECRET`, `SESSION_V2_SECRET` (preferred over `SESSION_SECRET` in `gateway_worker`; opposite of `user_worker` — prefer shared `SITE_SECRET` or set both identically), `MEDIA_CAP_SECRET`, `GATEWAY_ASSERTION_SECRET`, `INTERNAL_API_SECRET`, `GUEST_SESSION_SECRET`, `ADMIN_ASSERTION_SECRET`
   - `CF_ACCESS_CLIENT_ID`, `CF_ACCESS_CLIENT_SECRET`
   - `ADMIN_ALLOWED_EMAILS` (comma-separated, case-insensitive)
-- **Variables (`[vars]`)**:
+- **Variables (`bindings.text`)**:
   - `CF_ACCESS_AUD` — Cloudflare Access Application AUD tag protecting `/admin` and `/admin/*`
   - `ADMIN_ALLOWED_EMAILS` — optional comma-separated, case-insensitive list of allowlisted staff emails (can also be set as a secret)
   - `API_UPSTREAM`, `IMAGE_UPSTREAM`, `VIDEO_UPSTREAM` — private origin URLs proxied by the gateway (trailing slashes trimmed at runtime)
@@ -53,14 +53,14 @@ The edge gateway enforces Policy v3 content safety, authoritative geo-blocking, 
 ## Cloudflare Access and Deployment
 
 1. **Interactive admin Access policy**: protect **only** `/admin` and `/admin/*` on your public gallery hostname (never attach interactive Access to `/` or `/user/*`). Put the Access application's AUD tag in `CF_ACCESS_AUD` and optionally restrict staff emails via `ADMIN_ALLOWED_EMAILS`. (`/user/admin` and `/user/admin/*` are retired and return `404` once policy and geo checks pass.)
-2. **Private upstream Service Tokens**: protect `API_UPSTREAM`, `IMAGE_UPSTREAM`, and `VIDEO_UPSTREAM` with Cloudflare Access Service Auth policies and configure `CF_ACCESS_CLIENT_ID` and `CF_ACCESS_CLIENT_SECRET` as Wrangler secrets on `gateway_worker`. The gateway attaches those headers when proxying to private upstreams and when probing `{API_UPSTREAM}/health` for cold-start wakeups (`/_gw/ready`).
-3. **3-Worker deploy order**: deploy `user_worker`, then `admin_dashboard_worker`, then `gateway_worker` from the repository root (`workers_dev = false`; attach your gallery hostname via a Custom Domain or Zone Route in Cloudflare):
+2. **Private upstream Service Tokens**: protect `API_UPSTREAM`, `IMAGE_UPSTREAM`, and `VIDEO_UPSTREAM` with Cloudflare Access Service Auth policies and configure `CF_ACCESS_CLIENT_ID` and `CF_ACCESS_CLIENT_SECRET` as Worker secrets on `lets-embed-gateway-worker` (`npx cf workers secrets update <NAME> -m gateway --type secret_text`). The gateway attaches those headers when proxying to private upstreams and when probing `{API_UPSTREAM}/health` for cold-start wakeups (`/_gw/ready`).
+3. **3-Worker deploy order**: deploy `user_worker`, then `admin_dashboard_worker`, then `gateway_worker` from the repository root (`workersDev: false`; attach your gallery hostname via a Custom Domain or Zone Route in Cloudflare):
 
    ```sh
    npm ci
-   npx wrangler deploy --cwd user_worker
-   npx wrangler deploy --cwd admin_dashboard_worker
-   npx wrangler deploy --cwd gateway_worker
+   npm run deploy:user
+   npm run deploy:admin
+   npm run deploy:gateway
    ```
 
 See the root [`README.md`](../README.md#serverless-deployment) for the full end-to-end deployment guide (Cloud Run Managed Mode, D1 migrations, and shared `SITE_SECRET` setup).
