@@ -18,7 +18,7 @@ Self-contained end-to-end verification harness covering standalone mode, the 3-W
 
 | Command | Description |
 | :--- | :--- |
-| `npm run test:e2e` | **Full isolated E2E run**: allocates 3 ephemeral ports, spawns standalone origin + fresh Miniflare 3-worker stack + managed origin, runs headless Chromium suite (`tests/e2e/suite.mjs`), saves screenshots to `target/e2e-screenshots/`, and tears everything down cleanly. |
+| `npm run test:e2e` | **Full isolated E2E run**: allocates 3 ephemeral ports, spawns standalone origin + fresh Miniflare 3-worker stack + managed origin, runs headless Chromium suite (`tests/e2e/suite.mjs`), saves screenshots to `<cargo-target-dir>/e2e-screenshots/`, and tears everything down cleanly. |
 | `npm run test:e2e:attach` | Runs `tests/e2e/suite.mjs` directly against already-running dev servers (`E2E_ORIGIN=http://127.0.0.1:8787`, `E2E_STANDALONE=http://127.0.0.1:3000`). |
 | `npm run dev:workers` | Starts only the local 3-Worker Miniflare edge (`http://127.0.0.1:8787`) pointing at `WEB_MANAGED_ORIGIN` (default `http://127.0.0.1:3001`). |
 | `npm run test:worker-policy` | Runs the Worker-level Policy v3 / security / geo HTTP 451 Miniflare integration tests (`gateway_worker/tests/site-policy.cjs`). |
@@ -27,6 +27,6 @@ Self-contained end-to-end verification harness covering standalone mode, the 3-W
 
 - `CHROME_BIN` — explicit path to Chromium / Chrome binary
 - `MEDIA_ROOT` — local media root (default `/tmp/lets_embed_dev_media`)
-- `E2E_SCREENSHOTS_DIR` — output folder for E2E screenshots (default `target/e2e-screenshots`)
+- `E2E_SCREENSHOTS_DIR` — output folder for E2E screenshots (default `<cargo-target-dir>/e2e-screenshots`)
 - `E2E_VERBOSE=1` — stream live logs from standalone, managed, and worker processes
 - `SITE_SECRET` — override the local dev master secret (default deterministic local dev secret)
